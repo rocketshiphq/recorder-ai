@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: rocketshiphq/reel-open
-          ref: main
+          ref: ed7fa4fe341cfd733c89a25b549b9f24f522cdc6 # reel-open main, reviewed 2026-12-04
           persist-credentials: false
       - name: Sync the stable Mac release
         env:
