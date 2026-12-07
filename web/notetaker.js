@@ -98,6 +98,8 @@ try {
   });
   el("sign-out").addEventListener("click", () => am.signOut(auth).catch(() => {}));
 } catch {
-  el("auth-status").textContent = "Couldn't load sign-in. Check your connection and try again.";
+  el("auth-status").textContent = organization
+    ? "Couldn't load sign-in. Check your connection and try again."
+    : "You can record in this browser. Connect account and meeting services to use calendars and saved notes.";
   resolveAuth();
 }

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "",
+  "buildCommand": "if [ -n \"$REEL_ORGANIZATION_JSON\" ]; then printf '%s' \"$REEL_ORGANIZATION_JSON\" | python3 scripts/configure-organization.py /dev/stdin; fi",
+  "outputDirectory": "web",
+  "cleanUrls": true,
+  "trailingSlash": false,
+  "rewrites": [
+    { "source": "/v/:id", "destination": "/v" }
+  ],
+  "headers": [
+    {
+      "source": "/v/:id",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache" },
+        { "key": "X-Robots-Tag", "value": "noindex" }
+      ]
+    }
+  ]
+}

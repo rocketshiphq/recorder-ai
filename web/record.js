@@ -258,7 +258,9 @@ async function initAuth() {
   } catch (e) {
     $("sign-in").hidden = true;
     if (!tabEntry) {
-      $("auth-msg").textContent = "Couldn't load sign-in. Recordings are kept in this browser until you can sign in.";
+      $("auth-msg").textContent = organization
+        ? "Couldn't load sign-in. Recordings are kept in this browser until you can sign in."
+        : "Recordings are saved in this browser. Download a copy to keep it.";
       $("auth-msg").hidden = false;
     }
     authReady(); return;
