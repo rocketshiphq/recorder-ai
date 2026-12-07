@@ -1,0 +1,51 @@
+{
+  "manifest_version": 3,
+  "name": "Recorder AI & Notetaker AI",
+  "version": "0.2.1",
+  "description": "Record the current tab or send a detected meeting link to Notetaker AI.",
+  "minimum_chrome_version": "116",
+  "permissions": ["activeTab", "alarms", "notifications", "storage", "tabCapture"],
+  "host_permissions": [
+    "https://meet.google.com/*",
+    "https://zoom.us/j/*",
+    "https://*.zoom.us/j/*",
+    "https://zoom.us/wc/*",
+    "https://*.zoom.us/wc/*",
+    "https://teams.microsoft.com/l/meetup-join/*",
+    "https://teams.microsoft.com/meet/*",
+    "https://teams.live.com/meet/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*",
+        "https://zoom.us/j/*",
+        "https://*.zoom.us/j/*",
+        "https://zoom.us/wc/*",
+        "https://*.zoom.us/wc/*",
+        "https://teams.microsoft.com/l/meetup-join/*",
+        "https://teams.microsoft.com/meet/*",
+        "https://teams.live.com/meet/*"
+      ],
+      "js": ["organization.js", "parser.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Recorder AI", "default_popup": "popup.html", "default_icon": "icon128.png" },
+  "commands": {
+    "recorder-start-stop": {
+      "description": "Open or stop Recorder AI",
+      "global": true
+    },
+    "recorder-pause-resume": {
+      "description": "Pause or resume a Recorder AI recording",
+      "global": true
+    },
+    "recorder-cancel": {
+      "description": "Cancel a Recorder AI recording",
+      "global": true
+    }
+  },
+  "icons": { "128": "icon128.png" }
+}

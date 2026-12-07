@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Recorder AI drawing</title>
+  <link rel="stylesheet" href="./overlay.css">
+  <script type="module" src="./overlay.mjs"></script>
+</head>
+<body>
+  <canvas aria-label="Draw over the selected window"></canvas>
+  <div class="tools" role="group" aria-label="Recording drawing tools">
+    <button type="button" data-tool="pen" aria-pressed="true">Pen</button>
+    <button type="button" data-tool="highlighter" aria-pressed="false">Highlighter</button>
+    <button type="button" data-tool="arrow" aria-pressed="false">Arrow</button>
+    <div class="colors" role="group" aria-label="Drawing colors">
+      <button type="button" class="red" data-color="#ff453a" aria-label="Red" aria-pressed="true"></button>
+      <button type="button" class="yellow" data-color="#ffd60a" aria-label="Yellow" aria-pressed="false"></button>
+      <button type="button" class="green" data-color="#40ed9a" aria-label="Green" aria-pressed="false"></button>
+      <button type="button" class="blue" data-color="#5ac8fa" aria-label="Blue" aria-pressed="false"></button>
+    </div>
+    <button type="button" id="undo" disabled>Undo</button>
+    <button type="button" id="clear" disabled>Clear</button>
+    <button type="button" id="done" title="Turn drawing off (Esc)">Done</button>
+    <span id="limit" role="status" hidden>Undo or clear a mark to keep drawing.</span>
+  </div>
+</body>
+</html>

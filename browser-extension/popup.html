@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recorder AI</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    body { box-sizing: border-box; width: 264px; margin: 0; padding: 16px; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    p { margin: 0 0 12px; }
+    fieldset { border: 0; padding: 0; margin: 0 0 12px; }
+    label { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+    .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+    button { font: inherit; min-height: 32px; padding: 4px 10px; }
+    #error { color: light-dark(#9a2828, #ffaba4); overflow-wrap: anywhere; }
+  </style>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>Recorder AI</h1>
+  <p id="status" role="status">Loading…</p>
+  <p id="error" role="alert" hidden></p>
+  <fieldset id="settings" aria-label="Recording audio" hidden>
+    <label><input id="tab-audio" type="checkbox" checked> Tab audio</label>
+    <label><input id="microphone" type="checkbox"> Microphone</label>
+  </fieldset>
+  <div class="buttons">
+    <button id="start" type="button" hidden>Start recording</button>
+    <button id="pause-resume" type="button" hidden>Pause</button>
+    <button id="stop" type="button" hidden>Stop recording</button>
+    <button id="open" type="button" hidden>Open recorder</button>
+  </div>
+</body>
+</html>

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;">
+  <title>Notetaker AI setup</title>
+  <link rel="stylesheet" href="./setup.css">
+  <script type="module" src="./setup.mjs"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#" aria-label="Notetaker AI home"><span class="brand-mark">N</span><span>Notetaker AI</span></a>
+    <nav class="top-actions" aria-label="Shortcuts">
+      <button class="quiet" type="button" data-action="openRecorder">Recorder AI <span aria-hidden="true">↗</span></button>
+      <button class="quiet" type="button" data-action="openNotetaker">Notetaker AI <span aria-hidden="true">↗</span></button>
+      <button class="quiet" type="button" data-action="openLibrary">Web Library <span aria-hidden="true">↗</span></button>
+      <button class="quiet hidden" type="button" data-scroll="settings-card" id="settingsShortcut">Settings</button>
+    </nav>
+  </header>
+  <main class="shell">
+    <div id="banner" class="banner hidden" role="alert" aria-live="polite"></div>
+    <section id="setupView" class="setup-view">
+      <div class="intro"><p class="eyebrow">NOTETAKER AI FOR WINDOWS</p><h1>Meetings, ready when you are.</h1><p class="lede">Connect your calendar and choose what Notetaker AI can do. You stay in control.</p></div>
+      <ol class="steps" aria-label="Setup steps">
+        <li data-step="1"><span>1</span>Sign in</li><li data-step="2"><span>2</span>Connect calendar</li><li data-step="3"><span>3</span>Confirm</li>
+      </ol>
+      <section class="card onboarding" aria-labelledby="stepTitle">
+        <div class="step-copy"><p class="eyebrow" id="stepEyebrow">STEP 1</p><h2 id="stepTitle">Sign in</h2><p id="stepDescription">Use your work Google account to keep meetings and recordings tied to you.</p></div>
+        <div id="stepContent"></div>
+      </section>
+      <p class="footnote">Your meeting capture stays on this computer. Notetaker AI keeps your camera off. The microphone is optional when you start a meeting yourself.</p>
+    </section>
+    <details id="manualMeeting" class="manual-meeting hidden">
+      <summary>Use a meeting link</summary>
+      <form id="meetingLinkForm">
+        <label class="meeting-link-label" for="meetingLink">Direct Google Meet, Zoom or Teams link</label>
+        <input id="meetingLink" type="url" maxlength="8192" required autocomplete="off" spellcheck="false">
+        <label class="setting"><input id="meetingLinkConsent" type="checkbox" required> <span>Participants have agreed to recording the meeting window and all computer sound</span></label>
+        <label class="setting"><input id="meetingLinkMicrophone" type="checkbox"> <span>Include my microphone</span></label>
+        <p class="meeting-meta">The recap goes only to your signed-in account.</p>
+        <button id="joinMeetingLink" class="outline" type="submit">Join &amp; record</button>
+      </form>
+    </details>
+    <div id="manualMeetingStatus" class="manual-meeting hidden">
+      <p id="manualMeetingMessage" class="meeting-meta" role="status"></p>
+      <button id="manualCancel" class="outline hidden" type="button" data-action="cancelJoin">Cancel join</button>
+      <button id="manualStop" class="danger hidden" type="button" data-action="stopRecording">Stop and save recording</button>
+    </div>
+    <section id="dashboard" class="dashboard hidden">
+      <div class="dashboard-heading"><div><p class="eyebrow">YOUR MEETING COMPANION</p><h1>You're all set.</h1><p id="welcome" class="lede"></p></div><button class="outline" type="button" data-action="refresh">Refresh calendar</button></div>
+      <div class="grid">
+        <section class="card settings-card"><div class="card-heading"><div><p class="eyebrow">PREFERENCES</p><h2>Meeting setup</h2></div><span id="saveState" class="save-state" aria-live="polite"></span></div>
+          <div id="settingsContent"></div>
+        </section>
+        <section class="card status-card"><p class="eyebrow">REEL STATUS</p><h2 id="statusTitle">Waiting for your next meeting</h2><p id="statusMessage" class="muted"></p><button id="cancelJoinButton" class="outline hidden" type="button" data-action="cancelJoin">Cancel join</button><button id="stopButton" class="danger hidden" type="button" data-action="stopRecording">Stop and save recording</button></section>
+      </div>
+      <section class="card meetings-card"><div class="card-heading"><div><p class="eyebrow">UP NEXT</p><h2>Upcoming meetings</h2></div></div><div id="meetingsList" class="meeting-list"></div></section>
+    </section>
+    <section id="manualWindowCapture" class="card manual-window-card hidden" aria-labelledby="manualWindowTitle">
+      <div class="card-heading"><div><p class="eyebrow">LOCAL CAPTURE</p><h2 id="manualWindowTitle">Record a window</h2></div></div>
+      <p class="meeting-meta">Choose an open app window. Notetaker AI saves its video and computer audio on this device; it does not create or upload meeting notes.</p>
+      <div class="manual-window-controls">
+        <label for="captureWindowSelect">Window</label>
+        <select id="captureWindowSelect"><option value="">Refresh windows to choose</option></select>
+        <img id="captureWindowPreview" class="capture-window-preview hidden" alt="Preview of the selected window">
+        <button id="refreshCaptureWindows" class="outline" type="button" data-action="listCaptureWindows">Refresh windows</button>
+      </div>
+      <label class="setting"><input id="captureWindowConsent" type="checkbox"> <span>I have permission to record content shown in this window.</span></label>
+      <label class="setting"><input id="captureWindowHighlightClicks" type="checkbox" checked> <span>Highlight primary clicks in this window.</span></label>
+      <label class="setting"><input id="captureWindowMicrophone" type="checkbox"> <span>Include my microphone</span></label>
+      <p id="manualCaptureStatus" class="meeting-meta" role="status" aria-live="polite"></p>
+      <button id="startWindowRecording" class="primary" type="button" data-action="startWindowRecording">Start recording</button>
+      <button id="setWindowDrawing" class="outline hidden" type="button" data-action="setWindowDrawing" aria-pressed="false">Draw</button>
+      <button id="pauseWindowRecording" class="outline hidden" type="button" data-action="pauseWindowRecording">Pause recording</button>
+      <button id="resumeWindowRecording" class="outline hidden" type="button" data-action="resumeWindowRecording">Resume recording</button>
+      <button id="stopWindowRecording" class="danger hidden" type="button" data-action="stopWindowRecording">Stop and save recording</button>
+    </section>
+      <section id="recordingsCard" class="card recordings-card hidden"><div class="card-heading"><div><p class="eyebrow">RECENT</p><h2>Latest recordings</h2></div><button class="text-button" type="button" data-action="openRecordings">Open recordings folder ↗</button></div><p class="share-disclosure">Anyone with the link can watch the shared video. Choose “Share video and transcript” to include the finished transcript. The attendee list and meeting notes stay private.</p><div id="recordingsList" class="recording-list"></div></section>
+      <div id="accountRow" class="account-row hidden"><span id="accountLabel"></span><button id="switchCalendarSource" class="text-button hidden" type="button" data-action="setCalendarSource">Use work calendar from classic Outlook</button><button class="text-button" type="button" data-action="signOut">Sign out</button><button class="text-button" id="disconnectCalendarButton" type="button" data-action="disconnectCalendar">Disconnect calendar</button></div>
+  </main>
+  <dialog id="manualTranscriptionDialog" class="transcript-dialog" aria-labelledby="manualTranscriptionTitle">
+    <h2 id="manualTranscriptionTitle">Transcribe saved recording</h2>
+    <p class="meeting-meta">Choose where transcription runs. Notetaker AI will not create or deliver meeting notes. You can separately choose whether to share the transcript.</p>
+    <label class="setting"><input id="manualTranscriptionLocal" name="manualTranscriptionMode" type="radio" value="local"> <span>On this computer. Audio stays on this device.</span></label>
+    <label class="setting"><input id="manualTranscriptionCloud" name="manualTranscriptionMode" type="radio" value="cloud"> <span>Cloud service. Audio is sent to your configured transcription service.</span></label>
+    <div class="transcript-heading"><button id="manualTranscriptionCancel" class="outline" type="button" data-action="cancelManualTranscription">Cancel</button><button id="manualTranscriptionConfirm" class="primary" type="button" data-action="confirmManualTranscription">Transcribe</button></div>
+  </dialog>
+  <dialog id="transcriptDialog" class="transcript-dialog" aria-labelledby="transcriptTitle">
+    <div class="transcript-heading"><h2 id="transcriptTitle">Transcript</h2><button id="transcriptClose" class="outline" type="button" data-action="closeTranscript">Close transcript</button></div>
+    <pre id="transcriptContent" class="transcript-content"></pre>
+  </dialog>
+</body>
+</html>

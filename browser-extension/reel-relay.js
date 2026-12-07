@@ -1,0 +1,88 @@
+(() => {
+  const { currentTabRecordPage, isRecordPage, isRecorderPage, recordURL } = globalThis.ReelExtension;
+  const recorderActions = new Set(['active', 'open', 'stop', 'pause', 'cancel']);
+  chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id || message?.type !== 'REEL_RECORDER_SHORTCUT' ||
+        !recorderActions.has(message.action) || !isRecorderPage(location.href, recordURL)) return false;
+    const command = new CustomEvent('reel-recorder-shortcut', { detail: message.action, cancelable: true });
+    sendResponse(!document.dispatchEvent(command));
+    return false;
+  });
+  window.addEventListener('message', event => {
+    if (!recordURL || event.source !== window || event.origin !== recordURL.origin) return;
+    if (!isRecordPage(location.href, recordURL)) return;
+    const data = event.data;
+    if (!data || data.type !== 'REEL_MEETING_SCHEDULE' || !Array.isArray(data.events)) return;
+    const events = data.events.slice(0, 100).map(event => ({
+      id: event?.id,
+      title: event?.title,
+      start: event?.start,
+      end: event?.end,
+      status: event?.status,
+    }));
+    chrome.runtime.sendMessage({
+      type: 'REEL_MEETING_SCHEDULE',
+      uid: typeof data.uid === 'string' ? data.uid : null,
+      consent_mode: data.consent_mode,
+      events,
+    });
+  });
+
+  const captureURL = currentTabRecordPage(recordURL);
+  if (location.href !== captureURL) return;
+  const root = document.documentElement;
+  const notify = message => { void chrome.runtime.sendMessage(message).catch(() => {}); };
+  let ready = false;
+  let started = false;
+  let streamId;
+  let lastState;
+  function report() {
+    if (location.href !== captureURL) return;
+    if (!ready && root.dataset.reelExtensionReady === '1') {
+      ready = true;
+      notify({ type: 'REEL_TAB_CAPTURE_READY' });
+    }
+    if (!started || !root.dataset.reelExtensionState) return;
+    const state = {
+      type: 'REEL_TAB_CAPTURE_STATE',
+      state: root.dataset.reelExtensionState,
+      error: (root.dataset.reelExtensionError || '').replaceAll(streamId || '\u0000', '[redacted]'),
+      micPrompt: root.dataset.reelExtensionMicPermission === 'prompt',
+    };
+    const snapshot = JSON.stringify(state);
+    if (snapshot !== lastState) {
+      lastState = snapshot;
+      notify(state);
+    }
+    if (state.state === 'saved' || state.state === 'error') streamId = undefined;
+  }
+  new MutationObserver(report).observe(root, {
+    attributeFilter: ['data-reel-extension-ready', 'data-reel-extension-state', 'data-reel-extension-error', 'data-reel-extension-mic-permission'],
+  });
+  report();
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) return false;
+    if (message?.type === 'REEL_TAB_CAPTURE_START') {
+      if (location.href !== captureURL || !ready || started || typeof message.streamId !== 'string' || !message.streamId) return false;
+      streamId = message.streamId;
+      const detail = { streamId, mic: message.mic === true, tabAudio: message.tabAudio === true };
+      started = !document.dispatchEvent(new CustomEvent('reel-extension-start', { detail, cancelable: true }));
+      if (started) report();
+      else streamId = undefined;
+      sendResponse(started);
+    } else if (message?.type === 'REEL_TAB_CAPTURE_SET_PAUSED' && started &&
+               location.href === captureURL && typeof message.paused === 'boolean') {
+      const command = new CustomEvent('reel-extension-set-paused', { detail: message.paused, cancelable: true });
+      sendResponse(!document.dispatchEvent(command));
+    } else if (message?.type === 'REEL_TAB_CAPTURE_STOP' && started) {
+      const state = root.dataset.reelExtensionState;
+      const awaitingMic = state === 'preparing' && root.dataset.reelExtensionMicPermission === 'prompt';
+      const accepted = !document.dispatchEvent(new CustomEvent('reel-extension-stop', { cancelable: true }));
+      sendResponse({ accepted, awaitingMic, state });
+    } else if (message?.type === 'REEL_TAB_CAPTURE_PING') {
+      sendResponse(location.href === captureURL && ready);
+    }
+    return false;
+  });
+})();

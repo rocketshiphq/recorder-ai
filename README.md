@@ -1,31 +1,28 @@
 # Recorder AI
 
-Record your screen, a window, a region, or your camera. Save the video on your Mac and share it by link when your Reel deployment is configured.
+Record a screen, window, browser tab or camera and save or share the video.
 
-[Download for Mac](https://github.com/rocketshiphq/recorder-ai/releases/latest) · [Self-hosting guide](https://github.com/rocketshiphq/reel-open/blob/v1.2.30/docs/self-hosting.md) · [Open-source code](https://github.com/rocketshiphq/reel-open)
+[Download for Mac](https://github.com/rocketshiphq/recorder-ai/releases/latest) · [Mac entry point](Sources/RecorderAI/main.swift) · [Windows companion](desktop-windows/) · [Browser app](web/)
 
-## Install and use
+## Build for Mac
 
-Download [the Mac installer](https://github.com/rocketshiphq/recorder-ai/releases/latest), open the disk image, and drag **Reel Recorder** to Applications. It supports Apple silicon and Intel Macs running macOS 15 or later.
-
-Open Reel Recorder from Applications, then choose what to capture from its menu bar icon. Local recording works without an account. For the browser recorder or share links, follow the self-hosting guide.
-
-## Build from source
-
-The Mac build needs Xcode 26 or later.
+Use macOS 15 or later and Xcode 26 or later.
 
 ```sh
-git clone https://github.com/rocketshiphq/reel-open.git
-cd reel-open
-./scripts/build-app.sh
+git clone https://github.com/rocketshiphq/recorder-ai.git
+cd recorder-ai
+REEL_PRODUCT=recorder ./scripts/build-app.sh
+open "dist/Recorder AI.app"
 ```
 
-[Find the exact source commit for each installer](https://github.com/rocketshiphq/recorder-ai/releases).
+Run `swift test` from the repository root. See [self-hosting](docs/self-hosting.md) to configure online features with your own services.
 
-## Updates and feedback
+## Source and releases
 
-Use **Watch → Custom → Releases** on this repo to follow Recorder AI updates. Report product bugs or request features in [Issues](https://github.com/rocketshiphq/recorder-ai/issues). Send code contributions to the [shared Reel source repo](https://github.com/rocketshiphq/reel-open) so both apps benefit from fixes. This repo syncs stable Mac releases from that source.
+This repository publishes the desktop and web source for Recorder AI. The two apps share a Swift package, browser components and service code, so these directories appear in both product repositories. This source snapshot is based on upstream revision `128af5742c13ed8e18b3ddd48a93b051c08153c0` with deployment configuration and test data prepared for public use. The [release notes](https://github.com/rocketshiphq/recorder-ai/releases) identify the version of each Mac installer.
 
-Looking for [Notetaker AI](https://github.com/rocketshiphq/notetaker-ai)?
+Report issues or submit source changes here. The companion product is available in [its own repository](https://github.com/rocketshiphq/notetaker-ai).
 
-The Reel source is available under the [MIT License](https://github.com/rocketshiphq/reel-open/blob/main/LICENSE).
+## License
+
+[MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for bundled components.
