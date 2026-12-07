@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <script>
+    if (new URLSearchParams(location.search).get("source") === "tab") {
+      document.documentElement.classList.add("tab-launch");
+      if (window === window.top && matchMedia("(display-mode: standalone) and (pointer: fine)").matches) {
+        const width = Math.min(380, screen.availWidth);
+        const height = Math.min(360, screen.availHeight);
+        window.resizeTo(width, height);
+        const left = (screen.availLeft || 0) + Math.max(0, screen.availWidth - width - 16);
+        const top = (screen.availTop || 0) + Math.min(12, screen.availHeight - height);
+        window.moveTo(left, top);
+      }
+    }
+  </script>
+  <title>Recorder AI</title>
+  <meta name="theme-color" content="#ffffff">
+  <link id="recorder-manifest" rel="manifest">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./viewer.css">
+  <link rel="stylesheet" href="./meeting-calendar.css?v=20261119-choice1">
+  <link rel="stylesheet" href="./record.css?v=20261207-receipt">
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/record" id="recorder-home" aria-label="Recorder AI"><span class="dot"></span>Recorder AI</a>
+    <div class="actions" id="account">
+      <a class="button" href="#local-recordings">Local recordings</a>
+      <a class="button" href="/library" target="_blank" rel="noopener">Online library</a>
+      <a class="button" href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a>
+      <button id="install-reel" type="button" hidden>Install Recorder AI</button>
+      <span id="user" class="muted small"></span>
+      <button id="sign-in" type="button" class="primary" hidden>Sign in with Google</button>
+      <button id="sign-out" type="button" hidden>Sign out</button>
+    </div>
+  </header>
+
+  <main id="main">
+    <p id="unsupported" class="notice error" hidden>This browser can't record with Recorder AI. Use an up-to-date Google Chrome or Microsoft Edge on Windows or macOS.</p>
+    <p id="auth-msg" class="notice" hidden></p>
+
+    <details id="install-help" class="install-help" hidden>
+      <summary>Install Recorder AI</summary>
+      <p>In Chrome or Edge, choose Install app from the address bar or browser menu. On a Mac, you can also open Recorder AI in Safari and choose File → Add to Dock.</p>
+      <p>You can also record here without installing. Keep Recorder AI open until uploads finish. Shortcuts work while the recorder or its floating controls are focused. The browser asks you what to share for each new recording.</p>
+      <p>To record the current tab in Chrome or Edge, download the <a href="/downloads/reel-meeting-prompt-0.2.1.zip" download>Recorder AI extension</a> and unzip it. Open your browser’s extensions page, turn on Developer mode, choose Load unpacked, and select the unzipped folder. On Windows, the extension also adds global recording shortcuts.</p>
+    </details>
+    <p id="install-status" class="small muted" role="status"></p>
+    <div id="meeting-calendar-panel"></div>
+    <section class="recorder card" id="setup">
+      <div class="rec-head">
+        <h1 id="recording-heading">New recording</h1>
+        <label id="recording-kind-label" hidden>Recording type <select id="recording-kind"><option value="recording">Screen recording</option><option value="meeting">Meeting</option></select></label>
+        <p id="recording-intro" class="muted small">After you press Start, pick what to share: your entire screen, a window or a browser tab. Tick <b>Also share system audio</b> (screen) or <b>Also share tab audio</b> (tab) to include sound from your computer.</p>
+        <p id="window-picker-help" class="muted small" hidden>Press Record, then choose the window to share in your browser.</p>
+        <div id="tab-intro" class="muted small" hidden>
+          <details id="tab-tips"><summary>Tab recording tips</summary>
+            <p>Choose the tab you want to record. You can switch to another tab while Recorder AI keeps recording the one you chose. To include its sound, select tab audio below and turn on <b>Also share tab audio</b> in the picker.</p>
+            <p>Recordings can be downloaded here or saved online after you stop.</p>
+          </details>
+          <details id="safari-tab-help" hidden>
+            <summary>Recording a Safari tab on Mac?</summary>
+            <p>Safari shares windows. In Safari, choose <b>Window → Move Tab to New Window</b>. Click the Recorder AI icon in your Mac menu bar, choose <b>Window</b> and select that Safari window. Keep it on the same tab for the whole recording.</p>
+          </details>
+        </div>
+      </div>
+      <section id="meeting-setup" hidden>
+        <label>Calendar invitation <select id="meeting-calendar-invite"><option value="">Manual meeting — private Calls and recap to you</option></select></label>
+        <p id="meeting-calendar-status" class="muted small">Sign in to select a calendar invitation for team recaps.</p>
+        <label>Meeting title <input id="meeting-title" maxlength="200" placeholder="Meeting title"></label>
+        <label>Attendee emails <input id="meeting-attendees" placeholder="Emails, separated by commas"></label>
+        <p class="muted small">Records video, your microphone and computer sound. For Google Meet or Teams in a browser, share the meeting tab and tick <b>Also share tab audio</b>. For Zoom or Teams desktop, share your screen with system audio. Keep this window open until transcription finishes.</p>
+        <p class="muted small">Meeting audio is sent securely to OpenAI for transcription and AI meeting notes. Organization sign-in is required. The video stays in this browser unless you choose Share video. When signed in, its title and date appear in your private Meetings portal.</p>
+        <p class="muted small">New meeting notes are automatically saved in Notion. Recaps go to internal calendar invitees, including nonattendees; external invitees are excluded. A manual meeting without an invitation sends a recap only to you.</p>
+      </section>
+      <div id="ordinary-settings">
+      <div class="recorder-preview">
+        <video id="preview" class="preview" muted playsinline hidden aria-label="Camera preview"></video>
+        <div class="preview-empty" aria-hidden="true">◉</div>
+        <div class="preview-controls"><button id="preview-toggle" type="button">Check camera &amp; microphone</button><meter id="mic-meter" min="0" max="1" value="0" aria-label="Microphone level"></meter><span id="preview-status" role="status">Check your devices before recording. Camera backgrounds apply during recording.</span></div>
+      </div>
+      <div class="grid">
+        <label id="mode-setting">Record
+          <select id="mode">
+            <option value="screen">Screen, window or tab</option>
+            <option value="window">Window</option>
+            <option value="area">Area of a screen, window or tab</option>
+            <option value="camera">Camera only</option>
+          </select>
+        </label>
+        <label>Camera
+          <select id="camera"><option value="__off__">Camera off</option><option value="">Default camera</option></select>
+        </label>
+        <label>Microphone
+          <select id="mic"></select>
+        </label>
+        <label>Audio
+          <select id="audio">
+            <option value="micOnly">Microphone</option>
+            <option id="mic-tab-audio" value="micAndSystem">Microphone + system audio</option>
+            <option id="tab-audio" value="systemOnly">System audio only</option>
+            <option value="none">No audio</option>
+          </select>
+        </label>
+        <label>Transcription language
+          <select id="transcription-language"></select>
+        </label>
+      </div>
+      <div class="checks" id="tab-audio-controls" hidden>
+        <label><input type="checkbox" id="tab-microphone"> Microphone</label>
+        <label><input type="checkbox" id="tab-sound"> Tab audio</label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="camera-on"> Show camera bubble</label>
+        <label id="auto-upload-setting"><input type="checkbox" id="auto-upload"> Upload and share</label>
+      </div>
+      <details id="recording-settings" class="recording-settings"><summary>Recording settings</summary>
+      <div class="grid">
+        <label>Camera background
+          <select id="background">
+            <option value="none">None</option>
+            <option value="blur">Blur background</option>
+            <option value="image">Virtual background</option>
+          </select>
+        </label>
+        <label>Bubble size
+          <select id="bubble">
+            <option value="small">Small</option>
+            <option value="medium">Medium</option>
+            <option value="large">Large</option>
+          </select>
+        </label>
+        <label>Quality
+          <select id="quality">
+            <option value="p720">720p</option>
+            <option value="p1080">1080p</option>
+            <option value="p1440">1440p</option>
+            <option value="p2160">4K</option>
+          </select>
+        </label>
+        <label>Frame rate
+          <select id="fps">
+            <option value="24">24 fps</option>
+            <option value="30">30 fps</option>
+            <option value="60">60 fps</option>
+          </select>
+        </label>
+        <label>Countdown
+          <select id="countdown">
+            <option value="0">None</option>
+            <option value="1">1 s</option>
+            <option value="3">3 s</option>
+            <option value="5">5 s</option>
+          </select>
+        </label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="show-cursor"> Include pointer when supported</label>
+        <label id="copy-on-stop-setting"><input type="checkbox" id="copy-on-stop"> Copy link when I stop</label>
+        <label id="upload-mp4-setting"><input type="checkbox" id="upload-mp4"> Also upload an MP4 (downloads, transcript API)</label>
+        <label id="bg-image-row" hidden>Background image <input type="file" id="bg-image" accept="image/*"></label>
+      </div>
+      </details>
+      </div>
+      <div class="start-row">
+        <button id="start" type="button" class="primary big">Start recording</button>
+        <span class="muted small" id="shortcut-hint">Ctrl+Alt+R start/stop · Ctrl+Alt+P pause · Ctrl+Alt+Backspace cancel (while this tab or the bubble is focused)</span>
+      </div>
+      <button id="tab-library-toggle" type="button" hidden aria-expanded="false" aria-controls="local-recordings">Saved recordings</button>
+      <p id="tab-picker-help" class="muted small" hidden>For the tab you’re already on, open Recorder AI in Chrome’s toolbar.</p>
+
+    </section>
+
+    <section class="card live" id="live" hidden>
+      <div class="live-row">
+        <span class="rec-dot"></span>
+        <strong id="live-state">Recording</strong>
+        <span id="live-time" class="time">0:00</span>
+        <span id="live-upload" class="muted small"></span>
+        <span class="spacer"></span>
+        <button id="pause" type="button">Pause</button>
+        <button id="draw" type="button" aria-haspopup="dialog" hidden>Draw</button>
+        <button id="restart" type="button" title="Discard and start again with the same screen">Restart</button>
+        <button id="cancel" type="button">Cancel</button>
+        <button id="stop" type="button" class="primary">Stop</button>
+      </div>
+      <button type="button" id="float-tab-controls" hidden>Show floating controls</button>
+      <p id="countdown-big" class="countdown" hidden></p>
+      <p class="muted small" id="live-hint"></p>
+    </section>
+
+    <section class="card share-receipt" id="last" aria-label="Recording result" hidden>
+      <img id="last-thumb" alt="" hidden>
+      <div class="receipt-body">
+        <strong id="last-status" role="status">Share link ready</strong>
+        <span id="last-title" class="muted small"></span>
+        <a id="last-link" target="_blank" rel="noopener" hidden></a>
+        <div class="receipt-actions">
+          <button id="last-library" type="button">Show in library</button>
+          <button id="last-copy" type="button" hidden>Copy link</button>
+        </div>
+      </div>
+      <button id="last-dismiss" type="button" aria-label="Dismiss recording notification">×</button>
+    </section>
+
+    <section class="library" id="local-recordings">
+      <div class="lib-head"><h2>Your recordings</h2><span class="muted small">Stored in this browser; uploaded ones are also on the web.</span>
+        <a id="previous-browser-recordings" class="small" target="_blank" rel="noopener" hidden>Previous browser recordings</a>
+      </div>
+      <button id="import-video" type="button">Import MP4</button>
+      <input id="local-video-file" type="file" accept="video/mp4,.mp4" hidden>
+      <ol id="list" class="rec-list"></ol>
+      <p id="empty" class="muted">No recordings yet.</p>
+    </section>
+  </main>
+
+  <dialog id="draw-dialog" aria-labelledby="draw-title" aria-describedby="draw-status">
+    <h3 id="draw-title">Draw on recording</h3>
+    <p id="draw-status" class="draw-status" role="status">Recording paused. Close the preview, then select Resume to record with your marks.</p>
+    <div class="draw-tools">
+      <label>Tool
+        <select id="draw-tool">
+          <option value="pen">Pen</option>
+          <option value="highlighter">Highlighter</option>
+          <option value="arrow">Arrow</option>
+          <option value="rectangle">Rectangle</option>
+        </select>
+      </label>
+      <label>Color
+        <select id="draw-color">
+          <option value="#ff334f">Red</option>
+          <option value="#ffdc43">Yellow</option>
+          <option value="#5bc9ff">Blue</option>
+          <option value="#ffffff">White</option>
+          <option value="#1d1d1f">Black</option>
+        </select>
+      </label>
+      <button id="draw-undo" type="button" disabled>Undo</button>
+      <button id="draw-clear" type="button" disabled>Clear marks</button>
+    </div>
+    <video id="draw-video" muted playsinline hidden></video>
+    <canvas id="draw-preview" aria-label="Recording preview. Draw using a mouse, pen, or touch."></canvas>
+    <div class="dialog-actions">
+      <button id="draw-close" type="button" class="primary">Close preview</button>
+    </div>
+  </dialog>
+
+  <dialog id="meeting-notes-dialog">
+    <h3 id="meeting-notes-title">Meeting notes</h3>
+    <p id="meeting-notes-status" class="muted small" role="status"></p>
+    <p class="muted small">AI meeting notes include decisions and action items.</p>
+    <p id="meeting-summary"></p>
+    <pre id="meeting-transcript" class="meeting-transcript"></pre>
+    <p id="meeting-notion-status" role="status"></p>
+    <a id="meeting-notion-link" target="_blank" rel="noopener" hidden>Open notes in Notion</a>
+    <div class="dialog-actions">
+      <button id="meeting-retranscribe" type="button">Transcribe</button>
+      <button id="meeting-download-transcript" type="button">Download transcript</button>
+      <button id="meeting-send-notion" type="button">Send notes to Notion</button>
+      <button id="meeting-notes-close" type="button">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="share-dialog">
+    <form method="dialog" id="share-form">
+      <h3>Sharing</h3>
+      <p class="muted small" id="share-title"></p>
+      <label>Password <input type="password" id="share-password" autocomplete="new-password" placeholder="Leave empty to keep the current setting"></label>
+      <label class="inline"><input type="checkbox" id="share-remove"> Remove password</label>
+      <label>Link expires
+        <select id="share-expiry">
+          <option value="keep">Keep current</option>
+          <option value="never">Never</option>
+          <option value="hour">In 1 hour</option>
+          <option value="day">In 1 day</option>
+          <option value="week">In 7 days</option>
+          <option value="month">In 30 days</option>
+        </select>
+      </label>
+      <p class="error small" id="share-error" hidden></p>
+      <div class="dialog-actions"><button value="cancel" formnovalidate>Cancel</button><button id="share-save" value="save" class="primary">Save</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="region-dialog" aria-labelledby="region-title" aria-describedby="region-help">
+    <form method="dialog">
+      <h3 id="region-title">Choose a recording area</h3>
+      <p id="region-help" class="small muted">Drag over the preview, or set the edges in source pixels. Only the selected area is included in the video.</p>
+      <p id="region-status" class="small muted" role="status">Waiting for the shared picture…</p>
+      <div id="region-preview" hidden>
+        <video id="region-video" aria-label="Preview of the shared source" muted playsinline></video>
+        <div id="region-outline" aria-hidden="true" hidden></div>
+      </div>
+      <fieldset id="region-edges" class="grid" disabled aria-label="Recording area edges in source pixels">
+        <label for="region-left">Left <input type="number" id="region-left" min="0" step="1" required></label>
+        <label for="region-top">Top <input type="number" id="region-top" min="0" step="1" required></label>
+        <label for="region-right">Right <input type="number" id="region-right" min="0" step="1" required></label>
+        <label for="region-bottom">Bottom <input type="number" id="region-bottom" min="0" step="1" required></label>
+      </fieldset>
+      <div class="dialog-actions">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button id="region-confirm" value="record" class="primary" disabled>Record this area</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="trim-dialog">
+    <form method="dialog" id="trim-form">
+      <h3>Trim</h3>
+      <p class="muted small">Viewers only see the part between start and end. The original stays intact; downloads get a trimmed copy.</p>
+      <video id="trim-video" controls playsinline></video>
+      <div class="trim-row">
+        <label>Start (s) <input type="number" id="trim-start" step="0.1" min="0"></label>
+        <button type="button" id="trim-set-start">Use current time</button>
+        <label>End (s) <input type="number" id="trim-end" step="0.1" min="0"></label>
+        <button type="button" id="trim-set-end">Use current time</button>
+      </div>
+      <div class="dialog-actions"><button value="cancel" formnovalidate>Cancel</button><button value="clear" formnovalidate>Remove trim</button><button value="save" class="primary">Save</button></div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <footer class="foot muted small"><a href="/notetaker" class="muted">Notetaker AI meetings</a></footer>
+  <script type="module" src="./reel/install.js?v=20261204-notetaker-qa"></script>
+  <script type="module" src="./record.js?v=20261207-window-frame"></script>
+</body>
+</html>
