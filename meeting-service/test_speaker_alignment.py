@@ -209,15 +209,15 @@ def test_unavailable_transcript_preserves_legacy_text_and_segments():
         assert result['text'] == transcript_text(segments) == '  First line.\n\n Next line. '
 
 
-LONG_AVA = ('We reviewed the readings on the telescope and found one bright point in the sky while '
-            'the smaller lens gave us a wider view of the nearby cluster of stars')
-LONG_BEN = ('I will send the new star chart with the selected coordinates by Friday so we can decide '
-            'which lens we should put into the telescope for the next field trip')
+LONG_AVA = ('We reviewed the weekly numbers for the campaign and the install rate held steady while '
+            'the trial conversion stayed lower than the benchmark we agreed on last month')
+LONG_BEN = ('I will send the updated report with the organic figures by Friday and then we can decide '
+            'whether the budget should move toward the newer creative batch next week')
 
 
 def test_fuller_captions_become_the_transcript_with_every_line_named():
     # The ASR chunk worded things differently and dropped half the conversation.
-    asr = 'We looked at the telescope readings. New chart comes Friday.'
+    asr = 'We looked at weekly numbers, install rate steady. Report comes Friday.'
     result = align(asr, caption(60, 75, LONG_AVA, 'Ava'), caption(74, 90, LONG_BEN, 'Ben', speaker_id='ben-id'),
                    caption(91, 92, 'Thanks everyone', 'Ava'))
     parts = result['segments']
@@ -254,21 +254,21 @@ def test_partial_capture_is_labelled_partial_and_thin_captions_keep_the_asr_tran
 
 
 def test_caption_lines_that_meet_shows_again_appear_once():
-    line = ('The checklist for the science fair tells us to focus on alignment and '
-            'illumination before we paint the tabletop telescope or pack it into the blue crate')
-    grown = line + ' and decide which mirrors we polish first this afternoon'
+    line = ('Yeah I think the important thing to know about our company is that we focus on retention and '
+            'monetisation rather than acquisition and that shapes every decision we make about pricing')
+    grown = line + ' and about which markets we enter first next year'
     result = align('Short chunk.',
-                   caption(10, 20, line, 'Jules'),
+                   caption(10, 20, line, 'Asya'),
                    caption(21, 22, 'Right', 'Sam'),
-                   caption(23, 40, grown, 'Jules'),            # the same line, grown longer
-                   caption(41, 42, line, 'Jules'),             # shown again after it scrolled
+                   caption(23, 40, grown, 'Asya'),            # the same line, grown longer
+                   caption(41, 42, line, 'Asya'),             # shown again after it scrolled
                    caption(60, 75, LONG_BEN, 'Sam'),
-                   caption(80, 95, ' '.join(grown.split()[12:]) + ' and that is all', 'Jules'))  # re-shows the tail
+                   caption(80, 95, ' '.join(grown.split()[12:]) + ' and that is all', 'Asya'))  # re-shows the tail
     text = result['text']
-    assert text.count('focus on alignment') == 1
-    assert text.count('which mirrors we polish first') == 1
+    assert text.count('focus on retention') == 1
+    assert text.count('which markets we enter first') == 1
     assert 'and that is all' in text
-    assert [part['speaker_name'] for part in result['segments']][0] == 'Jules' and result['segments'][-1]['speaker_name'] == 'Jules'
+    assert [part['speaker_name'] for part in result['segments']][0] == 'Asya' and result['segments'][-1]['speaker_name'] == 'Asya'
     assert 'Right' in text and LONG_BEN in text
     assert all(a['start'] <= a['end'] <= b['start'] for a, b in zip(result['segments'], result['segments'][1:]))
 
@@ -294,19 +294,19 @@ def test_caption_led_transcripts_give_the_summariser_named_dialogue():
 
 def test_call_display_names_are_linked_to_invited_emails_only_when_unambiguous():
     from cloud_processing import speaker_name_hints
-    attendees = ['ana@cedar.example', 'cam@linden.example', 'sam.lee@example.net', 'sam.ray@example.net', 'robin@cedar.example']
-    parts = [{'speaker_name': name} for name in ('Ana Vale', 'Cam Shore', 'Sam Lee', 'Robin', 'Robin R', 'Guest 7')]
-    hints = speaker_name_hints(attendees, {'cam@linden.example': 'Cameron'}, parts)
-    assert hints == {'ana@cedar.example': 'Ana Vale', 'cam@linden.example': 'Cameron'}
+    attendees = ['avery@northwind.example', 'andy@client.example', 'sam.lee@x.com', 'sam.ray@x.com', 'quinn@northwind.example']
+    parts = [{'speaker_name': name} for name in ('Avery Stone', 'Andy Chang', 'Sam Lee', 'Quinn', 'Quinn R', 'Guest 7')]
+    hints = speaker_name_hints(attendees, {'andy@client.example': 'Andrew'}, parts)
+    assert hints == {'avery@northwind.example': 'Avery Stone', 'andy@client.example': 'Andrew'}
 
 
 def test_an_explicit_request_naming_an_invited_person_sets_the_owner():
     from speech import _grounded_owner, attendee_context
-    context = attendee_context(['riley@cedar.example', 'ana@cedar.example'])
-    evidence = 'I would ask riley to test the paper airplane design before lunch'
+    context = attendee_context(['harper@northwind.example', 'avery@northwind.example'])
+    evidence = 'But I would ask harper to already test the registration experience in the current website'
     text = 'Intro. ' + evidence + '. Thanks.'
-    assert _grounded_owner('riley', evidence, text, context, 'test the paper airplane design') == 'riley@cedar.example' or \
-        _grounded_owner('riley', evidence, text, context, 'test the paper airplane design')
-    assert _grounded_owner('riley', 'Riley will not test the paper airplane design', text + ' Riley will not test the paper airplane design',
-                           context, 'test the paper airplane design') == ''
+    assert _grounded_owner('harper', evidence, text, context, 'test the registration experience') == 'harper@northwind.example' or \
+        _grounded_owner('harper', evidence, text, context, 'test the registration experience')
+    assert _grounded_owner('harper', 'Harper will not test the registration experience', text + ' Harper will not test the registration experience',
+                           context, 'test the registration experience') == ''
 

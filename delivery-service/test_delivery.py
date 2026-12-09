@@ -6,19 +6,20 @@ from unittest.mock import Mock, patch
 from app import internal_recipients, canonical_occurrence, DeliveryError
 
 
-EXAMPLE_CONFIG = {
-    'REEL_ORGANIZATION_DOMAIN': 'cedar.example',
+ORG_CONFIG = {
+    'REEL_ORGANIZATION_DOMAIN': 'northwind.example',
     'REEL_FIREBASE_PROJECT': 'demo-reel',
-    'REEL_ALLOWED_ORIGINS': 'https://notes.cedar.example',
-    'REEL_NOTES_BASE_URL': 'https://notes.cedar.example/reel',
+    'REEL_ALLOWED_ORIGINS': 'https://library.northwind.example',
+    'REEL_NOTES_BASE_URL': 'https://library.northwind.example/reel',
+    'NOTION_DELIVERY_OWNERS': 'owner@northwind.example',
 }
 
 
-@patch.dict('os.environ', EXAMPLE_CONFIG)
+@patch.dict('os.environ', ORG_CONFIG)
 class ContractTests(unittest.TestCase):
     def test_recipients_use_calendar_only_and_exact_domain(self):
-        event = {'attendees': [{'email': 'nonattendee@cedar.example', 'responseStatus': 'declined'}, {'email': 'external@example.com'}, {'email': 'x@cedar.example.evil'}], 'organizer': {'email': 'owner@cedar.example'}}
-        self.assertEqual(internal_recipients(event), ['nonattendee@cedar.example', 'owner@cedar.example'])
+        event = {'attendees': [{'email': 'nonattendee@northwind.example', 'responseStatus': 'declined'}, {'email': 'external@example.com'}, {'email': 'x@northwind.example.evil'}], 'organizer': {'email': 'owner@northwind.example'}}
+        self.assertEqual(internal_recipients(event), ['nonattendee@northwind.example', 'owner@northwind.example'])
 
     def test_identity_uses_original_occurrence(self):
         self.assertEqual(canonical_occurrence({'iCalUID':'abc', 'originalStartTime': {'dateTime':'2026-11-10T11:00:00+01:00'}}), ('abc', '2026-11-10T10:00:00Z'))
@@ -50,13 +51,13 @@ class CalendarSelections:
     def load(self, key):
         return self.states.get(key), 1
 
-@patch.dict('os.environ', EXAMPLE_CONFIG)
+@patch.dict('os.environ', ORG_CONFIG)
 class ResolutionTests(unittest.TestCase):
     def test_exact_resolution_and_forged_client_list_has_no_role(self):
         from app import resolve_occurrence
-        event = {'iCalUID':'uid', 'start': {'dateTime':'2026-11-10T10:00:00Z'}, 'attendees':[{'email':'invited@cedar.example', 'responseStatus':'needsAction'}], 'organizer': {'email':'owner@cedar.example'}}
+        event = {'iCalUID':'uid', 'start': {'dateTime':'2026-11-10T10:00:00Z'}, 'attendees':[{'email':'invited@northwind.example', 'responseStatus':'needsAction'}], 'organizer': {'email':'owner@northwind.example'}}
         found = resolve_occurrence(Service([event]), {'ical_uid':'uid', 'occurrence_start':'2026-11-10T10:00:00Z'}, ('primary',))
-        self.assertEqual(internal_recipients(found), ['invited@cedar.example', 'owner@cedar.example'])
+        self.assertEqual(internal_recipients(found), ['invited@northwind.example', 'owner@northwind.example'])
 
     def test_unknown_identity_fails(self):
         from app import resolve_occurrence
@@ -67,7 +68,7 @@ class ResolutionTests(unittest.TestCase):
     def test_ambiguous_copies_fail_closed(self):
         from app import resolve_occurrence
         base = {'iCalUID':'uid', 'start': {'dateTime':'2026-11-10T10:00:00Z'}}
-        events = [{**base, 'attendees':[{'email':'a@cedar.example'}]}, {**base, 'attendees':[{'email':'b@cedar.example'}]}]
+        events = [{**base, 'attendees':[{'email':'a@northwind.example'}]}, {**base, 'attendees':[{'email':'b@northwind.example'}]}]
         with self.assertRaises(DeliveryError):
             resolve_occurrence(Service(events), {'ical_uid':'uid', 'occurrence_start':'2026-11-10T10:00:00Z'}, ('primary',))
 
@@ -97,11 +98,11 @@ class ReadbackTests(unittest.TestCase):
         verify_notion_transcript(Notion(), 'id', 'complete')
         with self.assertRaises(DeliveryError): verify_notion_transcript(Notion(), 'id', 'complete missing words')
 
-@patch.dict('os.environ', EXAMPLE_CONFIG)
+@patch.dict('os.environ', ORG_CONFIG)
 class MessageTests(unittest.TestCase):
     def test_greeting_and_escape(self):
         from app import recap_message
-        message = recap_message(['alex@cedar.example'], 'Meeting', '<script> & more', 'https://notion.so/x?a=1&b=2', 'x@cedar.example')
+        message = recap_message(['alex@northwind.example'], 'Meeting', '<script> & more', 'https://notion.so/x?a=1&b=2', 'x@northwind.example')
         plain, html = [part.get_payload(decode=True).decode() for part in message.get_payload()]
         self.assertTrue(plain.startswith('Hi Alex,'))
         self.assertIn('&lt;script&gt; &amp; more', html)
@@ -117,12 +118,12 @@ class MessageTests(unittest.TestCase):
             '```shell\necho ** <file>\n```\nRaw <img src=x> and unmatched ** stay.'
         )
         notes_url = 'https://example.com/reel#meetings/abc'
-        message = recap_message(['alex@cedar.example', 'sam@cedar.example'], 'Meeting',
-                                summary, notes_url, 'meeting@cedar.example')
+        message = recap_message(['alex@northwind.example', 'sam@northwind.example'], 'Meeting',
+                                summary, notes_url, 'meeting@northwind.example')
         plain, html = [part.get_payload(decode=True).decode() for part in message.get_payload()]
 
-        self.assertEqual(message['To'], 'alex@cedar.example, sam@cedar.example')
-        self.assertEqual(message['Message-ID'], '<meeting@cedar.example>')
+        self.assertEqual(message['To'], 'alex@northwind.example, sam@northwind.example')
+        self.assertEqual(message['Message-ID'], '<meeting@northwind.example>')
         self.assertEqual(message['Subject'], 'Meeting recap: Meeting')
         self.assertIn('Outcome\nAgreed to ship.\n\nKey points\n• Timeline: Tuesday', plain)
         self.assertIn('Decisions\n1. Keep the existing plan.\n2) Keep the existing dates.', plain)
@@ -137,13 +138,13 @@ class MessageTests(unittest.TestCase):
         self.assertIn('Raw &lt;img src=x&gt; and unmatched ** stay.', html)
         self.assertIn(f'<a href="{notes_url}">Meeting notes</a>', html)
 
-@patch.dict('os.environ', EXAMPLE_CONFIG)
+@patch.dict('os.environ', ORG_CONFIG)
 class CalendarEndpointTests(unittest.TestCase):
     def test_lists_eligible_without_join_url_or_passcode(self):
         from app import create_app
-        event = {'id':'instance', 'iCalUID':'uid', 'summary':'Review', 'start':{'dateTime':'2026-11-10T11:00:00Z'}, 'originalStartTime':{'dateTime':'2026-11-10T10:00:00Z'}, 'hangoutLink':'https://meet.google.com/abc-defg-hij?pwd=secret', 'attendees':[{'email':'person@cedar.example'}]}
+        event = {'id':'instance', 'iCalUID':'uid', 'summary':'Review', 'start':{'dateTime':'2026-11-10T11:00:00Z'}, 'originalStartTime':{'dateTime':'2026-11-10T10:00:00Z'}, 'hangoutLink':'https://meet.google.com/abc-defg-hij?pwd=secret', 'attendees':[{'email':'person@northwind.example'}]}
         hidden = {**event, 'id':'hidden', 'summary':'[PRIVATE] hidden'}
-        claims = {'iss':'https://securetoken.google.com/demo-reel', 'aud':'demo-reel', 'sub':'user', 'email_verified':True, 'email':'owner@cedar.example'}
+        claims = {'iss':'https://securetoken.google.com/demo-reel', 'aud':'demo-reel', 'sub':'user', 'email_verified':True, 'email':'owner@northwind.example'}
         selections = CalendarSelections()
         selections.select(claims['email'], claims['sub'])
         app = create_app(lambda token:claims, lambda email:Service([event, hidden]), calendar_store=selections)
@@ -152,15 +153,15 @@ class CalendarEndpointTests(unittest.TestCase):
         events = response.get_json()['events']
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['calendar']['occurrence_start'], '2026-11-10T10:00:00Z')
-        self.assertEqual(events[0]['calendar']['calendar_id'], 'owner@cedar.example')
+        self.assertEqual(events[0]['calendar']['calendar_id'], 'owner@northwind.example')
         import hashlib
-        self.assertEqual(events[0]['id'], hashlib.sha256('owner@cedar.example\0instance\0' .encode() + b'2026-11-10T11:00:00Z').hexdigest())
+        self.assertEqual(events[0]['id'], hashlib.sha256('owner@northwind.example\0instance\0' .encode() + b'2026-11-10T11:00:00Z').hexdigest())
         self.assertNotIn('secret', response.get_data(as_text=True))
         self.assertNotIn('meet.google.com', response.get_data(as_text=True))
 
     def test_rejects_unverified_and_suffix_domain(self):
         from app import create_app
-        for email, verified in [('x@cedar.example.evil', True), ('x@cedar.example', False)]:
+        for email, verified in [('x@northwind.example.evil', True), ('x@northwind.example', False)]:
             claims = {'iss':'https://securetoken.google.com/demo-reel', 'aud':'demo-reel', 'sub':'user', 'email_verified':verified, 'email':email}
             response = create_app(lambda token:claims).test_client().get('/delivery/calendar', headers={'Authorization':'Bearer token'})
             self.assertEqual(response.status_code, 401)
@@ -168,7 +169,7 @@ class CalendarEndpointTests(unittest.TestCase):
     def test_unselected_disabled_and_wrong_uid_do_not_read_google_events(self):
         from app import create_app
         claims = {'iss':'https://securetoken.google.com/demo-reel', 'aud':'demo-reel',
-                  'sub':'user', 'email_verified':True, 'email':'owner@cedar.example'}
+                  'sub':'user', 'email_verified':True, 'email':'owner@northwind.example'}
         selections, factory = CalendarSelections(), Mock()
         client = create_app(lambda _: claims, factory, calendar_store=selections).test_client()
         for update in (None, {'enabled':False, 'uid':'user'}, {'enabled':True, 'uid':'different-user'}):
@@ -182,7 +183,7 @@ class CalendarEndpointTests(unittest.TestCase):
     def test_discovery_uses_only_saved_calendars_and_ignores_revoked_access(self):
         from app import create_app
         claims = {'iss':'https://securetoken.google.com/demo-reel', 'aud':'demo-reel',
-                  'sub':'user', 'email_verified':True, 'email':'owner@cedar.example'}
+                  'sub':'user', 'email_verified':True, 'email':'owner@northwind.example'}
         selections = CalendarSelections()
         selections.select(claims['email'], uid='user', ids=('shared', 'revoked'))
         event = {'id':'event', 'iCalUID':'uid', 'summary':'Shared review', 'start':{'dateTime':'2026-11-10T11:00:00Z'},
@@ -227,9 +228,9 @@ class BindingTests(unittest.TestCase):
             def load(self, key): return self.state.get(key), 1 if key in self.state else 0
             def cas(self, key, value, generation): self.state[key] = value
         store = Store()
-        bind_recording(store, 'owner@cedar.example', 'recording', 'hash1', 'occurrence')
-        bind_recording(store, 'owner@cedar.example', 'recording', 'hash1', 'occurrence')
-        with self.assertRaises(DeliveryError): bind_recording(store, 'owner@cedar.example', 'recording', 'hash2', 'occurrence')
+        bind_recording(store, 'owner@northwind.example', 'recording', 'hash1', 'occurrence')
+        bind_recording(store, 'owner@northwind.example', 'recording', 'hash1', 'occurrence')
+        with self.assertRaises(DeliveryError): bind_recording(store, 'owner@northwind.example', 'recording', 'hash2', 'occurrence')
 
 class ClaimTests(unittest.TestCase):
     def test_claim_rejects_stale_checkpoint_and_reuses_confirmed_receipt(self):
@@ -256,7 +257,7 @@ class ClaimTests(unittest.TestCase):
 class LegacyCalendarReferenceTests(unittest.TestCase):
     def setUp(self):
         import hashlib
-        self.owner='owner@cedar.example'
+        self.owner='owner@northwind.example'
         self.event={'id':'instance','iCalUID':'calendar-uid','summary':'Historical meeting','start':{'dateTime':'2026-10-01T10:00:00Z'},'originalStartTime':{'dateTime':'2026-09-30T10:00:00Z'},'attendees':[{'email':self.owner}]}
         self.reference={'legacy_occurrence_id':hashlib.sha256((self.owner+'\0instance\0'+'2026-10-01T10:00:00Z').encode()).hexdigest(),'occurrence_start':'2026-10-01T10:00:00Z'}
     def service(self,events):

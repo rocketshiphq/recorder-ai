@@ -10,8 +10,8 @@
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js" crossorigin>
-  <link rel="stylesheet" href="./library.css?v=20261202-notetaker-entry">
-  <script type="module" src="./library.js?v=20261204-notetaker-qa"></script>
+  <link rel="stylesheet" href="./library.css?v=20261208-calendar">
+  <script type="module" src="./library.js?v=20261208-calendar"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -37,7 +37,8 @@
     <main class="main-area">
       <header class="topbar">
         <label class="search" aria-label="Search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search meetings" disabled></label>
-        <div class="account-actions"><a class="button secondary" data-notetaker-download href="https://github.com/rocketshiphq/notetaker-ai/releases/latest">Download for Mac</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
+        <div class="account-actions">
+          <a class="button secondary" data-notetaker-download href="https://github.com/rocketshiphq/notetaker-ai/releases/latest">Download for Mac</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
       </header>
       <section class="page-content">
         <div class="heading-row">

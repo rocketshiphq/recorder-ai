@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self';">
+  <title>Meeting recording prompt</title>
+  <link rel="stylesheet" href="/attended-prompt.css">
+  <script defer src="/attended-prompt.js"></script>
+</head>
+<body>
+  <main>
+    <div class="mark" aria-hidden="true">N</div>
+    <div class="copy">
+      <p class="eyebrow">NOTETAKER AI</p>
+      <h1>Meeting detected</h1>
+      <p class="platform" id="platform"></p>
+      <p id="status" aria-live="polite"></p>
+      <p id="delivery" hidden>Calendar invitees get a summary. Verified attendees can get a private recording link.</p>
+    </div>
+    <div class="actions">
+      <button id="skip" class="quiet" type="button">Skip</button>
+      <button id="record" class="primary" type="button">Record now</button>
+      <button id="record-microphone" class="primary" type="button" hidden>Record with microphone</button>
+    </div>
+  </main>
+</body>
+</html>

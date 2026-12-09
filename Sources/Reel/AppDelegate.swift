@@ -98,7 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        let meetingRoutes: Set<String> = ["home", "meetings", "meeting-setup", "join-meeting", "meeting-link"]
+        let meetingRoutes: Set<String> = ["home", "meetings", "meeting-setup", "join-meeting", "meeting-link",
+                                          "record-open-call", "resume-meeting"]
         for url in urls where url.scheme == product.urlScheme {
             let route = url.host ?? ""
             // Meeting links belong to Reel Notetaker once it is installed.
@@ -107,6 +108,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             switch url.host {
             case "record", "toggle": RecorderController.shared.toggle()
             case "stop": RecorderController.shared.stop()
+            case "record-open-call", "resume-meeting":
+                let fields = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                if route == "record-open-call", fields.isEmpty {
+                    recordOpenCall(nil)
+                } else if fields.count == 1, fields[0].name == "id", let id = fields[0].value,
+                          id.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
+                    Task {
+                        await model.waitForInitialAccount()
+                        await MeetingJoinCoordinator.shared.refresh(allowAutomaticJoin: false)
+                        if route == "resume-meeting" {
+                            guard let invitation = MeetingJoinCoordinator.shared.invitationForRecovery(cloudID: id),
+                                  let note = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
+                                                                          owner: model.account?.userID, now: Date()) else {
+                                Toast.show("No saved note matches this ongoing meeting on this Mac.", isError: true)
+                                return
+                            }
+                            continueSavedMeetingRecording(note)
+                        } else {
+                            recordAfterCloudFailure(id)
+                        }
+                    }
+                }
             case "library": openWebLibrary()
             case "local-library": showLibrary()
             case "home":
@@ -432,11 +455,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let recorder = RecorderController.shared
         var target: ActiveMeeting?
         while true {
-            let calls = ActiveMeetingDetector.currentMeetings().filter { call in
+            let scan = ActiveMeetingDetector.currentMeetings()
+            let calls = scan.meetings.filter { call in
                 selected.map { call.matches($0) } ?? true
             }
             if !calls.isEmpty {
-                switch chooseOpenCall(calls, for: selected) {
+                switch chooseOpenCall(calls, for: selected, timedOut: scan.timedOut) {
                 case .call(let choice): target = choice
                 case .manual: break
                 case .link: showMeetingLinkEntry(); return
@@ -447,10 +471,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             let accessibility = ActiveMeetingDetector.accessibilityAvailable
             let alert = NSAlert()
             alert.messageText = accessibility ? "No open call found" : "Allow Accessibility to find your call"
-            if accessibility {
+            if accessibility && scan.timedOut {
+                alert.messageText = "Couldn’t finish checking your meeting tabs"
+                alert.informativeText = "Choose your meeting window to record now, or select the call tab in your browser and try again."
+            } else if accessibility {
                 alert.informativeText = selected == nil
-                    ? "Join a Google Meet, Zoom, or Teams call in Chrome and select its tab, then try again. For a desktop meeting app, choose its window."
-                    : "Open this meeting in Chrome and select its call tab, then try again. Choosing a window starts a manual recording."
+                    ? "Join your call in Safari, Chrome, or Edge and select its tab, then try again. For a desktop meeting app, choose its window."
+                    : "Open this meeting in Safari, Chrome, or Edge and select its call tab, then try again. Choosing a window starts a manual recording."
             } else {
                 alert.informativeText = "Allow \(productName) in System Settings → Privacy & Security → Accessibility, then try again. You can also choose a meeting window manually."
             }
@@ -491,6 +518,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
         }
+        if let calendar, let saved = model.existingMeeting(forOccurrence: calendar.id) {
+            continueSavedMeetingRecording(saved)
+            return
+        }
         if let target, MeetingJoinCoordinator.shared.blocksAttendedRoom(target) {
             Toast.show("Notetaker is already handling this meeting.", isError: true)
             return
@@ -503,6 +534,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
     }
 
+    func continueSavedMeetingRecording(_ proposed: Recording) {
+        let joining = MeetingJoinCoordinator.shared
+        guard let occurrence = proposed.meeting?.calendarOccurrenceID,
+              let invitation = joining.visibleMeetings.first(where: { $0.id == occurrence }),
+              let cloudID = joining.recoveryCloudID(for: invitation),
+              let recording = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
+                                                             owner: model.account?.userID, now: Date()),
+              recording.id == proposed.id else {
+            Toast.show("No single saved note can be continued for this meeting.", isError: true)
+            return
+        }
+        beginApprovedLocalCapture(invitation, cloudID: cloudID, resumeID: recording.id)
+    }
+
+    private func recordAfterCloudFailure(_ cloudID: String) {
+        let joining = MeetingJoinCoordinator.shared
+        guard let cloud = joining.visibleCloudMeetings.first(where: { $0.id == cloudID }),
+              cloud.permitsLocalFallback(at: Date()) else {
+            Toast.show("Local fallback is unavailable for this meeting.", isError: true)
+            return
+        }
+        let invitation = cloud.calendarInvitation
+        let candidate = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
+                                                       owner: model.account?.userID, now: Date())
+        if candidate == nil, model.existingMeeting(forOccurrence: invitation.id) != nil {
+            Toast.show("This meeting already has a note on this Mac.", isError: true)
+            return
+        }
+        beginApprovedLocalCapture(invitation, cloudID: cloud.id, resumeID: candidate?.id, cloudFallback: true)
+    }
+
+    private func beginApprovedLocalCapture(_ invitation: CalendarMeeting, cloudID: String, resumeID: String?,
+                                           cloudFallback: Bool = false) {
+        let joining = MeetingJoinCoordinator.shared
+        let now = Date()
+        let expiresAt = invitation.end
+        if cloudFallback {
+            guard let failure = joining.visibleCloudMeetings.first(where: { $0.id == cloudID }),
+                  failure.permitsLocalFallback(at: now) else { return }
+        }
+        guard ProductOwnership.ownsMeetings, !model.isBusy, !joining.busy, now < expiresAt,
+              let claim = joining.continuationClaim(for: cloudID, expiresAt: expiresAt) else { return }
+        let scan = ActiveMeetingDetector.currentMeetings()
+        let matches = scan.meetings.filter { $0.matches(invitation) }
+        guard !scan.timedOut, matches.count == 1, let target = matches.first else {
+            let message = scan.timedOut ? "Couldn’t finish checking your meeting tabs. Select the meeting tab and try again."
+                : !ActiveMeetingDetector.accessibilityAvailable ? "Allow Accessibility so Notetaker can verify your meeting."
+                : "Join this meeting in Safari, Chrome, or Edge and select its call tab before taking notes."
+            Toast.show(message, isError: true)
+            return
+        }
+        guard !joining.visibleMeetings.contains(where: {
+            $0.id != invitation.id && !$0.cancelled && $0.start <= now && now < $0.end && target.matches($0)
+        }) else {
+            Toast.show("More than one current invitation matches this call. No recording was started.", isError: true)
+            return
+        }
+        if !cloudFallback, joining.blocksAttendedRoom(target) {
+            Toast.show("Notetaker is already handling this meeting.", isError: true)
+            return
+        }
+        let consent = NSAlert()
+        consent.messageText = resumeID == nil ? "Take notes on this Mac?" : "Continue the same meeting note?"
+        consent.informativeText = "Confirm everyone on the call has given permission to record."
+        consent.addButton(withTitle: resumeID == nil ? "Take notes" : "Continue recording")
+        consent.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        let generation = model.accountGeneration
+        guard consent.runModal() == .alertFirstButtonReturn, generation == model.accountGeneration,
+              Date() < expiresAt else { return }
+        if cloudFallback {
+            guard joining.visibleCloudMeetings.first(where: { $0.id == cloudID })?.permitsLocalFallback(at: Date()) == true else {
+                Toast.show("Local fallback is no longer available for this meeting.", isError: true)
+                return
+            }
+        }
+        Task {
+            await joining.releaseAbandonedContinuations()
+            guard generation == model.accountGeneration, Date() < invitation.end else { return }
+            if cloudFallback,
+               joining.visibleCloudMeetings.first(where: { $0.id == cloudID })?.permitsLocalFallback(at: Date()) != true {
+                Toast.show("Local fallback is no longer available for this meeting.", isError: true)
+                return
+            }
+            attendedMeetings?.skipIfOffered(target)
+            if !RecorderController.shared.startOpenMeeting(target, calendar: invitation, title: invitation.title, attendees: "",
+                                                          resumeRecordingID: resumeID, continuationClaim: claim) {
+                Toast.show("Couldn’t start recording on this Mac.", isError: true)
+            }
+        }
+    }
+
     private func showMeetingLinkEntry() {
         showMeetingWorkspace()
         MeetingJoinCoordinator.shared.showsMeetingLinkEntry = true
@@ -512,8 +634,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         case call(ActiveMeeting), manual, link, cancel
     }
 
-    private func chooseOpenCall(_ calls: [ActiveMeeting], for selected: CalendarMeeting?) -> OpenCallSelection {
-        if calls.count == 1, let call = calls.first, selected != nil { return .call(call) }
+    private func chooseOpenCall(_ calls: [ActiveMeeting], for selected: CalendarMeeting?, timedOut: Bool) -> OpenCallSelection {
+        if calls.count == 1, let call = calls.first, selected != nil, !timedOut { return .call(call) }
 
         let sorted = calls.sorted { ($0.title, $0.id) < ($1.title, $1.id) }
         let alert = NSAlert()
@@ -528,6 +650,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 choices.addItem(withTitle: repeated ? "\(call.title) (window \(index + 1))" : call.title)
             }
             alert.accessoryView = choices
+        }
+        if timedOut {
+            alert.informativeText += (alert.informativeText.isEmpty ? "" : "\n") + "Some meeting windows took too long to check. If your call is missing, choose another window."
         }
         alert.addButton(withTitle: "Record")
         alert.addButton(withTitle: "Join by link…")
@@ -807,6 +932,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: MeetingWorkspaceView(model: model, recordOpenCall: { [weak self] calendar in
                 self?.recordOpenCall(calendar)
+            }, recordCloudFailure: { [weak self] id in
+                self?.recordAfterCloudFailure(id)
             }))
             window.center()
             window.setFrameAutosaveName("ReelMeetingWorkspace")

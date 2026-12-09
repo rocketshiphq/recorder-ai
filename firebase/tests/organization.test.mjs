@@ -31,3 +31,12 @@ test("configuration accepts provisioned dotless and underscore Storage buckets",
   for (const bucket of ["ab", "Bad-Bucket", "bad/bucket", "192.168.0.1", "a".repeat(64)])
     assert.equal(organizationConfig({...example, bucket}), null);
 });
+
+test("optional desktop download pages must be HTTPS", () => {
+  const url = "https://downloads.northwind.example/recorder";
+  assert.equal(organizationConfig({ ...example, recorderDownloadURL: url, notetakerDownloadURL: url })?.recorderDownloadURL, url);
+  for (const bad of ["http://downloads.northwind.example/recorder", "javascript:alert(1)", "not a url", "https://u:p@x.example"]) {
+    assert.equal(organizationConfig({ ...example, recorderDownloadURL: bad }), null, bad);
+    assert.equal(organizationConfig({ ...example, notetakerDownloadURL: bad }), null, bad);
+  }
+});

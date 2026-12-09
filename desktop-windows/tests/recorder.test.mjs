@@ -33,7 +33,7 @@ function fixture(options = {}) {
   const writer = { id: 'writer', appendInit: async () => { calls.push(['init']); await options.initGate?.promise; },
     appendFragment: async packet => { calls.push(['fragment', packet.index]); await options.fragmentGate?.promise; },
     finish: async info => { calls.push(['finish']); return { path: '/private/capture.mp4', playable: true, ...info }; },
-    abort: async () => { calls.push(['abort']); } };
+    abort: async () => { calls.push(['abort']); }, discard: async () => { calls.push(['discard']); } };
   const recorder = createWindowsRecorder({ BrowserWindow,
     desktopCapturer: { getSources: async query => { calls.push(['sources', query]); return options.sources ?? [{ id: 'window:999:0' }, { id: 'window:123:0' }]; } },
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
@@ -66,6 +66,31 @@ test('manual window captures save a pending transcript checkpoint without starti
   await settle();
   const begin=f.calls.find(call=>call[0]==='begin')[1];
   assert.equal(begin.title,'Chrome');assert.deepEqual(begin.meeting,{manual:true});
+  const handle=await running(f), stop=f.recorder.stop(handle);
+  await f.status({type:'done',duration:4,segments:1});
+  await stop;
+});
+
+test('discard tears down capture without finalizing, processing or emitting a recorder failure',async()=>{
+  const f=fixture({sources:[{id:'window:123:0',name:'Chrome'}],requestArgs:signal=>({hwnd:'123',manual:true,
+    title:'Chrome',sourceName:'Chrome',meeting:{manual:true},ownerUserID:'owner',systemAudio:true,microphone:false,signal})});
+  const handle=await running(f);
+  await f.recorder.discard(handle);
+  assert.equal(f.windows[0].destroyed,true);
+  assert.deepEqual(f.failures,[]);
+  assert.equal(f.calls.filter(([kind])=>kind==='discard').length,1);
+  assert.ok(!f.calls.some(([kind])=>kind==='finish'||kind==='abort'));
+  await assert.rejects(f.recorder.stop(handle),/discarded/);
+});
+
+test('calendar-linked local continuation keeps the original meeting context for normal processing',async()=>{
+  const meeting={title:'Design review',attendeeEmails:['guest@example.com'],calendar:{calendar_id:'primary',event_id:'event-1'}};
+  const f=fixture({sources:[{id:'window:123:0',name:'Meet — Design review'}],requestArgs:signal=>({hwnd:'123',manual:true,
+    title:'Meet — Design review',sourceName:'Meet — Design review',meeting,ownerUserID:'owner',systemAudio:true,microphone:false,signal})});
+  await settle();
+  const begin=f.calls.find(call=>call[0]==='begin')[1];
+  assert.equal(begin.title,'Design review');
+  assert.deepEqual(begin.meeting,{attendees:['guest@example.com'],calendar:{calendar_id:'primary',event_id:'event-1'}});
   const handle=await running(f), stop=f.recorder.stop(handle);
   await f.status({type:'done',duration:4,segments:1});
   await stop;
@@ -391,7 +416,7 @@ function rendererFixture(options = {}) {
     track.addEventListener = (name, callback) => { track[name] = callback; };
   }
   const stream = { getTracks: () => tracks, getVideoTracks: () => [tracks[0]], getAudioTracks: () => [tracks[1]] };
-  const micTrack = { stopped: 0, stop() { this.stopped++; }, addEventListener(name, callback) { this[name] = callback; } };
+  const micTrack = { readyState: 'live', stopped: 0, stop() { this.stopped++; }, addEventListener(name, callback) { this[name] = callback; } };
   const micStream = { getTracks: () => [micTrack], getAudioTracks: () => [micTrack] };
   let command, instance;
   class CaptureSession {
@@ -523,6 +548,17 @@ test('microphone denial stops capture and releases the selected window', async (
   f.acquire.resolve(f.stream); await settle();
   f.micAcquire.reject(new Error('Access denied')); await settle();
   assert.ok(f.tracks.every(track => track.stopped > 0));
+  assert.ok(f.calls.some(call => call[0] === 'failed' && call[1] === 'microphone_unavailable'));
+  assert.equal(f.instance, undefined);
+});
+
+test('a microphone stream without a live track fails before capture starts', async () => {
+  const f = rendererFixture(); f.send({ type: 'start', sourceId: 'window:123:0', microphone: true });
+  f.acquire.resolve(f.stream); await settle();
+  f.micTrack.readyState = 'ended';
+  f.micAcquire.resolve(f.micStream); await settle();
+  assert.ok(f.tracks.every(track => track.stopped > 0));
+  assert.ok(f.micTrack.stopped > 0);
   assert.ok(f.calls.some(call => call[0] === 'failed' && call[1] === 'microphone_unavailable'));
   assert.equal(f.instance, undefined);
 });

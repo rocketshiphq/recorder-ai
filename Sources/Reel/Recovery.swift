@@ -29,11 +29,30 @@ enum Recovery {
                 continue
             }
             let folder = model.library.folder(for: r)
-            let segDir = folder.appendingPathComponent(SegmentLog.directoryName, isDirectory: true)
+            let segDir = r.meeting?.resumeTake.map {
+                MeetingContinuation.segments(for: $0, recording: r, in: model.library)
+            } ?? folder.appendingPathComponent(SegmentLog.directoryName, isDirectory: true)
             let files = (try? FileManager.default.contentsOfDirectory(atPath: segDir.path)) ?? []
             var log = SegmentUploader.combinedLog(directory: segDir) ?? SegmentLog()
             log.hasInit = log.hasInit || files.contains(RemoteFile.initSegment.rawValue)
             log.adopt(segmentFileNames: files, fallbackDuration: SegmentedWriter.segmentInterval)
+            if let take = r.meeting?.resumeTake {
+                guard let lease = model.library.beginCapture(r.id) else { continue }
+                defer { withExtendedLifetime(lease) {} }
+                do {
+                    if take.resumedAt != nil, log.hasInit, !log.segments.isEmpty {
+                        try await MeetingContinuation.finish(r, log: log, stop: .unknown, stoppedAt: nil, model: model)
+                        if let saved = model.recording(id: r.id) { _ = Publisher.shared.transcribe(saved) }
+                        outcome.recovered.append(r.id)
+                    } else {
+                        try MeetingContinuation.cancel(r, model: model)
+                    }
+                } catch {
+                    outcome.failed[r.id] = error.localizedDescription
+                    model.captureSaveErrors[r.id] = error.localizedDescription
+                }
+                continue
+            }
             let hasVideo = FileManager.default.fileExists(atPath: model.library.videoURL(for: r).path)
             let plan = RecoveryPlan.decide(captureState: r.captureState, hasVideo: hasVideo, hasInitSegment: log.hasInit, segmentCount: log.segments.count)
             Log.app.info("Recovery of \(r.folderName, privacy: .public): \(String(describing: plan), privacy: .public)")
@@ -60,6 +79,11 @@ enum Recovery {
                         try model.updateCapture(r, state: .recovered, duration: duration, hasThumbnail: hasThumbnail)
                     }
                     guard var saved = model.recording(id: r.id) else { continue }
+                    if saved.isMeeting, saved.meeting?.captureStopReason == nil {
+                        saved.meeting?.captureStopReason = .unknown
+                        saved.meeting?.captureStoppedAt = saved.createdAt.addingTimeInterval(saved.durationSeconds)
+                        model.update(saved)
+                    }
                     if saved.transcriptStatus == .pending || saved.transcriptStatus == .failed {
                         saved.transcriptStatus = .pending
                         model.update(saved)
@@ -78,6 +102,7 @@ enum Recovery {
                 }
             }
         }
+        await MeetingJoinCoordinator.shared.releaseAbandonedContinuations()
         model.recoveredCount = outcome.recovered.count
         if !outcome.recovered.isEmpty {
             Notifier.post(title: "Recording recovered", body: "Reel rebuilt \(outcome.recovered.count) recording\(outcome.recovered.count == 1 ? "" : "s") that didn't finish. It's in the Library.", url: nil)

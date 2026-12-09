@@ -22,7 +22,7 @@ def openai(payload, seen=None):
 
 NOTES = {'summary': 'Budgets hold for December.', 'decisions': ['Pause the older videos'], 'open_questions': [],
          'key_points': [{'topic': 'Conversion', 'detail': 'Trial conversion is 3 to 4%.'}],
-         'action_items': [{'owner': 'Ana', 'task': 'Send the report', 'due': 'Friday'},
+         'action_items': [{'owner': 'Avery', 'task': 'Send the report', 'due': 'Friday'},
                           {'owner': '', 'task': 'Book the review', 'due': ''}]}
 
 
@@ -33,10 +33,10 @@ class AssistantUnitTests(unittest.TestCase):
 
     def test_regenerated_summary_uses_the_delivered_shape_template_language_and_reader_notes(self):
         seen = []
-        note = {'title': 'Weekly', 'attendees': ['ana@cedar.example'], 'transcript_text': 'Ana: I will send the report by Friday.'}
+        note = {'title': 'Weekly', 'attendees': ['avery@northwind.example'], 'transcript_text': 'Avery: I will send the report by Friday.'}
         text = assistant.regenerate_summary(note, 'client', 'es', 'Ask about pricing', transport=openai(NOTES, seen))
         self.assertTrue(text.startswith('Outcome\nBudgets hold for December.'))
-        self.assertIn('Action items\n• Ana: Send the report (due: Friday)\n• Meeting owner: Book the review', text)
+        self.assertIn('Action items\n• Avery: Send the report (due: Friday)\n• Meeting owner: Book the review', text)
         self.assertIn('Decisions\n• Pause the older videos', text)
         self.assertNotIn('Open questions', text)
         sent = seen[0]
@@ -53,18 +53,18 @@ class AssistantUnitTests(unittest.TestCase):
             assistant.regenerate_summary({'transcript_text': '  '})
 
     def test_answers_cite_only_meetings_that_were_supplied(self):
-        notes = [{'id': MEETING, 'title': 'Observatory weekly', 'started_at': '2026-11-25', 'summary': 'Budgets hold', 'transcript_text': 'pricing talk'}]
+        notes = [{'id': MEETING, 'title': 'Peak weekly', 'started_at': '2026-11-25', 'summary': 'Budgets hold', 'transcript_text': 'pricing talk'}]
         seen = []
-        result = assistant.answer_question('What about pricing?', notes, asked_by='ana@cedar.example',
+        result = assistant.answer_question('What about pricing?', notes, asked_by='avery@northwind.example',
                                            transport=openai({'answer': 'Budgets hold.', 'citations': [MEETING, OTHER, MEETING]}, seen))
-        self.assertEqual(json.loads(seen[0]['input'])['asked_by'], 'ana@cedar.example')
+        self.assertEqual(json.loads(seen[0]['input'])['asked_by'], 'avery@northwind.example')
         self.assertEqual(result, {'answer': 'Budgets hold.', 'citations': [MEETING]})
 
     def test_context_prefers_meetings_that_mention_the_question(self):
         notes = [{'id': 'a', 'title': 'Swag weekly', 'started_at': '2026-11-20', 'summary': 'Creative tests', 'transcript_text': ''},
-                 {'id': 'b', 'title': 'Observatory weekly', 'started_at': '2026-11-25', 'summary': 'Trial conversion is low', 'transcript_text': ''},
-                 {'id': 'c', 'title': 'Telescope debrief', 'started_at': '2026-11-24', 'summary': 'Budget review', 'transcript_text': 'observatory conversion'}]
-        self.assertEqual([n['id'] for n in assistant.pick_context('What did Observatory say about conversion?', notes)], ['b', 'c'])
+                 {'id': 'b', 'title': 'Peak weekly', 'started_at': '2026-11-25', 'summary': 'Trial conversion is low', 'transcript_text': ''},
+                 {'id': 'c', 'title': 'Krafton debrief', 'started_at': '2026-11-24', 'summary': 'Budget review', 'transcript_text': 'peak conversion'}]
+        self.assertEqual([n['id'] for n in assistant.pick_context('What did Peak say about conversion?', notes)], ['b', 'c'])
 
     def test_unconfigured_assistant_says_so(self):
         with patch.dict('os.environ', {'OPENAI_API_KEY': ''}):
@@ -85,10 +85,10 @@ class AssistantRouteTests(WorkspaceTests):
         with patch('assistant._respond', return_value=NOTES):
             status, data = self.call('owner', 'POST', f'meetings/{MEETING}/regenerate', {'template': 'internal', 'language': ''})
         self.assertEqual(status, 200)
-        summary = self.workspace('ana')['summary']
+        summary = self.workspace('avery')['summary']
         self.assertTrue(summary['text'].startswith('Outcome\nBudgets hold'))
         self.assertEqual((summary['by'], summary['generated']['template'], summary['generated']['requested_by']),
-                         ('notetaker', 'internal', 'owner@cedar.example'))
+                         ('notetaker', 'internal', 'owner@northwind.example'))
         with patch('assistant._respond', return_value=NOTES):
             self.assertEqual(self.call('owner', 'POST', f'meetings/{OTHER}/regenerate', {})[0], 404)
             self.assertEqual(self.call('owner', 'POST', f'meetings/{MEETING}/regenerate', {'template': 'poem'})[0], 400)
@@ -102,14 +102,14 @@ class AssistantRouteTests(WorkspaceTests):
         with patch('assistant.answer_question', side_effect=answer):
             status, data = self.call('owner', 'POST', 'ask', {'question': 'What happened to budgets?'})
             self.assertEqual((status, captured['ids']), (200, [MEETING]))
-            self.assertEqual(captured['asker'], 'owner@cedar.example')
+            self.assertEqual(captured['asker'], 'owner@northwind.example')
             self.assertEqual([c['id'] for c in data['citations']], [MEETING])
-            status, data = self.call('ana', 'POST', 'ask', {'question': 'What happened to budgets?'})
+            status, data = self.call('avery', 'POST', 'ask', {'question': 'What happened to budgets?'})
             self.assertEqual(sorted(captured['ids']), sorted([MEETING, OTHER]))
             self.assertEqual(self.call('owner', 'POST', 'ask', {'question': 'x', 'meeting_id': OTHER})[0], 404)
 
     def test_transcript_search_finds_words_only_in_readable_transcripts(self):
-        status, data = self.call('ana', 'GET', 'search?q=hello')
+        status, data = self.call('avery', 'GET', 'search?q=hello')
         self.assertEqual(sorted(r['id'] for r in data['results']), sorted([MEETING, OTHER]))
         self.assertIn('Hello', data['results'][0]['snippet'])
         self.assertEqual([r['id'] for r in self.call('owner', 'GET', 'search?q=HELLO')[1]['results']], [MEETING])
@@ -117,15 +117,15 @@ class AssistantRouteTests(WorkspaceTests):
         self.assertEqual(self.call('lena', 'GET', 'search?q=hello')[1]['results'], [])
 
     def test_viewers_read_without_changing_and_invitations_are_emailed_once(self):
-        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['lena@cedar.example'], 'role': 'viewer'})
-        self.assertEqual(data['invitations'], {'emailed': ['lena@cedar.example'], 'failed': []})
+        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['lena@northwind.example'], 'role': 'viewer'})
+        self.assertEqual(data['invitations'], {'emailed': ['lena@northwind.example'], 'failed': []})
         self.assertEqual(self.providers.sends, 1)
-        self.assertEqual(data['meeting']['workspace']['roles'], {'lena@cedar.example': 'viewer'})
+        self.assertEqual(data['meeting']['workspace']['roles'], {'lena@northwind.example': 'viewer'})
         view = self.workspace('lena')
         self.assertEqual((view['role'], view['can_edit']), ('viewer', False))
         self.assertEqual(self.call('lena', 'POST', f'meetings/{MEETING}/tasks', {'task': 'Send the report.', 'done': True})[0], 403)
         self.assertEqual(self.call('lena', 'POST', f'meetings/{MEETING}/notes', {'text': 'mine'})[0], 200)
-        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'roles': {'lena@cedar.example': 'editor'}})
+        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'roles': {'lena@northwind.example': 'editor'}})
         self.assertNotIn('invitations', data)
         self.assertEqual(self.providers.sends, 1)
         self.assertTrue(self.workspace('lena')['can_edit'])
@@ -137,8 +137,8 @@ class AssistantRouteTests(WorkspaceTests):
         def broken(*args, **kwargs):
             raise RuntimeError('gmail down')
         self.providers.create_draft = broken
-        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['lena@cedar.example']})
-        self.assertEqual((status, data['invitations']['failed']), (200, ['lena@cedar.example']))
+        status, data = self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['lena@northwind.example']})
+        self.assertEqual((status, data['invitations']['failed']), (200, ['lena@northwind.example']))
         self.assertEqual(self.call('lena', 'GET', 'meetings/' + MEETING)[0], 200)
 
 
@@ -158,5 +158,5 @@ def test_rewritten_tasks_always_have_an_owner():
     import os
     os.environ.setdefault('OPENAI_API_KEY', 'test')
     from assistant import regenerate_summary
-    text = regenerate_summary({'transcript_text': 'We will send the deck.'}, transport=httpx.MockTransport(handler), meeting_owner='Morgan')
-    assert 'Morgan: Send the deck' in text and 'Owner unconfirmed' not in text
+    text = regenerate_summary({'transcript_text': 'We will send the deck.'}, transport=httpx.MockTransport(handler), meeting_owner='Jordan')
+    assert 'Jordan: Send the deck' in text and 'Owner unconfirmed' not in text

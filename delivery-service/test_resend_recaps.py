@@ -12,19 +12,20 @@ from providers import ResendRecaps
 import test_orchestration as orchestration
 
 
-SENDER = "recaps@cedar.example"
+SENDER = "recaps@northwind.example"
 API_KEY = "re_fixture_resend_key"
 MEETING_ID = "meeting-fixture-123"
-RECIPIENTS = ["alex@cedar.example", "sam@cedar.example"]
+RECIPIENTS = ["alex@northwind.example", "sam@northwind.example"]
 
 
 @pytest.fixture
-def message():
+def message(monkeypatch):
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "northwind.example")
     return recap_message(
         RECIPIENTS,
         "Design review",
         "Outcome\nShip the recap sender.",
-        "https://notes.cedar.example/reel#meetings/meeting-fixture-123",
+        "https://library.northwind.example/reel#meetings/meeting-fixture-123",
         MEETING_ID,
     )
 
@@ -86,12 +87,12 @@ class ResendDeliveryTests(TestCase):
     post = orchestration.OrchestrationTests.post
 
     def configure_resend(self):
-        self.event['attendees'] = [{'email': 'peer@cedar.example'}]
+        self.event['attendees'] = [{'email': 'peer@northwind.example'}]
         self.providers.resend_recaps = ResendRecaps(SENDER, API_KEY)
         self.providers.find_email = Mock(side_effect=AssertionError('Gmail must not be queried'))
         self.slack = Mock()
         self.slack.resolve_dm.side_effect = {
-            'owner@cedar.example': 'DOWNER', 'peer@cedar.example': 'DPEER',
+            'owner@northwind.example': 'DOWNER', 'peer@northwind.example': 'DPEER',
         }.__getitem__
         self.slack.post_dm.return_value = '1000.001'
         self.client = create_app(
@@ -102,7 +103,7 @@ class ResendDeliveryTests(TestCase):
     def test_ambiguous_send_retries_with_identical_content_and_notifies_only_peers(self):
         self.configure_resend()
         self.payload['summary'] = 'Outcome\nWe approved the QA plan.\n\nAction items\nReview the checklist.'
-        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'admin@cedar.example'}), \
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'admin@northwind.example'}), \
                 patch('providers.requests.post', side_effect=[requests.Timeout(), _response(payload={'id': 'sent-id'})]) as post:
             self.assertEqual(self.post().status_code, 503)
             self.now += 61
@@ -112,7 +113,7 @@ class ResendDeliveryTests(TestCase):
         self.assertEqual(post.call_count, 2)
         first, second = (call.kwargs for call in post.call_args_list)
         self.assertEqual(first, second)
-        self.assertEqual(first['json']['to'], ['owner@cedar.example', 'peer@cedar.example'])
+        self.assertEqual(first['json']['to'], ['owner@northwind.example', 'peer@northwind.example'])
         self.assertIn('We approved the QA plan.', first['json']['text'])
         self.assertIn(result.json['notes_url'], first['json']['text'])
         self.assertNotIn('Full transcript', first['json']['text'])
@@ -127,3 +128,19 @@ class ResendDeliveryTests(TestCase):
             self.now += 24 * 60 * 60
             self.assertEqual(self.post().status_code, 503)
         self.assertEqual(post.call_count, 1)
+
+    def test_external_and_missed_calendar_invitees_receive_summary_bcc_through_resend(self):
+        self.configure_resend()
+        self.event['attendees'] += [{'email': 'missed@outside.example', 'responseStatus': 'declined'}]
+        self.payload['summary'] = 'Outcome\nThe group approved the QA plan.'
+        with patch('providers.requests.post', return_value=_response(payload={'id': 'sent-id'})) as post:
+            result = self.post()
+            self.assertEqual(result.status_code, 200, result.json)
+            self.assertEqual(self.post().status_code, 200)
+        post.assert_called_once()
+        data = post.call_args.kwargs['json']
+        self.assertEqual(data['to'], ['owner@northwind.example'])
+        self.assertEqual(data['bcc'], ['missed@outside.example', 'peer@northwind.example'])
+        self.assertIn('The group approved the QA plan.', data['text'])
+        self.assertNotIn('Full transcript', data['text'])
+        self.assertNotIn('drive.google.com', data['text'])

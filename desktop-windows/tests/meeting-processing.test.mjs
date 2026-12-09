@@ -72,6 +72,25 @@ test('streams each PCM16 frame once across quiet boundaries with a bounded final
   assert.ok(frames.at(-1)[1] - frames.at(-1)[0] >= 16000);
 });
 
+test('linked takes retain absolute offsets while the unrecorded gap stays virtual silence',async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'reel-processing-takes-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const firstPath=path.join(root,'first.pcm'),secondPath=path.join(root,'second.pcm');
+  await writeFile(firstPath,Buffer.alloc(16_000*2,1));
+  await writeFile(secondPath,Buffer.alloc(16_000*2,2));
+  const info={sampleRate:16_000,channels:1,frameCount:64_000,takes:[
+    {path:firstPath,startFrame:0,frameCount:16_000},
+    {path:secondPath,startFrame:48_000,frameCount:16_000}
+  ]};
+  const chunks=[];
+  for await(const chunk of pcmChunks(info)) chunks.push(chunk);
+  assert.deepEqual(chunks.map(chunk=>[chunk.startFrame,chunk.endFrame]),[[0,16_000],[48_000,64_000]]);
+  const resume=[];
+  for await(const chunk of pcmChunks(info,{startFrame:16_000})) resume.push(chunk);
+  assert.deepEqual(resume.map(chunk=>[chunk.startFrame,chunk.endFrame]),[[48_000,64_000]]);
+  assert.equal(info.frameCount,64_000,'the gap affects segment timestamps but does not allocate PCM silence.');
+});
+
 test('persists transcript, summary, verified receipt and authoritative calendar identity in order', async t => {
   const f = await fixture(t);
   const first = f.processor.process({ ownerUserID, id });

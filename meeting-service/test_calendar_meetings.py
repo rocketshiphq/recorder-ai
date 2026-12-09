@@ -753,14 +753,14 @@ def test_reservation_rejects_roster_replaced_after_freshness_check(setup, mode):
 def test_google_owner_filter_preserves_existing_teams_rollout(monkeypatch):
     monkeypatch.setenv("MEETING_CLOUD_PROVIDERS", "teams,google_meet")
     monkeypatch.setenv("MEETING_CLOUD_OWNER_EMAILS",
-                       "morgan@cedar.example,rowan@cedar.example,riley@cedar.example")
-    monkeypatch.setenv("MEETING_GOOGLE_CLOUD_OWNER_EMAILS", " Morgan@cedar.example ")
-    assert effective_cloud_providers("Morgan@cedar.example") == ["teams", "google_meet"]
-    for owner in ["rowan@cedar.example", "riley@cedar.example"]:
+                       "jordan@northwind.example,casey@northwind.example,harper@northwind.example")
+    monkeypatch.setenv("MEETING_GOOGLE_CLOUD_OWNER_EMAILS", " JORDAN@northwind.example ")
+    assert effective_cloud_providers("Jordan@northwind.example") == ["teams", "google_meet"]
+    for owner in ["casey@northwind.example", "harper@northwind.example"]:
         assert effective_cloud_providers(owner) == ["teams"]
-    assert effective_cloud_providers("outsider@cedar.example") == []
+    assert effective_cloud_providers("outsider@northwind.example") == []
     monkeypatch.delenv("MEETING_GOOGLE_CLOUD_OWNER_EMAILS")
-    assert effective_cloud_providers("rowan@cedar.example") == ["teams", "google_meet"]
+    assert effective_cloud_providers("casey@northwind.example") == ["teams", "google_meet"]
 
 
 def test_public_grant_replacement_invalidates_inflight_calendar_check(setup, monkeypatch):
@@ -851,3 +851,28 @@ def test_someone_who_only_created_the_event_is_not_on_the_call():
     assert normalize_event("primary", raw, OWNER, NOW) is None
     invited = event(organizer={"email": "boss@example.com"}, creator={"email": OWNER})
     assert normalize_event("primary", invited, OWNER, NOW) is not None
+
+
+def test_continued_note_blocks_later_cloud_dispatch_in_overlapping_room(setup):
+    service, _, calendar, _, dispatched, _ = setup
+    calendar.items["primary"] = [event(NOW - timedelta(minutes=5)), event(NOW, id="second-event")]
+    connect(service)
+    service.sync(CLAIMS)
+    events = sorted(service._load(OWNER)[0]["events"].values(), key=lambda e: e["start"])
+    first, second = events
+    config = service.settings(CLAIMS)
+    service.set_consent_mode(CLAIMS, "approved", True, config["scope_revision"])
+    def resume(state):
+        state["events"][first["id"]].update(continuation_claim="active", capture_source="desktop", status="completed", attempted=True)
+        return True, None
+    service._mutate(OWNER, resume)
+    def dispatch():
+        return service.dispatch_callback(CLAIMS, second["id"], second["occurrence_start"], second.get("task_generation"))
+    dispatch()
+    assert not dispatched
+    def release(state):
+        state["events"][first["id"]].pop("continuation_claim")
+        return True, None
+    service._mutate(OWNER, release)
+    dispatch()
+    assert len(dispatched) == 1

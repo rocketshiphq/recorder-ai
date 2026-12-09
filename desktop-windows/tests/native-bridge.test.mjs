@@ -32,6 +32,25 @@ test('untrusted or incomplete joined responses fail closed', async () => {
   f.reply(f.sent[0],{ok:true,state:'joined',sessionId:'a'.repeat(32),hwnd:'screen:0:0',pid:42});
   await assert.rejects(pending,/invalid response/i); assert.equal(f.child.killed,true);
 });
+test('read-only meeting-window verification binds the exact HWND and URL and exposes no observed address',async()=>{
+  const f=fixture(), url='https://meet.google.com/abc-defg-hij';
+  assert.equal(await f.bridge.verifyMeetingWindow({hwnd:'0',url}),false);
+  assert.equal(await f.bridge.verifyMeetingWindow({hwnd:'345',url:'https://example.test/abc'}),false);
+  assert.equal(f.sent.length,0);
+  const incorrect=f.bridge.verifyMeetingWindow({hwnd:'345',url});
+  assert.deepEqual(Object.keys(f.sent[0]).sort(),['hwnd','id','op','url','v']);
+  assert.equal(f.sent[0].op,'verifyMeetingWindow');
+  assert.equal(f.sent[0].hwnd,'345'); assert.equal(f.sent[0].url,url);
+  f.reply(f.sent[0],{ok:false,state:'different_room'});
+  assert.equal(await incorrect,false);
+  const correct=f.bridge.verifyMeetingWindow({hwnd:'345',url});
+  f.reply(f.sent[1],{ok:true,state:'verified_in_call'});
+  assert.equal(await correct,true);
+  const leaking=f.bridge.verifyMeetingWindow({hwnd:'345',url});
+  f.reply(f.sent[2],{ok:true,state:'verified_in_call',url});
+  assert.equal(await leaking,false);
+  assert.equal(f.child.killed,true);
+});
 test('abort cancels exactly the pending request and closes a late joined response', async () => {
   const f=fixture(), controller=new AbortController();
   const pending=f.bridge.join({url:'https://meet.google.com/abc-defg-hij',consentConfirmed:true,signal:controller.signal});

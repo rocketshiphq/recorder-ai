@@ -37,7 +37,7 @@ function fixture() {
   const files = [C.File.video, C.File.meta, C.File.transcriptJSON, C.File.transcriptText];
   for (const file of files) objects.set(location(oldKey, file), { expiresAt: oldExpiry });
   let sessionCalls = 0, oldUploadPaused = false;
-  const account = { uid: "owner", email: "owner@cedar.example" };
+  const account = { uid: "owner", email: "owner@northwind.example" };
   const publisher = new Publisher({
     library: { get: () => structuredClone(current), update: async (r) => { current = structuredClone(r); }, setProgress() {} },
     auth: { session: async () => {
@@ -105,7 +105,7 @@ function deletionFixture() {
   let current = C.newRecording({ id: "local", createdAt: new Date(), upload: "uploaded" });
   current.captureState = "complete"; current.transcriptStatus = "ready"; current.playback.mp4 = true;
   const objects = new Set([C.File.video, C.File.meta, C.File.transcriptJSON, C.File.transcriptText]);
-  const account = { uid: "owner", email: "owner@cedar.example" };
+  const account = { uid: "owner", email: "owner@northwind.example" };
   const publisher = new Publisher({
     library: { get: () => current && structuredClone(current), update: async (r) => { current = structuredClone(r); }, remove: async () => { current = null; }, setProgress() {} },
     auth: { session: async () => account }, settings: () => ({ uploadMP4: true }), ui: { toast() {} },

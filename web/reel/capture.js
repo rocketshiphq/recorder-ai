@@ -1,7 +1,7 @@
 // Capture session (main thread): screen/window/tab via getDisplayMedia (with system or tab
 // audio where the browser offers it), camera, microphone, a Web Audio mix of mic + system audio
 // into one stereo 48 kHz track (as the Mac app and Loom mix them), and the encoder worker.
-import * as C from "./core.js?v=20261126-capture-region";
+import * as C from "./core.js?v=20261207-audio-holdback";
 
 export function captureSupported() {
   return !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) && typeof VideoEncoder === "function" &&
@@ -123,7 +123,7 @@ export class CaptureSession {
       audio: !!audioTrack, audioSampleRate: 48000, audioChannels: 2, audioClockTime: audioTrack ? performance.now() / 1000 : null,
       trackAudioHoldback: Boolean(audioTrack && this.trackAudioHoldback), audioTimeOrigin: performance.timeOrigin / 1000,
     };
-    this.worker = new Worker(new URL("./encoder-worker.js?v=20261207-window-frame", import.meta.url), { type: "module" });
+    this.worker = new Worker(new URL("./encoder-worker.js?v=20261207-audio-holdback", import.meta.url), { type: "module" });
     this.worker.onmessage = (e) => this.onWorker(e.data);
     this.worker.onerror = (e) => this.onWorker({ type: "error", message: e.message || "Recorder worker failed" });
     const ready = new Promise((resolve, reject) => { this.readyWaiter = { resolve, reject }; });

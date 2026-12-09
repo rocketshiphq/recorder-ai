@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import ReelCore
 
 /// These are device preferences in the Notetaker app's own defaults domain.
 /// An absent value opts into detection and the visible countdown on upgrade.
@@ -16,7 +17,7 @@ enum AttendedMeetingPreferences {
 /// A countdown accumulates only time for which we actually displayed the offer.
 /// Slow or interrupted polling must never jump from a fresh notice to recording.
 struct AttendedMeetingCountdown {
-    static let duration = 10
+    static let duration = 5
     private(set) var remaining = duration
     private var lastTick: TimeInterval
 
@@ -37,7 +38,7 @@ struct AttendedMeetingCountdown {
 @MainActor
 protocol AttendedMeetingPresenting: AnyObject {
     var isVisible: Bool { get }
-    func show(title: String, secondsRemaining: Int?, callWindowID: CGWindowID?, allowsAutoStartOptIn: Bool)
+    func show(title: String, secondsRemaining: Int?, callWindowID: CGWindowID?, allowsAutoStartOptIn: Bool, sharesRecording: Bool)
     func update(secondsRemaining: Int)
     func dismiss()
 }
@@ -57,14 +58,16 @@ final class AttendedMeetingMonitor {
         let observe: (ActiveMeeting) async -> ActiveMeetingDetector.Observation
         let revalidate: (ActiveMeeting) async -> Bool
         let makePrompt: (@escaping () -> Void, @escaping () -> Void, @escaping () -> Void) -> any AttendedMeetingPresenting
-        let record: (ActiveMeeting, Bool, @escaping () -> Bool) -> Void
+        let record: (ActiveMeeting, Bool, @escaping () -> Bool, CalendarMeeting?) -> Void
         let now: () -> TimeInterval
+        var sharedInvitation: (ActiveMeeting) -> CalendarMeeting? = { _ in nil }
     }
 
     private struct Offer {
         let call: ActiveMeeting
         let automatic: Bool
         var clock: AttendedMeetingCountdown?
+        let sharedInvitation: CalendarMeeting?
     }
 
     private struct Suppression {
@@ -110,9 +113,16 @@ final class AttendedMeetingMonitor {
                 Permissions.screenRecording && (!model.detectedCallMicrophoneEnabled || Permissions.status(.audio) == .authorized)
             },
             discover: {
-                await ActiveMeetingDetector.currentAttendedMeetings().filter {
-                    !MeetingJoinCoordinator.shared.blocksAttendedRoom($0)
+                let calls = await ActiveMeetingDetector.currentAttendedMeetings()
+                let coordinator = MeetingJoinCoordinator.shared
+                if calls.count == 1, let call = calls.first, let owner = model.account?.userID, !model.isBusy,
+                   !coordinator.busy, model.detectAttendedCalls {
+                    let meetings = coordinator.visibleCloudMeetings.filter { call.matches($0.calendarInvitation) }
+                    if meetings.count == 1, let meeting = meetings.first, meeting.shouldNotifyOfFailure(at: Date()) {
+                        Notifier.shared.offerLocalNotes(for: meeting, owner: owner)
+                    }
                 }
+                return calls.filter { !coordinator.blocksAttendedRoom($0) }
             },
             observe: { await ActiveMeetingDetector.observe($0, checkActivity: true) },
             revalidate: {
@@ -120,12 +130,16 @@ final class AttendedMeetingMonitor {
                 return await ActiveMeetingDetector.revalidateAttended($0)
             },
             makePrompt: { AttendedMeetingPrompt(onRecord: $0, onSkip: $1, onAlwaysRecord: $2) },
-            record: { call, automatic, permitted in
+            record: { call, automatic, permitted, copy in
                 RecorderController.shared.startOpenMeeting(call, calendar: nil, title: call.title, attendees: "",
                                                            automaticAttendedStart: automatic,
-                                                           attendedAuthorization: permitted)
+                                                           attendedAuthorization: permitted, attendedInvitation: copy)
             },
-            now: { ProcessInfo.processInfo.systemUptime }
+            now: { ProcessInfo.processInfo.systemUptime },
+            sharedInvitation: { call in
+                guard !model.onDeviceMeetingTranscription, CloudConfig.default.isConfigured else { return nil }
+                return MeetingJoinCoordinator.shared.attendedDeliveryInvitation(for: call)
+            }
         ), model: model)
     }
 
@@ -197,12 +211,15 @@ final class AttendedMeetingMonitor {
               suppressed[id] == nil else { if offered != nil { cancelOffer() }; return }
         let autoStartEnabled = environment.preferences().autoStart
         let automatic = autoStartEnabled && environment.hasAutomaticPermissions()
-        if let offered, offered.call.isSameCall(as: call), offered.automatic == automatic, prompt.isVisible { return }
+        let copy = environment.sharedInvitation(call)
+        if let offered, offered.call.isSameCall(as: call), offered.automatic == automatic,
+           offered.sharedInvitation == copy, prompt.isVisible { return }
         cancelOffer()
         prompt.show(title: call.title, secondsRemaining: automatic ? AttendedMeetingCountdown.duration : nil,
-                    callWindowID: call.windowID, allowsAutoStartOptIn: !autoStartEnabled)
+                    callWindowID: call.windowID, allowsAutoStartOptIn: !autoStartEnabled, sharesRecording: copy != nil)
         offered = Offer(call: call, automatic: automatic,
-                        clock: automatic && prompt.isVisible ? AttendedMeetingCountdown(now: environment.now()) : nil)
+                        clock: automatic && prompt.isVisible ? AttendedMeetingCountdown(now: environment.now()) : nil,
+                        sharedInvitation: copy)
         if automatic, scan != nil { startCountdown() }
     }
 
@@ -251,7 +268,7 @@ final class AttendedMeetingMonitor {
     }
 
     private func accept(automatic: Bool, epoch: UUID) async {
-        guard epoch == generation, let call = offered?.call, let id = call.attendedMeetingID else { return }
+        guard epoch == generation, let offer = offered, let id = offer.call.attendedMeetingID else { return }
         guard available else { cancelOffer(); return }
         let account = environment.accountGeneration()
         // Suppress immediately to prevent duplicate offers while checking the source or saving.
@@ -266,9 +283,10 @@ final class AttendedMeetingMonitor {
         }
         let current = await environment.discover()
         guard permitted(), available, current.count == 1, let exact = current.first,
-              exact.attendedMeetingID == id, call.isSameCall(as: exact),
+              exact.attendedMeetingID == id, offer.call.isSameCall(as: exact),
               await environment.revalidate(exact), permitted(), available else { return }
-        environment.record(exact, automatic, permitted)
+        let confirmed = environment.sharedInvitation(exact)
+        environment.record(exact, automatic, permitted, offer.sharedInvitation == confirmed ? confirmed : nil)
     }
 
     /// The manually selected call may have arrived before discovery ever showed an offer.

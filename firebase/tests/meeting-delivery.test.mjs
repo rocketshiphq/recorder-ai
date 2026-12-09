@@ -73,3 +73,13 @@ test('a saved delivery body survives reload and later edits without changing the
   recording.title='Renamed'; recording.summary='Edited notes'; recording.meeting.calendar=null;
   assert.equal(meetingDeliveryPayload(recording,{segments:[]}),original);
 });
+
+test('private note delivery succeeds without a Notion page', async () => {
+  const privateReceipt = { ...receipt, page_id: '', url: '', route: 'reel',
+    notes_url: 'https://notes.example/#meetings/reel_' + 'a'.repeat(64) };
+  const options = { allowedEmailDomain: 'northwind.example', serviceURL: 'https://service.test',
+    payload, authorize: async () => 'owner', fetchImpl: async () => Response.json(privateReceipt) };
+  assert.deepEqual(await deliverMeeting(options), privateReceipt);
+  delete privateReceipt.notes_url;
+  await assert.rejects(deliverMeeting(options), /verified/i);
+});

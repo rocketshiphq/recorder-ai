@@ -486,16 +486,17 @@ test("audio timestamp gaps are filled with silence while paused samples stay exc
       }
     });
 
-    await t.test("continuous samples survive timestamp jitter while a missing packet stays silent", async () => {
+    async function checkContinuousAudio(jitterUs, trackAudioHoldback) {
       // Chromium's mixed 48 kHz track emits 480-frame packets. Its 128-frame render
       // quantum can shift packet timestamps even when every PCM sample is present.
-      encodedPlanes = [[], []]; time = 0;
+      encodedPlanes = [[], []]; time = 10000;
       const expected = [[], []];
       await self.onmessage({ data: { type: "start", width: 1280, height: 720, fps: 30, bitrate: 1000000,
-        audio: true, audioSampleRate: 48000, audioChannels: 2, audioClockTime: 10 } });
+        audio: true, audioSampleRate: 48000, audioChannels: 2, audioClockTime: 10,
+        trackAudioHoldback, audioTimeOrigin: performance.timeOrigin / 1000 } });
       await self.onmessage({ data: { type: "begin", audioTime: 10 } });
-      for (let packet = 0; packet < 64; packet++) {
-        if (packet === 32) {
+      for (let packet = 0; packet < 66; packet++) {
+        if (packet === 33) {
           expected.forEach(plane => plane.push(...new Float32Array(480)));
           continue; // A full missing packet must still occupy its 10 ms of the recording.
         }
@@ -505,18 +506,23 @@ test("audio timestamp gaps are filled with silence while paused samples stay exc
           for (let i = 0; i < 480; i++) plane[i] = Math.sin(2 * Math.PI * (997 + c * 118) * (packet * 480 + i) / 48000);
           expected[c].push(...plane);
         }
-        const timestamp = 10000000 + packet * 10000 + (packet % 4 >= 2 ? 2667 : 0);
+        const transientJitter = packet < 28 && packet % 4 >= 2 ? jitterUs : 0;
+        const timestamp = 10000000 + packet * 10000 + transientJitter;
         const data = new AudioData({ timestamp, numberOfFrames: 480, numberOfChannels: 2, sampleRate: 48000, data: values });
-        await self.onmessage({ data: { type: "audio", data, audioTime: timestamp / 1e6 } });
+        await self.onmessage({ data: { type: "audio", data, audioTime: 10 + (packet + 1) * 0.01 + 0.002, audioPhase: "recording" } });
       }
-      time = 640;
-      await self.onmessage({ data: { type: "stop", audioTime: 10.64 } });
+      time = 10660;
+      await self.onmessage({ data: { type: "stop", audioTime: 10.66 } });
       for (let c = 0; c < 2; c++) {
         assert.equal(encodedPlanes[c].length, expected[c].length, "jitter must not change the audio duration");
         assert.equal(encodedPlanes[c].findIndex((sample, i) => sample !== expected[c][i]), -1,
           "jitter must preserve every stereo PCM sample and only the missing packet becomes silence");
       }
-    });
+    }
+
+    await t.test("short timestamp jitter preserves PCM and a real gap", () => checkContinuousAudio(2667, false));
+    await t.test("browser audio holdback preserves PCM through recurring 40 ms timestamp jitter",
+      () => checkContinuousAudio(8000, true));
   } finally {
     slowDrain = false;
     if (self.onmessage) await self.onmessage({ data: { type: "cancel" } });

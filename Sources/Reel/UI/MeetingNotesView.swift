@@ -25,7 +25,7 @@ struct MeetingNotesView: View {
             } else if let meeting = current?.meeting, meeting.ownerUserID != nil {
                 Text(meeting.calendarOccurrenceID == nil
                      ? "Cloud notes for manual recordings are saved in private Calls in Notion and the recap goes to the account that recorded it."
-                     : "Cloud notes are saved in Notion and recaps go to internal calendar invitees, including people who did not attend.")
+                     : "Cloud notes are saved in Notion and recaps go to calendar invitees, including people who did not attend.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             if let summary = current?.summary { Text(summary).textSelection(.enabled) }
@@ -39,9 +39,9 @@ struct MeetingNotesView: View {
             if let current, current.usesOnDeviceMeetingTranscription {
                 Text(MeetingWorkspaceView.status(current)).font(.caption).foregroundStyle(.secondary)
             } else if let receipt = current?.meeting?.deliveryReceipt {
-                Text("Verified in Notion; recap delivered to: " + receipt.recipients.joined(separator: ", "))
+                Text("Meeting notes saved. Summary email sent.")
                     .font(.caption).textSelection(.enabled)
-                if let url = URL(string: receipt.url) { Link("Open Notion notes", destination: url) }
+                if !receipt.pageID.isEmpty, let url = URL(string: receipt.url) { Link("Open Notion notes", destination: url) }
             } else if current?.meeting?.needsContentReview == true {
                 Text("Recording and transcript saved. No new notes were sent.").font(.caption)
             } else if let current, current.meeting?.deliveryStatus == nil {
@@ -52,6 +52,9 @@ struct MeetingNotesView: View {
                 Text(error).font(.caption).foregroundStyle(.secondary)
             } else if current != nil {
                 Text("Delivery waits for the transcript and AI notes. Failed delivery retries while \(ReelProduct.current.displayName) is open.").font(.caption)
+            }
+            if let copy = current?.meeting?.attendeeCopy {
+                Text(copy.statusText).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Button("Show local files") { if let current { NSWorkspace.shared.open(model.library.folder(for: current)) } }
@@ -73,11 +76,25 @@ struct MeetingNotesView: View {
     }
 }
 
+extension MeetingAttendeeCopy {
+    var statusText: String {
+        switch status {
+        case .pending: "Attendee copies are checked after the meeting."
+        case .failed: "Attendee delivery is pending. Notetaker will retry."
+        case .delivered: "Recording shared with \(deliveredCount ?? 0) verified attendees."
+        case .partiallyDelivered: "Recording shared with \(deliveredCount ?? 0) verified attendees. Some could not be verified or granted access."
+        case .noVerifiedAttendees: "The recording stayed local because no attendees could be verified."
+        case .attendanceUnavailable: "The recording stayed local because attendance data was unavailable."
+        case .unsupported: "The recording stayed local because attendance copies are unavailable for this meeting."
+        }
+    }
+}
+
 struct MeetingDeliverySettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Meeting notes and recaps").font(.headline)
-            Text("After a new meeting, \(ReelProduct.current.displayName) automatically saves verified notes in Notion and emails the people in your organization on its calendar invitation. External invitees do not receive the internal recap. Private 1:1, client and sales notes use the shared routing rules.")
+            Text("After a new meeting, \(ReelProduct.current.displayName) saves notes in Notion and emails the summary to the people on its calendar invitation. Verified Google Meet attendees can also receive a private link to the recording.")
                 .font(.caption)
             Text("A manual meeting without a calendar invitation is saved in private Calls and emailed only to your signed-in account. Open Meeting notes in Local Recordings to check delivery or retry. Existing recordings are not automatically emailed by this update.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -99,7 +116,7 @@ struct MeetingProcessingDisclosure: View {
         } else if manual {
             Text("Meeting audio is sent to OpenAI for transcription and notes. Notes are saved in private Calls in Notion and the recap goes to your signed-in account.")
         } else {
-            Text("Meeting audio is sent to OpenAI for transcription and notes. Notes are saved in Notion and internal calendar invitees receive a recap, including people who did not attend.")
+            Text("Calendar invitees receive a summary, including people who missed the call. Verified Google Meet attendees can also receive a private link to the recording.")
         }
     }
 }

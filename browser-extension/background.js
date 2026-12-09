@@ -1,5 +1,5 @@
 (() => {
-  if (typeof importScripts === 'function') importScripts('organization.js', 'current-tab.js');
+  if (typeof importScripts === 'function') importScripts('organization.js', 'current-tab.js', 'parser.js');
   const extension = globalThis.ReelExtension ?? require('./organization.js');
   const STORAGE_KEY = 'reelMeetingAlertState';
   const PREFIX = 'reel-meeting:';
@@ -7,16 +7,19 @@
   const MAX_TITLE = 140;
   const MAX_ID = 160;
   const ALLOWED_STATUSES = new Set(['scheduled', 'awaiting_consent']);
+  const ROOM_STATUSES = new Set(['scheduled', 'awaiting_consent', 'dispatching', 'requesting_entry', 'awaiting_admission', 'joined', 'recording', 'failed', 'completed', 'declined', 'cancelled']);
   const ICON = 'icon128.png';
 
   function cleanEvent(raw, now) {
     if (!raw || typeof raw.id !== 'string' || !raw.id.trim() || raw.id.length > MAX_ID) return null;
-    if (!ALLOWED_STATUSES.has(raw.status)) return null;
+    const roomKey = /^[0-9a-f]{64}$/.test(raw.room_key || '') ? raw.room_key : null;
+    if (!ALLOWED_STATUSES.has(raw.status) && !(roomKey && ROOM_STATUSES.has(raw.status))) return null;
     const start = Date.parse(raw.start);
     const end = Date.parse(raw.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end <= now) return null;
     const title = typeof raw.title === 'string' ? raw.title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_TITLE) : '';
-    return { id: raw.id, title, start, end, status: raw.status, alerted: false };
+    const failure = !raw.continuation_status && ['lobby_denied', 'lobby_timeout', 'auth', 'capture_interrupted', 'startup'].includes(raw.failure_category) ? raw.failure_category : null;
+    return { id: raw.id, title, start, end, status: raw.status, alerted: false, roomKey, failure, failedAt: Date.parse(raw.failed_at) || 0 };
   }
 
   function sanitizeSchedule(raw, now) {
@@ -59,7 +62,8 @@
       const currentTime = now();
       const events = state.events.filter(event => event.end > currentTime);
       const mayAlert = state.uid && state.consent_mode === 'ask';
-      const due = mayAlert ? events.filter(event => !event.alerted && event.start <= currentTime) : [];
+      const pending = events.filter(event => ALLOWED_STATUSES.has(event.status));
+      const due = mayAlert ? pending.filter(event => !event.alerted && event.start <= currentTime) : [];
       for (const event of due) event.alerted = true;
       const expiredCount = state.events.length - events.length;
       state.events = events;
@@ -67,7 +71,7 @@
 
       const expected = new Map();
       if (mayAlert) {
-        for (const event of events) {
+        for (const event of pending) {
           if (!event.alerted && event.start > currentTime) expected.set(alarmName(event.id), event.start);
         }
       }
@@ -83,7 +87,7 @@
       for (const [name, time] of expected) if (existingAlarms.get(name)?.scheduledTime !== time) {
         await chromeApi.alarms.create(name, { when: time });
       }
-      const allowedNotices = new Set(mayAlert ? events.map(event => notificationName(event.id)) : []);
+      const allowedNotices = new Set(mayAlert ? pending.map(event => notificationName(event.id)) : []);
       const notifications = await chromeApi.notifications.getAll();
       for (const id of Object.keys(notifications || {})) {
         if (id.startsWith(PREFIX + 'notice:') && !allowedNotices.has(id)) await chromeApi.notifications.clear(id);
@@ -93,9 +97,9 @@
           const id = notificationName(event.id);
           await chromeApi.notifications.create(id, {
             type: 'basic', iconUrl: ICON,
-            title: 'Meeting detected. Allow Notetaker AI to join?',
+            title: 'Your scheduled meeting is starting',
             message: event.title ? `Starting now: ${event.title}` : 'A scheduled meeting is starting.',
-            buttons: [{ title: 'Allow' }, { title: 'Not now' }],
+            buttons: [{ title: 'Ask to join' }, { title: 'Not now' }],
             requireInteraction: true,
           });
         }
@@ -114,8 +118,9 @@
       const previous = new Map((old.events || []).map(event => [event.id, event]));
       parsed.events = parsed.events.map(event => {
         const prior = previous.get(event.id);
-        return prior ? { ...event, alerted: Boolean(prior.alerted) } : event;
+        return prior ? { ...event, alerted: Boolean(prior.alerted), dismissedFailure: Boolean(prior.dismissedFailure), noticeTab: prior.noticeTab, noticeUntil: prior.noticeUntil } : event;
       });
+      parsed.updatedAt = now();
       await write(parsed);
       await reconcile(parsed);
       return true;
@@ -134,7 +139,7 @@
         try { eventId = decodeURIComponent(encodedId); } catch { return; }
         if (!eventId) return;
         const current = await read();
-        if (!current?.uid || current.consent_mode !== 'ask' || !(current.events || []).some(event => event.id === eventId && event.alerted && event.end > now())) {
+        if (!current?.uid || current.consent_mode !== 'ask' || !(current.events || []).some(event => event.id === eventId && ALLOWED_STATUSES.has(event.status) && event.alerted && event.end > now())) {
           await chromeApi.notifications.clear(notificationId);
           return;
         }
@@ -145,7 +150,44 @@
       }
       await chromeApi.notifications.clear(notificationId);
     }
+    // No calendar title, attendees, or raw meeting link is returned to the content script.
+    async function roomState(senderURL, tabId, dismissedId, attending = false) {
+      const parser = globalThis.MeetingParser ?? require('./parser.js');
+      const meeting = parser.parseMeetingURL(senderURL);
+      if (!meeting || !Number.isInteger(tabId)) return null;
+      const state = await read(), time = now();
+      if (!state?.uid || !state.updatedAt) return null;
+      const url = new URL(meeting.url);
+      const room = url.hostname + url.pathname.replace(/\/$/, '');
+      const eligible = state.events.filter(e => e.roomKey && e.start <= time + 180000 && time < e.end);
+      const matches = [];
+      for (const event of eligible) {
+        const bytes = new TextEncoder().encode(event.id + '\0' + room);
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+        if (Array.from(hash, b => b.toString(16).padStart(2, '0')).join('') === event.roomKey) matches.push(event);
+      }
+      if (!matches.length) return null;
+      // Closing the workspace stops fresh receipts. Keep a known attempted or declined
+      // occurrence quiet until it ends, without offering an action from stale state.
+      if (time - state.updatedAt > 30000) {
+        return matches.some(event => !ALLOWED_STATUSES.has(event.status)) ? { managed: true } : null;
+      }
+      if (matches.length !== 1) return { managed: true };
+      const event = matches[0];
+      if (attending && event.status === 'failed' && ['lobby_timeout','lobby_denied'].includes(event.failure)
+          && event.failedAt <= time && time - event.failedAt <= 180000) {
+        if (dismissedId === event.id) { event.dismissedFailure = true; await write(state); }
+        if (!event.dismissedFailure && (!event.noticeUntil || time >= event.noticeUntil || event.noticeTab === tabId)) {
+          event.noticeTab = tabId;
+          event.noticeUntil = time + 12000;
+          await write(state);
+          return { id: event.id, failure: event.failure };
+        }
+      }
+      return { managed: true };
+    }
     return {
+      roomState: serialize(roomState),
       publish: serialize(publish),
       wake: serialize(wake),
       notificationAction: serialize(notificationAction),
@@ -197,7 +239,11 @@
     globalThis.ReelExtension.installCurrentTabManager(chrome, extension.recordURL);
     const manager = createMeetingAlertManager(chrome);
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (message?.type !== 'REEL_MEETING_SCHEDULE' || !extension.isRecordPage(sender.url, extension.recordURL)) return false;
+      if (message?.type === 'REEL_ROOM_STATE' && sender.id === chrome.runtime.id && sender.frameId === 0) {
+        manager.roomState(sender.url, sender.tab?.id, message.dismissedId, message.attending === true).then(sendResponse, () => sendResponse(null));
+        return true;
+      }
+      if (message?.type !== 'REEL_MEETING_SCHEDULE' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !extension.isSchedulePage(sender.url, extension.recordURL)) return false;
       manager.publish(message).then(sendResponse, () => sendResponse(false));
       return true;
     });

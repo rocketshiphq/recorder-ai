@@ -24,7 +24,8 @@ final class AttendedMeetingPrompt {
         show(title: title, secondsRemaining: secondsRemaining, callWindowID: nil)
     }
 
-    func show(title: String, secondsRemaining: Int?, callWindowID: CGWindowID?, allowsAutoStartOptIn: Bool = true) {
+    func show(title: String, secondsRemaining: Int?, callWindowID: CGWindowID?, allowsAutoStartOptIn: Bool = true,
+              sharesRecording: Bool = false) {
         dismiss()
         guard let screen = Self.screen(containing: callWindowID) ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let panel = MeetingPromptPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -56,7 +57,7 @@ final class AttendedMeetingPrompt {
         let visible = screen.visibleFrame
         let content = NSHostingView(rootView: MeetingPromptView(
             title: title, width: min(374, visible.width - 32), countdown: countdown,
-            allowsAutoStartOptIn: allowsAutoStartOptIn, record: record,
+            allowsAutoStartOptIn: allowsAutoStartOptIn, sharesRecording: sharesRecording, record: record,
             skip: skip, enableAutoStart: enableAutoStart
         ))
         panel.contentView = content
@@ -134,6 +135,7 @@ private struct MeetingPromptView: View {
     let width: CGFloat
     @ObservedObject var countdown: MeetingPromptCountdown
     let allowsAutoStartOptIn: Bool
+    let sharesRecording: Bool
     let record: () -> Void
     let skip: () -> Void
     let enableAutoStart: () -> Void
@@ -158,23 +160,18 @@ private struct MeetingPromptView: View {
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(2)
                 .help(title)
-            Text("Notetaker uses the meeting app’s audio to take notes on this Mac. Other audible tabs in the same browser may be included. Your microphone follows your recording options. No video is captured. Let people know before recording.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { actions }
-                VStack(alignment: .leading, spacing: 8) { actions }
+            if sharesRecording {
+                Text("Invitees get the summary. Verified attendees can get the audio.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
+
+            actions
 
             if countdown.secondsRemaining == nil, allowsAutoStartOptIn {
                 VStack(alignment: .leading, spacing: 4) {
                     Button("Turn on auto-start", action: enableAutoStart)
                         .buttonStyle(.link)
                         .font(.callout)
-                    Text("Take notes automatically when you join a call.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -190,16 +187,16 @@ private struct MeetingPromptView: View {
     }
 
     @ViewBuilder private var actions: some View {
-        Button(action: record) {
-            HStack(spacing: 8) {
-                Text("Start notes")
-                if let seconds = countdown.secondsRemaining {
-                    Text("\(seconds)s")
-                        .monospacedDigit()
-                        .accessibilityLabel("Automatic start in \(seconds) seconds")
-                }
+        HStack {
+            if let seconds = countdown.secondsRemaining {
+                Text("Recording in \(seconds)s")
+                    .monospacedDigit()
+                    .accessibilityLabel("Recording in \(seconds) seconds")
             }
+            Spacer()
+            Button("Skip", action: skip)
+            Button(countdown.secondsRemaining == nil ? "Start notes" : "Record now", action: record)
+                .buttonStyle(ReelProminentButtonStyle())
         }
-        .buttonStyle(ReelProminentButtonStyle())
     }
 }

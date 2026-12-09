@@ -24,6 +24,10 @@ namespace ReelNative
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lparam);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+        [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, uint bytes, out uint size);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int count);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
@@ -82,7 +86,17 @@ namespace ReelNative
 
         internal static string FindChrome()
         {
-            string[] keys = { @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe" };
+            return FindBrowser("chrome.exe", Path.Combine("Google", "Chrome", "Application"));
+        }
+
+        internal static string FindEdge()
+        {
+            return FindBrowser("msedge.exe", Path.Combine("Microsoft", "Edge", "Application"));
+        }
+
+        private static string FindBrowser(string executable, string directory)
+        {
+            string[] keys = { @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + executable };
             foreach (string key in keys)
             {
                 foreach (RegistryKey root in new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine })
@@ -91,7 +105,7 @@ namespace ReelNative
                     {
                         string path = item == null ? null : item.GetValue("") as string;
                         if (!String.IsNullOrEmpty(path) && File.Exists(path) &&
-                            String.Equals(Path.GetFileName(path), "chrome.exe", StringComparison.OrdinalIgnoreCase))
+                            String.Equals(Path.GetFileName(path), executable, StringComparison.OrdinalIgnoreCase))
                             return Path.GetFullPath(path);
                     }
                 }
@@ -100,10 +114,24 @@ namespace ReelNative
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
             {
-                string path = Path.Combine(parent, "Google", "Chrome", "Application", "chrome.exe");
+                if (String.IsNullOrEmpty(parent)) continue;
+                string path = Path.Combine(parent, directory, executable);
                 if (File.Exists(path)) return Path.GetFullPath(path);
             }
             return null;
+        }
+
+        internal static bool IsOnUnlockedDesktop(IntPtr hwnd)
+        {
+            if (IsIconic(hwnd)) return false;
+            IntPtr desktop = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS
+            if (desktop == IntPtr.Zero) return false;
+            try {
+                var name = new StringBuilder(128);
+                uint size;
+                return GetUserObjectInformation(desktop, 2, name, (uint)name.Capacity * 2, out size) &&
+                    String.Equals(name.ToString(), "Default", StringComparison.OrdinalIgnoreCase);
+            } finally { CloseDesktop(desktop); }
         }
 
         internal static bool StartBrowserProcess(string executable, string arguments)
@@ -176,6 +204,20 @@ namespace ReelNative
         {
             try { return (item.Current.Name ?? "").Trim().ToLowerInvariant(); }
             catch (ElementNotAvailableException) { return ""; }
+        }
+
+        internal static bool MayShowCall(WindowIdentity window)
+        {
+            // Search for browser document nodes without walking every control
+            // on unrelated pages. Full verification below still requires one
+            // top-level document and live controls belonging to it.
+            var root = AutomationElement.FromHandle(new IntPtr(window.Handle));
+            var document = root.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+            object pattern;
+            ProviderUrl ignored;
+            return document != null && document.TryGetCurrentPattern(ValuePattern.Pattern, out pattern) &&
+                ProviderUrl.TryParse(((ValuePattern)pattern).Current.Value, out ignored);
         }
 
         internal string Address()
@@ -526,6 +568,53 @@ namespace ReelNative
         {
             ProviderUrl observed;
             return ProviderUrl.TryParse(controls.Address(), out observed) && expected.SameAddress(observed);
+        }
+
+        // A borrowed window is never opened, focused or closed. Only verified call URLs
+        // cross the helper boundary; query strings may contain passcodes and are omitted.
+        internal static string DiscoverAttended(ProviderUrl expected, out WindowIdentity selected, out string room)
+        {
+            selected = null; room = null;
+            try {
+                foreach (string browser in new[] { NativeWindows.FindChrome(), NativeWindows.FindEdge() }) {
+                    if (browser == null) continue;
+                    foreach (WindowIdentity window in NativeWindows.Snapshot(browser)) {
+                        IntPtr hwnd = new IntPtr(window.Handle);
+                        if (!NativeWindows.IsOnUnlockedDesktop(hwnd) || !ChromeControls.MayShowCall(window)) continue;
+                        var ui = new ChromeControls(window);
+                        ProviderUrl url;
+                        if (!ProviderUrl.TryParse(ui.Address(), out url) || (expected != null && !expected.SameRoom(url)) || ui.HasDenial() ||
+                            ui.HasLobby() || !ui.HasVisibleMeetCallControls()) continue;
+                        if (!NativeWindows.StillOwned(window) || !NativeWindows.IsOnUnlockedDesktop(hwnd) ||
+                            !MatchesAddress(ui, url)) return "source_unverified";
+                        if (selected != null) return "ambiguous_window";
+                        selected = window;
+                        room = "https://" + url.Host + url.Path;
+                    }
+                }
+                return selected == null ? "no_attended_call" : "attended_call";
+            } catch { return "source_unverified"; }
+        }
+
+        // Examine only the selected browser window. This operation never invokes
+        // controls, changes focus, owns the window, or returns the observed URL.
+        internal static string VerifySelectedMeetingWindow(IntPtr hwnd, ProviderUrl expected)
+        {
+            try {
+                if (!NativeWindows.IsOnUnlockedDesktop(hwnd)) return "source_unverified";
+                WindowIdentity window = null;
+                string chrome = NativeWindows.FindChrome(), edge = NativeWindows.FindEdge();
+                if (!(chrome != null && NativeWindows.TryIdentity(hwnd, chrome, out window)) &&
+                    !(edge != null && NativeWindows.TryIdentity(hwnd, edge, out window))) return "source_unverified";
+                var ui = new ChromeControls(window);
+                string address = ui.Address();
+                if (String.IsNullOrEmpty(address)) return "source_unverified";
+                if (!MatchesAddress(ui, expected)) return "different_room";
+                if (ui.HasDenial() || ui.HasLobby() || !ui.HasVisibleMeetCallControls()) return "not_in_call";
+                if (!NativeWindows.StillOwned(window) || !NativeWindows.IsOnUnlockedDesktop(hwnd) ||
+                    !MatchesAddress(ui, expected)) return "source_unverified";
+                return "verified_in_call";
+            } catch { return "source_unverified"; }
         }
 
         internal static bool MeetPermissionProofBelongsToJoin(Provider provider,

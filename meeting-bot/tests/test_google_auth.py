@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from google_auth import load_state, lock_local_profile, verify_account
 
-EMAIL = 'reel-notetaker@cedar.example'
+EMAIL = 'reel-notetaker@northwind.example'
 URI = 'gs://private-bucket/reel-bot-auth/google/state.json'
 
 
@@ -74,7 +74,7 @@ class GoogleAuthTests(unittest.IsolatedAsyncioTestCase):
     def test_rejects_unrelated_or_empty_sessions(self):
         original = self.document()
         mutations = []
-        for key, value in [('account_email', 'someone-else@cedar.example'), ('schema_version', 2)]:
+        for key, value in [('account_email', 'someone-else@northwind.example'), ('schema_version', 2)]:
             document = copy.deepcopy(original); document[key] = value; mutations.append(document)
         document = copy.deepcopy(original); document['storage_state']['cookies'] = []; mutations.append(document)
         document = copy.deepcopy(original)
@@ -113,7 +113,7 @@ class GoogleAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_live_account_required(self):
         for labels in [[f'Google Account: Bot ({EMAIL})'],
-                       ['Google Account: Different (different@cedar.example)'],
+                       ['Google Account: Different (different@northwind.example)'],
                        [f'Google Account: Bot (not{EMAIL})'],
                        [f'Google Account: Bot ({EMAIL})'] * 2]:
             page = MagicMock(url='https://myaccount.google.com/')
@@ -136,7 +136,7 @@ class GoogleAuthTests(unittest.IsolatedAsyncioTestCase):
         expected, other = MagicMock(), MagicMock()
         expected.get_attribute = AsyncMock(return_value=f'Google Account: Bot ({EMAIL})')
         expected.is_visible = AsyncMock(return_value=False)
-        other.get_attribute = AsyncMock(return_value='Google Account: Other (other@cedar.example)')
+        other.get_attribute = AsyncMock(return_value='Google Account: Other (other@northwind.example)')
         other.is_visible = AsyncMock(return_value=True)
         page.locator.return_value.all = AsyncMock(return_value=[expected, other])
         with self.assertRaisesRegex(RuntimeError, '^google_auth_account_mismatch$'):

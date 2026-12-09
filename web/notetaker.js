@@ -1,5 +1,5 @@
 import { meetingCaptureURL, organization, publicSignup, teamNotetakerURL } from "./organization.js?v=20261202-notetaker-entry";
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261204-notetaker-qa";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261207-windows-recovery";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 
 // Team deployments read meetings, notes and the calendar in the full Notetaker

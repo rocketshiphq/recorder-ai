@@ -1,6 +1,7 @@
 """Bounded, retryable processing of captured cloud media."""
 import re
 import io
+import logging
 import json
 import os
 import struct
@@ -16,6 +17,9 @@ from reel_organization import public_account_access
 
 CHUNK_SECONDS = 300
 LEASE_SECONDS = 660
+
+
+logger = logging.getLogger(__name__)
 
 
 def caption_context(bucket, record, duration):
@@ -223,6 +227,8 @@ def process_step(store, execution, scheduler, *, clock=time.time):
     owner, owner_id, event_id = record.get('owner_email'), record.get('owner_id'), record.get('event_id')
     if not isinstance(owner, str) or not owner or not isinstance(owner_id, str) or not owner_id or not event_id:
         raise ValueError('Execution owner is unavailable')
+    terminal_notes = record.get('processing_status') in PROCESSING_TERMINAL_STATES
+    copy_pending = record.get('attendee_copy_pending') is True
     is_slack_retry = record.get('processing_status') == 'delivered' and record.get('slack_retry_pending') is True
     expected_prefix = 'reel-meetings/bot/' + digest(owner_id) + '/' + execution + '/'
     if (record.get('output_bucket') != os.environ.get('BOT_BUCKET') or record.get('output_prefix') != expected_prefix
@@ -236,21 +242,64 @@ def process_step(store, execution, scheduler, *, clock=time.time):
     occurrence = event.get('start') if manual else (event or {}).get('occurrence_start')
     if (identity.get('owner_uid') != owner_id or identity.get('owner_email') != owner or not event
             or event.get('execution_id') != execution or occurrence != record.get('started_at')):
-        if is_slack_retry:
-            record.update(slack_retry_pending=False, slack_retry_status='unresolved', processing_enqueue_needed=False)
+        if terminal_notes and (is_slack_retry or copy_pending):
+            if is_slack_retry:
+                record.update(slack_retry_pending=False, slack_retry_status='unresolved')
+            if copy_pending:
+                record.update(attendee_copy_pending=False, attendee_copy={
+                    'status': 'attendance_unavailable', 'reason': 'calendar_occurrence_changed'})
+            record['processing_enqueue_needed'] = False
             store.cas(key, record, generation)
-            return 'delivered'
+            return record['processing_status']
         raise ValueError('Execution owner or occurrence changed')
-    if record.get('processing_status') in PROCESSING_TERMINAL_STATES and not is_slack_retry:
+    if terminal_notes and not (is_slack_retry or copy_pending):
         return record['processing_status']
-    if is_slack_retry and clock() < record.get('slack_retry_not_before', 0):
-        return 'delivered'
+    copy_due = copy_pending and clock() >= record.get('attendee_copy_not_before', 0)
+    slack_due = is_slack_retry and clock() >= record.get('slack_retry_not_before', 0)
+    if terminal_notes and not (copy_due or slack_due):
+        if copy_pending:
+            # A duplicate task can arrive before its own backoff expires.
+            # Preserve the outbox so the scheduled review still happens.
+            from calendar_runtime import enqueue_processing
+            record['processing_enqueue_needed'] = True
+            store.cas(key, record, generation)
+            enqueue_processing(store, execution, scheduler, now=clock())
+        return record['processing_status']
     if record.get('processing_lease_until', 0) > clock():
         raise RuntimeError('Processing is already in progress')
     attendee_names = record.get('attendee_names', event.get('attendee_names'))
     record['processing_lease_until'] = clock() + LEASE_SECONDS
     store.cas(key, record, generation)
     try:
+        if copy_due and not slack_due:
+            from attendee_copy import AUDIT_SETTLE_SECONDS, audit_retry_delay, cloud_copy
+            attempts = int(record.get('attendee_copy_attempts', 0)) + 1
+            try:
+                result = cloud_copy(store, record, event)
+            except Exception as exc:
+                from calendar_runtime import cloud_error_status
+                logger.warning('Attendee copy failed (%s, HTTP %s)', *cloud_error_status(exc))
+                result = {'status': 'delivery_unavailable', 'retryable': True}
+            # Audit rows arrive after the call. Keep reconciliations independent
+            # from transcription and retain the eventual result for the owner.
+            first_seen = record.get('attendee_copy_started_at', started)
+            pending = result.get('retryable') is True and clock() - first_seen < AUDIT_SETTLE_SECONDS
+            delay = result.get('retry_after_seconds', audit_retry_delay(first_seen, clock()))
+            if not pending and result.get('retryable') is True:
+                result = {key: value for key, value in result.items() if key not in ('retryable', 'retry_after_seconds')}
+            current, gen = store.load(key)
+            if not current or current.get('processing_lease_until') != record['processing_lease_until']:
+                raise RuntimeError('Processing claim expired')
+            current.update(attendee_copy=result, attendee_copy_pending=pending,
+                           attendee_copy_attempts=attempts, attendee_copy_started_at=first_seen,
+                           attendee_copy_not_before=clock() + delay if pending else 0,
+                           processing_lease_until=0,
+                           processing_enqueue_needed=not terminal_notes or is_slack_retry or pending)
+            store.cas(key, current, gen)
+            if current['processing_enqueue_needed']:
+                from calendar_runtime import enqueue_processing
+                enqueue_processing(store, execution, scheduler, now=clock())
+            return current.get('processing_status') or 'processing'
         bucket = storage.Client().bucket(record['output_bucket'])
         prefix = record['output_prefix']
         audio_name = 'system-audio.wav'
@@ -404,7 +453,7 @@ def process_step(store, execution, scheduler, *, clock=time.time):
         pending = pending and not unresolved
         next_step = index if state_name == 'calendar_selection_required' or pending else index + 1
         current.update(processing_status=state_name, processing_step=next_step, processing_lease_until=0,
-                       processing_enqueue_needed=(state_name == 'processing' or pending))
+                       processing_enqueue_needed=(state_name == 'processing' or pending or copy_pending))
         if state_name == 'delivered' and ('slack_pending_result' in record or is_slack_retry):
             current.update(slack_retry_pending=pending, slack_retry_attempts=attempts,
                            slack_retry_not_before=clock() + 60 if pending else 0,
@@ -420,9 +469,9 @@ def process_step(store, execution, scheduler, *, clock=time.time):
         elif state_name in PROCESSING_TERMINAL_STATES and not recovery:
             current['notion_status'] = state_name
         store.cas(key, current, gen)
-        if state_name == 'processing' or pending:
+        if state_name == 'processing' or pending or copy_pending:
             from calendar_runtime import enqueue_processing
-            enqueue_processing(store, execution, scheduler)
+            enqueue_processing(store, execution, scheduler, now=clock())
         return state_name
     except Exception:
         if is_slack_retry:
@@ -433,11 +482,11 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 current.update(slack_retry_attempts=attempts, slack_retry_pending=pending,
                                slack_retry_not_before=clock() + 60 if pending else 0,
                                slack_retry_status='pending' if pending else 'unresolved',
-                               processing_lease_until=0, processing_enqueue_needed=pending)
+                               processing_lease_until=0, processing_enqueue_needed=pending or copy_pending)
                 store.cas(key, current, gen)
-                if pending:
+                if pending or copy_pending:
                     from calendar_runtime import enqueue_processing
-                    enqueue_processing(store, execution, scheduler)
+                    enqueue_processing(store, execution, scheduler, now=clock())
                 return 'delivered'
         # A crashed process may continue until the Gunicorn deadline. Keep the lease
         # until then so a retry cannot start a competing provider operation.

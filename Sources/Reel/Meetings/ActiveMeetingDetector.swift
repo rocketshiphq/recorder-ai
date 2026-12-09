@@ -3,6 +3,16 @@ import ApplicationServices
 import CoreGraphics
 import ReelCore
 
+enum MeetingBrowser: String, CaseIterable, Sendable {
+    case chrome = "com.google.Chrome"
+    case edge = "com.microsoft.edgemac"
+    case safari = "com.apple.Safari"
+
+    // Safari can hide its tab strip for a single tab. Its one exposed top-level
+    // web area represents the selected document, including when the strip is hidden.
+    var usesPageAsSelection: Bool { self == .safari }
+}
+
 // AXUIElements are retained remote handles. Attended discovery and observation
 // use their bounded C APIs on one serial queue.
 struct ActiveMeeting: Identifiable, @unchecked Sendable {
@@ -17,17 +27,19 @@ struct ActiveMeeting: Identifiable, @unchecked Sendable {
     }
 
     let browserPID: pid_t
+    let browser: MeetingBrowser
     fileprivate let link: MeetingLink
     fileprivate let address: String
     fileprivate let window: AXUIElement
     fileprivate let tab: AXUIElement
     fileprivate let attendedPage: AXUIElement?
 
-    init(windowID: CGWindowID, title: String, browserPID: pid_t, link: MeetingLink, address: String,
+    init(windowID: CGWindowID, title: String, browserPID: pid_t, browser: MeetingBrowser = .chrome, link: MeetingLink, address: String,
          window: AXUIElement, tab: AXUIElement, attendedPage: AXUIElement?) {
         self.windowID = windowID
         self.title = title
         self.browserPID = browserPID
+        self.browser = browser
         self.link = link
         self.address = address
         self.window = window
@@ -37,7 +49,7 @@ struct ActiveMeeting: Identifiable, @unchecked Sendable {
 
     func isSameCall(as other: ActiveMeeting) -> Bool {
         if let page = attendedPage, let otherPage = other.attendedPage, !CFEqual(page, otherPage) { return false }
-        return browserPID == other.browserPID && windowID == other.windowID &&
+        return browser == other.browser && browserPID == other.browserPID && windowID == other.windowID &&
             CFEqual(window, other.window) && CFEqual(tab, other.tab) &&
             MeetingLinkParser.matchesObservedPage([other.address], expected: link)
     }
@@ -61,11 +73,10 @@ struct AttendedMeetingID: Hashable, Sendable {
     }
 }
 
-/// Passive observation of the selected page in each Chrome window. It does not
+/// Passive observation of the selected page in each supported browser window. It does not
 /// create, activate, navigate, or take ownership of browser windows or tabs.
 @MainActor
 enum ActiveMeetingDetector {
-    nonisolated private static let chromeBundleID = "com.google.Chrome"
     private static let observationQueue = DispatchQueue(label: "\(Log.subsystem).active-meeting", qos: .userInitiated)
 
     enum Observation: Sendable, Equatable {
@@ -74,7 +85,14 @@ enum ActiveMeetingDetector {
 
     static var accessibilityAvailable: Bool { AXIsProcessTrusted() }
 
-    static func currentMeetings() -> [ActiveMeeting] {
+    struct ScanResult {
+        var meetings: [ActiveMeeting] = []
+        var timedOut = false
+
+        var automaticCandidates: [ActiveMeeting] { timedOut ? [] : meetings }
+    }
+
+    static func currentMeetings() -> ScanResult {
         discover(attendedOnly: false)
     }
 
@@ -82,27 +100,43 @@ enum ActiveMeetingDetector {
         guard !Task.isCancelled else { return [] }
         let meetings: [ActiveMeeting] = await withCheckedContinuation { continuation in
             observationQueue.async {
-                continuation.resume(returning: discover(attendedOnly: true))
+                continuation.resume(returning: discover(attendedOnly: true).automaticCandidates)
             }
         }
         return Task.isCancelled ? [] : meetings
     }
 
-    private nonisolated static func discover(attendedOnly: Bool) -> [ActiveMeeting] {
-        guard AXIsProcessTrusted(),
-              let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: chromeBundleID).first else { return [] }
-        let deadline = Date().addingTimeInterval(2)
-        let pid = chrome.processIdentifier
-        let windows = mappedWindows(pid: pid, deadline: deadline, verifyTitles: attendedOnly)
-        var meetings: [ActiveMeeting] = []
-        for (window, id) in windows {
-            guard Date() < deadline else { return [] }
-            guard let call = activeCall(in: window, deadline: deadline, attendedOnly: attendedOnly) else { continue }
-            meetings.append(ActiveMeeting(windowID: id, title: call.title, browserPID: pid, link: call.link,
-                                          address: call.address, window: window, tab: call.tab,
-                                          attendedPage: attendedOnly ? call.page : nil))
+    private nonisolated static func discover(attendedOnly: Bool) -> ScanResult {
+        guard AXIsProcessTrusted() else { return ScanResult() }
+        let apps = MeetingBrowser.allCases.flatMap { browser in
+            NSRunningApplication.runningApplications(withBundleIdentifier: browser.rawValue).map {
+                (browser: browser, pid: $0.processIdentifier)
+            }
         }
-        return Date() < deadline ? meetings : []
+        // Independent processes have independent AX budgets. A slow Safari window must
+        // not use Chrome's time, or multiply the manual picker's wait by the app count.
+        let lock = NSLock()
+        var result = ScanResult()
+        DispatchQueue.concurrentPerform(iterations: apps.count) { index in
+            let (browser, pid) = apps[index]
+            let deadline = Date().addingTimeInterval(2)
+            let windows = mappedWindows(pid: pid, deadline: deadline, verifyTitles: attendedOnly)
+            var found: [ActiveMeeting] = []
+            for (window, id) in windows {
+                guard Date() < deadline else { break }
+                guard let call = activeCall(in: window, browser: browser, deadline: deadline, attendedOnly: attendedOnly) else { continue }
+                found.append(ActiveMeeting(windowID: id, title: call.title, browserPID: pid, browser: browser,
+                                           link: call.link, address: call.address, window: window, tab: call.tab,
+                                           attendedPage: attendedOnly ? call.page : nil))
+            }
+            let timedOut = Date() >= deadline
+            lock.withLock {
+                result.meetings.append(contentsOf: found)
+                result.timedOut = result.timedOut || timedOut
+            }
+        }
+        result.meetings.sort { $0.windowID < $1.windowID }
+        return result
     }
 
     static func revalidateAttended(_ meeting: ActiveMeeting) async -> Bool {
@@ -126,7 +160,7 @@ enum ActiveMeetingDetector {
         guard initial == (attended ? .samePage : .active) else { return false }
         let deadline = Date().addingTimeInterval(2)
         // Both independently sampled mappings must agree. Either AX or WindowServer may have
-        // been sampled just before overlapping Chrome windows changed positions.
+        // been sampled just before overlapping browser windows changed positions.
         for _ in 0..<2 {
             let matches = mappedWindows(pid: meeting.browserPID, deadline: deadline, verifyTitles: true)
             guard matches.contains(where: { $0.id == meeting.windowID && CFEqual($0.window, meeting.window) }) else { return false }
@@ -157,22 +191,24 @@ enum ActiveMeetingDetector {
 
     private nonisolated static func observation(of meeting: ActiveMeeting, checkActivity: Bool) -> Observation {
         guard AXIsProcessTrusted() else { return .unavailable }
-        guard NSRunningApplication(processIdentifier: meeting.browserPID)?.bundleIdentifier == chromeBundleID else { return .ended }
+        guard NSRunningApplication(processIdentifier: meeting.browserPID)?.bundleIdentifier == meeting.browser.rawValue else { return .ended }
         guard let exists = windowExists(meeting) else { return .unavailable }
         guard exists else { return .ended }
 
         let deadline = Date().addingTimeInterval(checkActivity ? 1.5 : 0.35)
-        if tabIsSelected(meeting.tab) == false { return .tabChanged }
-        guard let selected = LocalMeetingJoin.selectedBrowserTab(meeting.window, deadline: deadline) else { return .unavailable }
-        guard CFEqual(selected, meeting.tab) else { return .tabChanged }
+        if !meeting.browser.usesPageAsSelection, tabIsSelected(meeting.tab) == false { return .tabChanged }
         guard let pages = LocalMeetingJoin.chromeTopPages(meeting.window, deadline: deadline, boundAXRequests: true),
               pages.count == 1, let page = pages.first else { return .unavailable }
+        guard let selected = selectedDocumentToken(window: meeting.window, page: page.element, browser: meeting.browser, deadline: deadline) else { return .unavailable }
+        guard CFEqual(selected, meeting.tab) else { return .tabChanged }
         guard MeetingLinkParser.matchesObservedPage([page.address], expected: meeting.link) else { return .tabChanged }
         if let attendedPage = meeting.attendedPage, !CFEqual(attendedPage, page.element) { return .tabChanged }
         let activity = checkActivity ? callActivity(in: page.element, link: meeting.link, deadline: deadline,
                                                    attendedOnly: meeting.attendedPage != nil) : .samePage
-        guard let stillSelected = tabIsSelected(meeting.tab) else { return .unavailable }
-        guard stillSelected else { return .tabChanged }
+        if !meeting.browser.usesPageAsSelection {
+            guard let stillSelected = tabIsSelected(meeting.tab) else { return .unavailable }
+            guard stillSelected else { return .tabChanged }
+        }
         if checkActivity, activity != .activityUnknown {
             // The browser can replace its page while provider controls are being read.
             let refreshDeadline = Date().addingTimeInterval(0.35)
@@ -180,7 +216,7 @@ enum ActiveMeetingDetector {
                   fresh.count == 1, let current = fresh.first else { return .unavailable }
             guard CFEqual(current.element, page.element),
                   MeetingLinkParser.matchesObservedPage([current.address], expected: meeting.link) else { return .tabChanged }
-            if meeting.attendedPage != nil {
+            if meeting.attendedPage != nil && !meeting.browser.usesPageAsSelection {
                 guard let stillSelected = tabIsSelected(meeting.tab) else { return .unavailable }
                 guard stillSelected else { return .tabChanged }
             }
@@ -257,31 +293,37 @@ enum ActiveMeetingDetector {
     private nonisolated static func corroboratedPageTitle(_ window: AXUIElement, nativeTitle: String, deadline: Date) -> String? {
         // Chrome may insert accessibility announcements before its app/profile labels. WindowServer
         // keeps the plain title; corroborate it with the sole outer page without reading its contents.
-        guard nativeTitle.contains(" - Google Chrome"),
+        guard let browserName = ["Google Chrome", "Microsoft Edge"].first(where: { nativeTitle.contains(" - " + $0) }),
               let pages = LocalMeetingJoin.chromeTopPages(window, deadline: deadline, boundAXRequests: true),
               pages.count == 1, let page = pages.first,
               let title = LocalMeetingJoin.attribute(page.element, kAXTitleAttribute) as? String, !title.isEmpty,
               nativeTitle.hasPrefix(title + " - ") else { return nil }
         let adornments = nativeTitle.dropFirst(title.count + 3)
-        guard adornments.components(separatedBy: " - ").contains("Google Chrome") else { return nil }
+        guard adornments.components(separatedBy: " - ").contains(browserName) else { return nil }
         return title
     }
 
-    private nonisolated static func activeCall(in window: AXUIElement, deadline: Date, attendedOnly: Bool)
+    private nonisolated static func selectedDocumentToken(window: AXUIElement, page: AXUIElement,
+                                                         browser: MeetingBrowser, deadline: Date) -> AXUIElement? {
+        browser.usesPageAsSelection ? page : LocalMeetingJoin.selectedBrowserTab(window, deadline: deadline, nestedGroups: browser == .edge)
+    }
+
+    private nonisolated static func activeCall(in window: AXUIElement, browser: MeetingBrowser, deadline: Date, attendedOnly: Bool)
         -> (link: MeetingLink, tab: AXUIElement, page: AXUIElement, title: String, address: String)? {
         guard let pages = LocalMeetingJoin.chromeTopPages(window, deadline: deadline, boundAXRequests: true),
               pages.count == 1, let page = pages.first,
               let link = MeetingLinkParser.observedCallPage(page.address),
               !attendedOnly || link.platform == .googleMeet,
               MeetingLinkParser.matchesObservedPage([page.address], expected: link),
-              let tab = LocalMeetingJoin.selectedBrowserTab(window, deadline: deadline),
+              let tab = selectedDocumentToken(window: window, page: page.element, browser: browser, deadline: deadline),
               callActivity(in: page.element, link: link, deadline: deadline, attendedOnly: attendedOnly) == .active else { return nil }
         let title = displayTitle(page: page.element, tab: tab, link: link)
-        guard let current = LocalMeetingJoin.selectedBrowserTab(window, deadline: deadline), CFEqual(current, tab),
-              let fresh = LocalMeetingJoin.chromeTopPages(window, deadline: deadline, boundAXRequests: true),
+        guard let fresh = LocalMeetingJoin.chromeTopPages(window, deadline: deadline, boundAXRequests: true),
               fresh.count == 1, let currentPage = fresh.first, CFEqual(currentPage.element, page.element),
               MeetingLinkParser.matchesObservedPage([currentPage.address], expected: link),
-              !attendedOnly || tabIsSelected(tab) == true else { return nil }
+              let current = selectedDocumentToken(window: window, page: currentPage.element, browser: browser, deadline: deadline),
+              CFEqual(current, tab),
+              !attendedOnly || browser.usesPageAsSelection || tabIsSelected(tab) == true else { return nil }
         return (link, tab, currentPage.element, title, currentPage.address)
     }
 
@@ -350,7 +392,7 @@ enum ActiveMeetingDetector {
     }
 }
 
-/// English control labels from the Chrome Google Meet page. Other providers and
+/// English control labels from the Google Meet web app. Other providers and
 /// unknown control labels cannot identify an attended call.
 struct GoogleMeetAttendedControls {
     private var leave = false

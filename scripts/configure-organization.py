@@ -76,6 +76,9 @@ def render(source, storage_fragment=None, root=ROOT):
         if not urlsplit(capture_url).path:
             raise ValueError("tabRecorderURL must include a path")
         client["tabRecorderURL"] = capture_url
+    for key in ("recorderDownloadURL", "notetakerDownloadURL"):
+        if config.get(key):
+            client[key] = url(config[key])
     for key in ("meetingServiceURL", "deliveryServiceURL", "speechServiceURL"):
         value = config.get(key, "")
         client[key] = url(value, origin=True) if value != "" else "https://unconfigured.invalid"
@@ -102,6 +105,7 @@ def render(source, storage_fragment=None, root=ROOT):
         predicate = r"request.auth.token.email.lower().matches('^[^@\\s<>]+@" + domain_pattern + "$')"
         if is_public:
             predicate = "request.auth.token.firebase.sign_in_provider == 'google.com'"
+        template = template.replace("false /* __ENABLE_PERSONAL_NOTES__ */", "true" if is_public else "false")
         rules[name] = template.replace(marker, predicate).replace(
             "true /* __ALLOW_LEGACY_WRITES__ */", "false" if is_public else "true")
     fragment = storage_fragment.read_text(encoding="utf-8") if storage_fragment else ""
@@ -114,6 +118,11 @@ def render(source, storage_fragment=None, root=ROOT):
     outputs[".reel/backend.env"] = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
     outputs.update({f".reel/firebase/{name}": data for name, data in rules.items()})
     deployment = json.loads((ROOT / "firebase.json").read_text(encoding="utf-8"))
+    if "recorderDownloadURL" in client:
+        for hosting in deployment["hosting"]:
+            for redirect in hosting.get("redirects", []):
+                if redirect["source"] in ("/download", "/download.html"):
+                    redirect["destination"] = client["recorderDownloadURL"]
     legacy_hosts = config.get("legacyViewerHosts", [])
     if not isinstance(legacy_hosts, list) or any(
         not isinstance(host, str) or not re.fullmatch(HOST, host) for host in legacy_hosts
@@ -141,6 +150,12 @@ def render(source, storage_fragment=None, root=ROOT):
     parts = urlsplit(client["webBase"])
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     matches = [f"{parts.scheme}://{host}/{page}*" for page in ("record", "notetaker")]
+    # The team library redirects its legacy /reel path to the branded /notetaker page.
+    notes_url = urlsplit(client["notesBaseURL"])
+    if not is_public and notes_url.scheme == "https" and notes_url.path.rstrip("/") == "/reel":
+        workspace_origin = f"https://{notes_url.netloc}"
+        if workspace_origin != client["webBase"]:
+            matches.append(workspace_origin + "/notetaker*")
     extension = ROOT / "browser-extension"
     manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
     manifest["homepage_url"] = client["webBase"]

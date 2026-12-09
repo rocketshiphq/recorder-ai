@@ -110,7 +110,7 @@ class CaptureDeadlineTests(unittest.IsolatedAsyncioTestCase):
         auth_env = {'BOT_GOOGLE_AUTH_STATE_URI': '', 'BOT_GOOGLE_ACCOUNT_EMAIL': ''}
         if google_auth_delay is not None:
             auth_env = {'BOT_GOOGLE_AUTH_STATE_URI': 'gs://private/reel-bot-auth/google/state.json',
-                        'BOT_GOOGLE_ACCOUNT_EMAIL': 'reel-notetaker@cedar.example'}
+                        'BOT_GOOGLE_ACCOUNT_EMAIL': 'reel-notetaker@northwind.example'}
         with patch.dict(os.environ, auth_env), \
              patch('google_auth.load_state', return_value={'cookies': [], 'origins': []}), \
              patch('google_auth.verify_account', side_effect=verify_account), \

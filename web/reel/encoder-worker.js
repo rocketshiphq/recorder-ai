@@ -9,7 +9,7 @@
 import { AudioBatch } from "./audio.js?v=20261126-audio-gap";
 import { Muxer, StreamTarget } from "../vendor/mp4-muxer.mjs";
 import { SegmentSplitter, parseInit, fragmentDuration } from "./fmp4.js";
-import { PauseClock, SEGMENT_INTERVAL, drawAnnotations, drawClickRings, drawSharedFrame } from "./core.js?v=20261130-window-drawing";
+import { PauseClock, SEGMENT_INTERVAL, drawAnnotations, drawClickRings, drawSharedFrame } from "./core.js?v=20261207-audio-holdback";
 
 let S = null;
 let incoming = Promise.resolve();

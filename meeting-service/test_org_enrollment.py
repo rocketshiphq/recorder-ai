@@ -50,8 +50,8 @@ class Factory:
 
 @pytest.fixture
 def org(monkeypatch):
-    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "cedar.example")
-    monkeypatch.setenv("MEETING_ORG_AUTO_ENROLL", "cedar.example")
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "northwind.example")
+    monkeypatch.setenv("MEETING_ORG_AUTO_ENROLL", "northwind.example")
     monkeypatch.delenv("REEL_PUBLIC_ACCOUNTS", raising=False)
 
 
@@ -61,52 +61,52 @@ def key(email):
 
 def test_everyone_in_the_company_is_enrolled_once_and_opt_outs_are_kept(org, monkeypatch):
     store = Store()
-    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "morgan@cedar.example")
-    store.data[key("morgan@cedar.example")] = {"config": {"enabled": True, "calendar_ids": ["x"], "owner_uid": "u1"},
-        "events": {"e": {"attendees": ["ana@cedar.example", "client@example.com"]}}}
-    store.data[key("bo@cedar.example")] = {"config": {"enabled": False, "calendar_ids": ["bo@cedar.example"], "owner_uid": "u2"}, "events": {}}
-    store.data[key("riley@cedar.example")] = {"identity": {"owner_email": "riley@cedar.example", "owner_uid": "real-k"}, "config": None, "events": {}}
+    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "jordan@northwind.example")
+    store.data[key("jordan@northwind.example")] = {"config": {"enabled": True, "calendar_ids": ["x"], "owner_uid": "u1"},
+        "events": {"e": {"attendees": ["avery@northwind.example", "client@example.com"]}}}
+    store.data[key("bo@northwind.example")] = {"config": {"enabled": False, "calendar_ids": ["bo@northwind.example"], "owner_uid": "u2"}, "events": {}}
+    store.data[key("harper@northwind.example")] = {"identity": {"owner_email": "harper@northwind.example", "owner_uid": "real-k"}, "config": None, "events": {}}
     for k in list(store.data):
         store.gen[k] = 1
-    factory = Factory(reachable={"ana@cedar.example", "bo@cedar.example", "riley@cedar.example", "new@cedar.example"},
-                      directory={"new@cedar.example", "gone@cedar.example", "riley@cedar.example"})
+    factory = Factory(reachable={"avery@northwind.example", "bo@northwind.example", "harper@northwind.example", "new@northwind.example"},
+                      directory={"new@northwind.example", "gone@northwind.example", "harper@northwind.example"})
     enrolled = calendar_runtime.enroll_organization(store, factory)
-    assert enrolled == ["ana@cedar.example", "new@cedar.example", "riley@cedar.example"]
-    ana = store.data[key("ana@cedar.example")]["config"]
-    assert ana["enabled"] and ana["consent_mode"] == "approved" and ana["calendar_ids"] == ["primary"]
-    assert ana["owner_uid"] == org_placeholder_uid("ana@cedar.example")
-    assert store.data[key("riley@cedar.example")]["config"]["owner_uid"] == "real-k"
-    assert store.data[key("bo@cedar.example")]["config"]["enabled"] is False  # switched off stays off
-    assert key("client@example.com") not in store.data and key("gone@cedar.example") not in store.data
+    assert enrolled == ["avery@northwind.example", "harper@northwind.example", "new@northwind.example"]
+    avery = store.data[key("avery@northwind.example")]["config"]
+    assert avery["enabled"] and avery["consent_mode"] == "approved" and avery["calendar_ids"] == ["primary"]
+    assert avery["owner_uid"] == org_placeholder_uid("avery@northwind.example")
+    assert store.data[key("harper@northwind.example")]["config"]["owner_uid"] == "real-k"
+    assert store.data[key("bo@northwind.example")]["config"]["enabled"] is False  # switched off stays off
+    assert key("client@example.com") not in store.data and key("gone@northwind.example") not in store.data
     # Runs at most hourly.
     assert calendar_runtime.enroll_organization(store, factory) == []
 
 
 def test_enrolment_is_off_unless_configured(monkeypatch):
-    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "cedar.example")
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "northwind.example")
     monkeypatch.delenv("MEETING_ORG_AUTO_ENROLL", raising=False)
-    assert calendar_runtime.enroll_organization(Store(), Factory(reachable={"a@cedar.example"})) == []
+    assert calendar_runtime.enroll_organization(Store(), Factory(reachable={"a@northwind.example"})) == []
 
 
 def test_only_the_verified_company_address_can_use_an_enrolled_id(org):
-    uid = org_placeholder_uid("ana@cedar.example")
-    assert same_account(uid, {"sub": "firebase-ana", "email": "ana@cedar.example", "email_verified": True})
-    assert not same_account(uid, {"sub": "firebase-bo", "email": "bo@cedar.example", "email_verified": True})
-    assert not same_account(uid, {"sub": "x", "email": "ana@cedar.example", "email_verified": False})
-    assert not same_account("real-uid", {"sub": "other", "email": "ana@cedar.example", "email_verified": True})
+    uid = org_placeholder_uid("avery@northwind.example")
+    assert same_account(uid, {"sub": "firebase-avery", "email": "avery@northwind.example", "email_verified": True})
+    assert not same_account(uid, {"sub": "firebase-bo", "email": "bo@northwind.example", "email_verified": True})
+    assert not same_account(uid, {"sub": "x", "email": "avery@northwind.example", "email_verified": False})
+    assert not same_account("real-uid", {"sub": "other", "email": "avery@northwind.example", "email_verified": True})
     CalendarMeetings._verify_binding({"identity": {"owner_uid": uid}},
-                                     {"sub": "firebase-ana", "email": "ana@cedar.example", "email_verified": True})
+                                     {"sub": "firebase-avery", "email": "avery@northwind.example", "email_verified": True})
     with pytest.raises(CalendarMeetingError):
         CalendarMeetings._verify_binding({"identity": {"owner_uid": uid}},
-                                         {"sub": "firebase-bo", "email": "bo@cedar.example", "email_verified": True})
+                                         {"sub": "firebase-bo", "email": "bo@northwind.example", "email_verified": True})
 
 
 
 def test_unreachable_addresses_wait_a_day_and_a_slow_pass_resumes(org):
     store = Store()
-    store.data[key("morgan@cedar.example")] = {"config": {"enabled": True}, "events": {"e": {"attendees": ["team@cedar.example", "ana@cedar.example"]}}}
-    store.gen[key("morgan@cedar.example")] = 1
-    factory = Factory(reachable={"ana@cedar.example"})
+    store.data[key("jordan@northwind.example")] = {"config": {"enabled": True}, "events": {"e": {"attendees": ["team@northwind.example", "avery@northwind.example"]}}}
+    store.gen[key("jordan@northwind.example")] = 1
+    factory = Factory(reachable={"avery@northwind.example"})
     assert calendar_runtime.enroll_organization(store, factory, budget_seconds=0) == []  # out of time: nothing done
-    assert calendar_runtime.enroll_organization(store, factory) == ["ana@cedar.example"]  # resumed next run
-    assert "team@cedar.example" in store.data["org-enrollment/last"]["unreachable"]
+    assert calendar_runtime.enroll_organization(store, factory) == ["avery@northwind.example"]  # resumed next run
+    assert "team@northwind.example" in store.data["org-enrollment/last"]["unreachable"]

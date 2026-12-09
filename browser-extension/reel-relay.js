@@ -1,5 +1,5 @@
 (() => {
-  const { currentTabRecordPage, isRecordPage, isRecorderPage, recordURL } = globalThis.ReelExtension;
+  const { currentTabRecordPage, isSchedulePage, isRecorderPage, recordURL } = globalThis.ReelExtension;
   const recorderActions = new Set(['active', 'open', 'stop', 'pause', 'cancel']);
   chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id || message?.type !== 'REEL_RECORDER_SHORTCUT' ||
@@ -9,8 +9,8 @@
     return false;
   });
   window.addEventListener('message', event => {
-    if (!recordURL || event.source !== window || event.origin !== recordURL.origin) return;
-    if (!isRecordPage(location.href, recordURL)) return;
+    if (!recordURL || event.source !== window || event.origin !== location.origin) return;
+    if (!isSchedulePage(location.href, recordURL)) return;
     const data = event.data;
     if (!data || data.type !== 'REEL_MEETING_SCHEDULE' || !Array.isArray(data.events)) return;
     const events = data.events.slice(0, 100).map(event => ({
@@ -19,6 +19,7 @@
       start: event?.start,
       end: event?.end,
       status: event?.status,
+      room_key: event?.room_key, failure_category: event?.failure_category, failed_at: event?.failed_at, continuation_status: event?.continuation_status,
     }));
     chrome.runtime.sendMessage({
       type: 'REEL_MEETING_SCHEDULE',

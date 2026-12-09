@@ -1,6 +1,8 @@
+import { meetingStatus, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261207-windows-recovery";
 import * as firebase from "./reel/firebase.js?v=20261121-public-signup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
+import { clearTeamSignOut, recentTeamSignOut, recordTeamSignOut, teamWorkspaceHash } from "./reel/notetaker-workspace.js?v=1";
 
 import { displayedSharedTitle, resolveTitleRoom, saveSharedTitle, editSharedTitle, closeSharedTitleEditor } from "./reel/shared-title.js?v=20261105-parity2";
 
@@ -8,6 +10,11 @@ import { displayedSharedTitle, resolveTitleRoom, saveSharedTitle, editSharedTitl
 // predate the public-signup helpers. Keep the library compatible during rollout.
 const { loadAuth, sessionSnapshot, FB_CDN, CLOUD_CONFIG, EMU } = firebase;
 const { organization, organizationStorageKey } = org;
+// Deployments can point the desktop download buttons at their own release page.
+for (const [selector, url] of [["a[data-recorder-download]", organization?.recorderDownloadURL],
+  ["a[data-notetaker-download]", organization?.notetakerDownloadURL]]) {
+  if (url) for (const link of document.querySelectorAll(selector)) link.href = url;
+}
 const meetingCaptureURL = org.meetingCaptureURL ?? (suffix => organization.webBase + "/record" + suffix);
 const teamNotetakerURL = org.teamNotetakerURL ?? ((_search, hash) => organization.webBase + "/notetaker-meetings" + hash);
 const publicSignup = org.publicSignup ?? false;
@@ -31,6 +38,7 @@ const status = el("status");
 let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), recent = [], loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
 let preferences = new Map(), folders = [], organizationReady = false, organizationError = "", organizationMessage = "", creatingFolder = false, accountNumber = 0;
 let rejectedAccount = false;
+let signingOut = false;
 const pendingOrganization = new Set();
 const openManagement = new Set();
 let participantMeetings = [], participantLoading = false, participantError = "", participantLoadNumber = 0;
@@ -76,7 +84,7 @@ function rememberRecording(id) {
 // One shell serves two products. Recorder AI holds screen recordings; Reel
 // Notetaker holds meetings, notes and the meeting calendar. Each shows only its
 // own navigation. notetaker-meetings.html is always Notetaker. Where a host
-// proxies only the library page (Mission Control), meeting links switch this
+// proxies only the library page (a branded workspace), meeting links switch this
 // page to Notetaker in place, so the existing sign-in keeps working.
 const fixedNotetaker = document.documentElement.dataset.product === "notetaker";
 const sameOrigin = (a, b) => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
@@ -87,6 +95,7 @@ const hostPage = name => {
   return /^\/[A-Za-z0-9][A-Za-z0-9/_-]*$/.test(path) ? location.origin + path : null;
 };
 const hostRecorder = hostPage("reel-recorder-url"), hostNotetaker = hostPage("reel-notetaker-url");
+const hostNotetakerSignIn = document.querySelector('meta[name="reel-notetaker-sign-in-url"]')?.content;
 const hostPages = !!(hostRecorder && hostNotetaker);
 const proxied = !hostPages && !fixedNotetaker && !!organization && sameOrigin(location.href, organization.notesBaseURL) && !sameOrigin(location.href, organization.webBase);
 const meetingHash = () => /^#(?:meetings(?:\/.*)?|tasks|connect|calendar|calendar-meeting=.*|meeting-request=.*)$/.test(location.hash);
@@ -235,7 +244,7 @@ async function loadCalendar() {
   }
   panel.textContent = "Loading your calendar…";
   try {
-    const { mountMeetingCalendar } = await import("./meeting-calendar.js?v=20261204-notetaker-qa");
+    const { mountMeetingCalendar } = await import("./meeting-calendar.js?v=20261207-windows-recovery");
     if (!stillOnCalendar() || calendar) return;
     calendar = mountMeetingCalendar({ container: panel, compact: notetaker, session: async () => {
       const snapshot = sessionSnapshot(currentUser);
@@ -474,11 +483,6 @@ function summaryPreview(text) {
   const first = summaryBlocks(text).find((block) => block.type !== "heading");
   return first ? (first.label ? `${first.label}: ${first.text}` : first.text) : "";
 }
-const captureStates = {
-  scheduled: ["Notetaker will join", "nt-chip-on"], joined: ["Recording now", "nt-chip-live"], recording: ["Recording now", "nt-chip-live"],
-  requesting_entry: ["Asking to join", "nt-chip-live"], awaiting_admission: ["Waiting to be let in", "nt-chip-live"],
-  cancelled: ["Not recording", "nt-chip-off"], declined: ["Not recording", "nt-chip-off"], failed: ["Not recorded", "nt-chip-off"],
-};
 async function joinMeeting(event, button) {
   const user = currentUser, generation = accountNumber;
   const isCurrent = () => validUser(user) && currentUser === user
@@ -503,6 +507,15 @@ async function joinMeeting(event, button) {
   }
   finally { button.disabled = false; button.textContent = label; }
 }
+function upcomingStatus(event, now) {
+  if (event.status !== "scheduled" || event.continuation_status) return meetingStatus(event, now);
+  if (event.capture_provider === "desktop") return "Check desktop auto-join";
+  if (event.capture_provider === "cloud") {
+    if (event.consent_mode === "ask") return "Approval needed to join";
+    if (event.consent_mode === "approved") return "Automatic entry scheduled";
+  }
+  return "On your calendar";
+}
 function eventRow(event, now, conflicts = new Set()) {
   const start = new Date(event.start), end = new Date(event.end);
   const live = start <= now && end > now, minutes = Math.round((start - now) / 60000);
@@ -514,10 +527,19 @@ function eventRow(event, now, conflicts = new Set()) {
   if (conflicts.has(event.id)) title.append(node("span", "nt-soon nt-conflict", "Conflict"));
   if (event.response === "tentative") title.append(node("span", "nt-soon nt-maybe", "Maybe"));
   main.append(title);
-  const [label, tone] = captureStates[event.status] || [event.status, "nt-chip-off"];
+  const tone = ["joined", "recording", "dispatching", "requesting_entry", "awaiting_admission"].includes(event.status) ? "nt-chip-live" : event.status === "scheduled" ? "nt-chip-on" : "nt-chip-off";
+  const label = upcomingStatus(event, now.getTime());
   const side = node("span", "nt-row-actions");
   side.append(node("span", `nt-chip ${tone}`, label));
-  if (/^[0-9a-f]{64}$/.test(String(event.id)) && end > now && minutes <= 15 && !["cancelled", "declined", "failed"].includes(event.status)) {
+  const reason = stopExplanation(event);
+  if (reason) main.append(node("span", "nt-meta", reason));
+  const recovery = recoveryAction(event, { mac: isMac && navigator.maxTouchPoints <= 1, windows: isWindows }, now.getTime());
+  if (recovery) {
+    const action = node("a", "nt-join", recovery.label);
+    action.href = recovery.url;
+    side.append(action);
+  }
+  if (/^[0-9a-f]{64}$/.test(String(event.id)) && end > now && minutes <= 15 && !["cancelled", "declined", "failed", "completed"].includes(event.status)) {
     const join = node("button", "nt-join", "Join"); join.type = "button"; join.title = "Open the meeting in a new tab";
     join.addEventListener("click", () => joinMeeting(event, join)); side.append(join);
   }
@@ -554,7 +576,7 @@ function renderMeetings() {
 
   const now = new Date();
   const horizon = new Date(now); horizon.setDate(now.getDate() + 2); horizon.setHours(0, 0, 0, 0);
-  const future = upcomingEvents.filter((e) => new Date(e.end) > now && e.status !== "completed" && matches(e)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  const future = upcomingEvents.filter((e) => new Date(e.end) > now && (e.status !== "completed" || e.capture_provider === "desktop") && matches(e)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   const soon = future.filter((e) => new Date(e.start) < horizon);
   const upcoming = term ? future : soon.length ? soon : future.slice(0, 3);
   {
@@ -565,6 +587,12 @@ function renderMeetings() {
     if (!upcoming.length) section.append(node("p", "nt-empty", upcomingLoading || !upcomingLoaded ? "Loading your calendar…"
       : term ? "No upcoming meetings match your search." : future.length ? "No more meetings today or tomorrow." : "No upcoming meetings. Check that your calendar is connected under Calendar and joining."));
     const shown = showAllUpcoming || term ? upcoming : upcoming.slice(0, 3);
+    if (shown.some(event => event.status === "scheduled" && event.capture_provider === "desktop" && !event.continuation_status)) {
+      const help = isWindows ? "In Notetaker AI Companion settings, check “Automatically join and record eligible meetings”. Keep the app open and this PC awake."
+        : isMac && navigator.maxTouchPoints <= 1 ? "Check automatic joining in Notetaker AI on your Mac. Keep the app open and your Mac awake."
+        : "Check automatic joining in the Notetaker desktop app on the computer that will record.";
+      section.append(node("p", "nt-meta", help));
+    }
     const conflicts = new Set();
     upcoming.forEach((a, index) => { for (const b of upcoming.slice(index + 1)) if (Date.parse(b.start) < Date.parse(a.end) && Date.parse(a.start) < Date.parse(b.end)) { conflicts.add(a.id); conflicts.add(b.id); } });
     let day = "";
@@ -1219,11 +1247,23 @@ async function loadUpcoming() {
     const response = await fetch(organization.meetingServiceURL + "/calendar/meetings", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
     if (!response.ok) throw new Error();
     const data = await response.json();
-    if (number !== upcomingLoadNumber || currentUser?.uid !== uid) return;
+    if (number !== upcomingLoadNumber || currentUser?.uid !== uid || auth.currentUser?.uid !== uid) return;
     upcomingEvents = (Array.isArray(data.meetings) ? data.meetings : []).filter((e) => e && typeof e.title === "string"
-      && !Number.isNaN(Date.parse(e.start)) && !Number.isNaN(Date.parse(e.end)) && typeof e.status === "string");
+      && !Number.isNaN(Date.parse(e.start)) && !Number.isNaN(Date.parse(e.end)) && typeof e.status === "string")
+      .map(e => ({ ...e, consent_mode: data.consent_mode }));
+    relayMeetingSchedule(uid, data.consent_mode, upcomingEvents);
   } catch { if (number === upcomingLoadNumber && currentUser?.uid === uid) upcomingEvents = []; }
   if (number === upcomingLoadNumber && currentUser?.uid === uid) { upcomingLoading = false; upcomingLoaded = true; if (isMeetings() && !selectedNote()) render(); }
+}
+// Keep the receipt current while the user is attending the call in another tab.
+if (!publicSignup && notetaker) {
+  const updateActiveMeeting = () => {
+    if (!isMeetings() || selectedNote() || !validUser(currentUser)) return;
+    const now = Date.now();
+    if (upcomingEvents.some(event => Date.parse(event.start) - 180000 <= now && now < Date.parse(event.end))) loadUpcoming();
+  };
+  setInterval(updateActiveMeeting, 15000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) updateActiveMeeting(); });
 }
 async function loadNote() {
   const id = selectedNote(); if (publicSignup || !id || !validUser(currentUser)) return;
@@ -1388,7 +1428,17 @@ el("sign-in").addEventListener("click", async () => {
   } catch (e) { message("Sign-in didn't finish. " + e.message, true); }
   finally { el("sign-in").disabled = false; }
 });
-el("sign-out").addEventListener("click", () => am.signOut(auth).catch((e) => message(e.message, true)));
+el("sign-out").addEventListener("click", async () => {
+  if (signingOut) return;
+  signingOut = true;
+  if (notetaker && hostNotetakerSignIn) recordTeamSignOut();
+  try { await am.signOut(auth); }
+  catch (e) {
+    if (notetaker && hostNotetakerSignIn) clearTeamSignOut();
+    message(e.message, true);
+  }
+  finally { signingOut = false; }
+});
 try {
   // Notetaker reads meetings through its services. Firestore is for Recorder's video library.
   const [session, firestore] = await Promise.all([loadAuth(), fixedNotetaker ? null : import(FB_CDN + "firebase-firestore.js")]);
@@ -1399,6 +1449,7 @@ try {
     if (EMU) fs.connectFirestoreEmulator(db, "127.0.0.1", 8080);
   }
   observeReelAccount(am, auth, (user, candidate) => {
+    const signedOut = signingOut || !!currentUser;
     ++accountNumber;
     if (calendar) { calendar.dispose(); calendar = null; }
     el("meeting-calendar-panel").hidden = true;
@@ -1406,6 +1457,7 @@ try {
     openManagement.clear();
     stopListening();
     closePlayer();
+    if (!publicSignup && notetaker && currentUser?.uid !== user?.uid) relayMeetingSchedule(null, "ask", []);
     currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; recent = validUser(user) ? readRecent(user.uid) : []; el("recordings").replaceChildren();
     preferences = new Map(); folders = []; organizationReady = false; organizationError = ""; organizationMessage = ""; pendingOrganization.clear(); creatingFolder = false;
     el("folder-form").hidden = true; el("folder-name").value = ""; el("folder-form").querySelector('button[type="submit"]').disabled = false; renderFolders(); organizationStatus();
@@ -1419,6 +1471,17 @@ try {
     el("result-count").textContent = allowed ? "Loading…" : ""; el("search").value = "";
     el("sign-in").hidden = !!candidate; el("sign-out").hidden = !candidate; el("refresh").hidden = !allowed; el("refresh").disabled = false;
     el("search").disabled = !allowed; el("sort").disabled = !allowed; el("account").textContent = user?.email || "";
+    if (notetaker && !publicSignup && hostNotetakerSignIn && !candidate) {
+      const destination = new URL(hostNotetakerSignIn);
+      if (signedOut || recentTeamSignOut()) destination.searchParams.set("signed-out", "1");
+      else {
+        const hash = teamWorkspaceHash(location.hash);
+        if (hash) destination.hash = new URLSearchParams({ "team-destination": hash });
+      }
+      el("sign-in").hidden = true;
+      location.replace(destination);
+      return;
+    }
     if (!allowed) { render(); return; }
     if (notetaker) updateView();
     else { refresh(); loadMeetings(); }

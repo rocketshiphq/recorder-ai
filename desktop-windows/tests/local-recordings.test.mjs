@@ -49,6 +49,31 @@ function nestedBox(bytes, names) {
   return region;
 }
 
+function verifySeekableFile(bytes) {
+  const top = boxes(bytes), fragments = top.filter(box => box.type === 'moof');
+  const duration = nestedBox(bytes, ['moov','mvhd']).start + 24;
+  assert.ok(bytes.readUInt32BE(duration) > 0);
+  assert.deepEqual(bytes.subarray(encoded.init.length, top.at(-1).start), Buffer.concat(encoded.segments));
+  const index = top.at(-1);
+  assert.equal(index.type, 'mfra');
+  const tables = boxes(bytes, index.start + 8, bytes.length);
+  assert.deepEqual(tables.map(box => box.type), ['tfra','tfra','mfro']);
+  assert.equal(bytes.readUInt32BE(bytes.length - 4), index.size);
+  for (const table of tables.slice(0, 2)) {
+    assert.equal(bytes.readUInt32BE(table.start + 20), fragments.length);
+    for (const [i, fragment] of fragments.entries()) {
+      const row = table.start + 24 + i * 19;
+      assert.equal(Number(bytes.readBigUInt64BE(row + 8)), fragment.start);
+      assert.equal(bytes[row + 16], tables.indexOf(table) + 1);
+      const traf = boxes(bytes, fragment.start + 8, fragment.start + fragment.size)
+        .filter(box => box.type === 'traf')[bytes[row + 16] - 1];
+      const decode = boxes(bytes, traf.start + 8, traf.start + traf.size).find(box => box.type === 'tfdt');
+      assert.equal(bytes.readBigUInt64BE(row), bytes[decode.start + 8] === 1
+        ? bytes.readBigUInt64BE(decode.start + 12) : BigInt(bytes.readUInt32BE(decode.start + 12)));
+    }
+  }
+}
+
 test('streams exact fragments to an owner-generated path and persists metadata without exposing paths', async t => {
   const { root, store } = await fixture(t);
   const writer = await recorded(store, '../../owner');
@@ -59,7 +84,7 @@ test('streams exact fragments to an owner-generated path and persists metadata w
   assert.match(result.id, /^[0-9a-f]{32}$/);
   assert.equal(path.dirname(path.dirname(result.path)), root);
   assert.match(path.basename(path.dirname(result.path)), /^[0-9a-f]{64}$/);
-  assert.deepEqual(await readFile(result.path), Buffer.concat([encoded.init, ...encoded.segments]));
+  verifySeekableFile(await readFile(result.path));
   assert.equal((await readdir(path.dirname(result.path))).some(name => name.endsWith('.partial')), false);
   assert.deepEqual(store.list('../../owner'), [{ id: result.id, title: result.title, createdAt: result.createdAt, durationSeconds: 9 }]);
   assert.deepEqual(store.list('other'), []);
@@ -171,7 +196,7 @@ test('handles partial writes and never completes after a failed sync', async t =
   const good = await fixture(t, partialIO);
   const writer = await recorded(good.store);
   const result = await writer.finish({ durationSeconds: 9 });
-  assert.deepEqual(await readFile(result.path), Buffer.concat([encoded.init, ...encoded.segments]));
+  verifySeekableFile(await readFile(result.path));
   assert.ok(writes > encoded.segments.length + 1);
   assert.ok(syncs >= encoded.segments.length + 2);
   const bad = await fixture(t, { open: async (...args) => {
@@ -227,13 +252,15 @@ test('settings and durable completion deduplication remain bound to each owner',
   assert.deepEqual(store.getSettings('owner'), { ownerUserID: 'owner', autoJoin: false, participantConsent: false,
     systemAudioConsent: false, meetingReminders: false, localTranscription: false, selection: { useAll: true, ids: [] } });
   const settings = { expectedOwnerUserID: 'owner', ownerUserID: 'owner', autoJoin: true, participantConsent: true,
-    systemAudioConsent: true, meetingReminders: true, localTranscription: true, selection: { useAll: false, ids: ['calendar-b', 'calendar-a', 'calendar-a'] } };
+    systemAudioConsent: true, automaticMicrophone: true, meetingReminders: true, localTranscription: true,
+    selection: { useAll: false, ids: ['calendar-b', 'calendar-a', 'calendar-a'] } };
   await store.saveSettings(settings);
   await assert.rejects(store.saveSettings({ ...settings, expectedOwnerUserID: 'other' }));
   assert.deepEqual(store.getSettings('owner').selection.ids, ['calendar-b', 'calendar-a']);
   assert.equal(store.getSettings('owner').meetingReminders, true);
   assert.equal(store.getSettings('owner').localTranscription,true);
   assert.equal(store.getSettings('other').participantConsent, false);
+  assert.equal(store.getSettings('other').automaticMicrophone, undefined);
   assert.equal(store.getSettings('other').localTranscription,false);
   const writer = await recorded(store);
   const recording = await writer.finish({ durationSeconds: 9 });
@@ -247,6 +274,61 @@ test('settings and durable completion deduplication remain bound to each owner',
   const restarted = createLocalRecordingStore({ root });
   assert.equal(restarted.hasCompleted(entry), true);
   assert.equal(restarted.getSettings('owner').autoJoin, true);
+  assert.equal(restarted.getSettings('owner').automaticMicrophone, true);
+});
+
+test('continuation appends a separately saved take to the same note, preserves the gap and journals claims by owner',async t=>{
+  const {root,store}=await fixture(t),meeting={attendees:['guest@example.com'],calendar:{calendar_id:'primary',event_id:'event-1'}};
+  const attendeeCopy={status:'pending',calendar:meeting.calendar,retryAt:Date.parse('2026-11-06T12:30:00Z')};
+  const firstWriter=await store.begin({ownerUserID:'owner',title:'Weekly meeting',createdAt:'2026-11-06T12:00:00Z',meeting,attendeeCopy});
+  await firstWriter.appendAudio(new Uint8Array(8*16_000*2));
+  await firstWriter.appendInit(encoded.init);
+  for(let i=0;i<encoded.segments.length;i++) await firstWriter.appendFragment({index:i+1,duration:4,bytes:encoded.segments[i]});
+  const first=await firstWriter.finish({durationSeconds:8});
+  await store.saveProcessing({ownerUserID:'owner',id:first.id,processing:{...store.getProcessing({ownerUserID:'owner',id:first.id}),
+    phase:'completed',transcriptComplete:true,nextFrame:1,transcribedFrames:1,text:'First take.',segments:[{start:0,end:1,text:'First take.'}],summary:'Original recap.',receipt:{url:'https://example.test'}}});
+  const occurrenceKey='f'.repeat(64),entry={ownerUserID:'owner',occurrenceKey,recording:first};
+  await store.markCompleted(entry);
+  assert.equal(store.getCompletedRecordingForOccurrence({ownerUserID:'owner',occurrenceKey,calendarID:'primary',eventID:'event-1'}).id,first.id);
+  const claim={ownerUserID:'owner',eventID:'a'.repeat(64),claimID:'11111111-1111-4111-8111-111111111111',recordingID:first.id};
+  const receipt=await store.saveContinuationReceipt(claim);
+  assert.deepEqual(store.listContinuationReceipts('owner'),[receipt]);
+  assert.deepEqual(store.listContinuationReceipts('other'),[]);
+  const resumed=await store.begin({ownerUserID:'owner',title:'ignored',createdAt:'2026-11-06T12:00:20Z',meeting,attendeeCopy,
+    resumeRecordingID:first.id,resumeOccurrenceKey:occurrenceKey,resumeTakeID:'b'.repeat(32)});
+  await resumed.appendInit(encoded.init);
+  for(let i=0;i<encoded.segments.length;i++) await resumed.appendFragment({index:i+1,duration:4,bytes:encoded.segments[i]});
+  await resumed.appendAudio(new Uint8Array(8*16_000*2).fill(5));
+  const saved=await resumed.finish({durationSeconds:8});
+  assert.equal(saved.id,first.id,'A resume stays in the original local note.');
+  assert.equal(saved.playable,true);
+  assert.equal(store.list('owner').length,1);
+  assert.equal(store.hasCompleted(entry),true,'The durable meeting dedup remains bound to the original note.');
+  const item=store.list('owner')[0];
+  assert.equal(item.takes.length,2);
+  assert.equal(item.takes[1].gapBeforeSeconds,12);
+  assert.equal(item.timelineDurationSeconds,28);
+  assert.equal(store.getTakePath({ownerUserID:'owner',id:first.id,takeID:'b'.repeat(32)}),saved.take.path);
+  assert.deepEqual(item.attendeeCopies.map(copy=>[copy.takeNumber,copy.status,Object.hasOwn(copy,'calendar')]), [[1,'pending',false],[2,'pending',false]]);
+  const copies=createLocalRecordingStore({root});
+  assert.deepEqual(copies.listAttendeeCopies('owner').map(copy=>[copy.recordingID,copy.id]), [[first.id,first.id],[first.id,'b'.repeat(32)]]);
+  assert.deepEqual(copies.listAttendeeCopies('other'), []);
+  const info=store.getAudioInfo({ownerUserID:'owner',id:first.id});
+  assert.equal(info.frameCount,448000);
+  assert.deepEqual(info.takes.map(take=>take.startFrame),[0,320000]);
+  assert.deepEqual(info.takes.map(take=>take.frameCount),[128000,128000]);
+  const processing=store.getProcessing({ownerUserID:'owner',id:first.id});
+  assert.equal(processing.phase,'pending');
+  assert.equal(processing.transcriptComplete,false);
+  assert.equal(processing.nextFrame,1);
+  assert.equal(processing.summary,undefined);
+  assert.equal(processing.receipt,undefined);
+  assert.deepEqual(processing.segments,[{start:0,end:1,text:'First take.'}]);
+  await store.removeContinuationReceipt({...claim});
+  assert.deepEqual(createLocalRecordingStore({root}).listContinuationReceipts('owner'),[]);
+  await store.deleteRecording({ownerUserID:'owner',expectedOwnerUserID:'owner',id:first.id,localOnlyConfirmed:true});
+  assert.equal(store.getTakePath({ownerUserID:'owner',id:first.id,takeID:'b'.repeat(32)}),null,
+    'Deleting the note removes every linked take file as well.');
 });
 
 test('meeting reminders default off when reading settings written by older desktop versions', async t => {
@@ -393,4 +475,13 @@ test('failed metadata commit restores staged media and keeps the recording avail
   await assert.rejects(store.deleteRecording({ ownerUserID:'owner', expectedOwnerUserID:'owner', id:saved.id, localOnlyConfirmed:true }), /disk failure/);
   assert.equal(store.list('owner').length, 1);
   assert.ok((await readFile(saved.path)).length > 0);
+});
+
+test('discard removes both media partials without adding a library row', async t => {
+  const { root, store } = await fixture(t);
+  const writer = await recorded(store, 'owner', {manual:true});
+  await writer.discard();
+  const [directory] = await readdir(root);
+  assert.deepEqual(await readdir(path.join(root, directory)), []);
+  assert.deepEqual(store.list('owner'), []);
 });

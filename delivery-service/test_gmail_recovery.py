@@ -95,7 +95,7 @@ class GmailReconciliationTests(unittest.TestCase):
         self.gmail=Gmail()
         self.adapter=CanonicalProviders.__new__(CanonicalProviders)
         self.adapter.gmail=self.gmail
-        self.adapter.canonical=types.SimpleNamespace(CALENDAR_EMAIL='owner@cedar.example',_delivery_message_id=lambda key:'meeting-notes-'+hashlib.sha256(key.encode()).hexdigest()+'@cedar.example')
+        self.adapter.canonical=types.SimpleNamespace(CALENDAR_EMAIL='owner@northwind.example',_delivery_message_id=lambda key:'meeting-notes-'+hashlib.sha256(key.encode()).hexdigest()+'@northwind.example')
         for method in ('find_email','create_draft','send_draft','message_id'):
             setattr(self.providers,method,getattr(self.adapter,method))
     def marker_record(self,key,label='SENT'):
@@ -117,19 +117,19 @@ class GmailReconciliationTests(unittest.TestCase):
         self.assertEqual(result.status_code,200,result.json)
         self.assertEqual((self.gmail.creates,self.gmail.sends),(1,1))
     def test_peer_recap_uses_dedicated_sender_and_exact_recipients(self):
-        self.event['attendees'] = [{'email': 'peer@cedar.example'}]
-        self.adapter._configured_recap_sender = 'recaps@cedar.example'
+        self.event['attendees'] = [{'email': 'peer@northwind.example'}]
+        self.adapter._configured_recap_sender = 'recaps@northwind.example'
         self.providers.recap_sender = self.adapter.recap_sender
         slack = Mock()
         slack.resolve_dm.side_effect = {
-            'owner@cedar.example': 'DOWNER', 'peer@cedar.example': 'DPEER',
+            'owner@northwind.example': 'DOWNER', 'peer@northwind.example': 'DPEER',
         }.__getitem__
         slack.post_dm.return_value = '1000.001'
         self.client = create_app(
             lambda token: self.claims, lambda email: orchestration.Service([self.event]),
             store=self.store, calendar_store=self.calendar_store, providers=self.providers,
             clock=lambda: self.now, slack=slack).test_client()
-        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'admin@cedar.example'}):
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'admin@northwind.example'}):
             result = self.post()
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(result.json['route'], 'reel')
@@ -139,7 +139,7 @@ class GmailReconciliationTests(unittest.TestCase):
         sent, = self.gmail.records.values()
         headers = {header['name']: header['value'] for header in sent['payload']['headers']}
         self.assertEqual(headers['From'], self.adapter.recap_sender)
-        self.assertEqual(headers['To'], 'owner@cedar.example, peer@cedar.example')
+        self.assertEqual(headers['To'], 'owner@northwind.example, peer@northwind.example')
         self.assertTrue(all(f'from:{self.adapter.recap_sender} ' in query for query in self.gmail.queries))
         state, = [state for key, (state, _) in self.store.items.items() if key.startswith('occurrence/')]
         self.assertEqual(state['email_sender'], self.adapter.recap_sender)
@@ -151,7 +151,7 @@ class GmailReconciliationTests(unittest.TestCase):
         self.gmail.fail_create = True
         self.assertEqual(self.post().status_code, 503)
         queries_before_switch = self.gmail.queries[:]
-        self.adapter._configured_recap_sender = 'recaps@cedar.example'
+        self.adapter._configured_recap_sender = 'recaps@northwind.example'
         self.providers.recap_sender = self.adapter.recap_sender
         self.providers.legacy_recap_sender = self.adapter.legacy_recap_sender
         self.now += 61
@@ -161,7 +161,7 @@ class GmailReconciliationTests(unittest.TestCase):
         self.assertEqual((self.gmail.creates, self.gmail.sends), (1, 0))
 
     def test_rollback_does_not_repeat_a_send_from_the_dedicated_mailbox(self):
-        self.adapter._configured_recap_sender = 'recaps@cedar.example'
+        self.adapter._configured_recap_sender = 'recaps@northwind.example'
         self.providers.recap_sender = self.adapter.recap_sender
         self.gmail.fail_send = True
         self.assertEqual(self.post().status_code, 503)
@@ -207,3 +207,13 @@ class GmailReconciliationTests(unittest.TestCase):
         self.gmail.draft_records={'stable':'wanted','later':'different'}
         self.gmail.fail_later_page=True
         with self.assertRaises(Exception): self.adapter.find_email('key',since=1000)
+
+    def test_external_invitees_receive_the_same_private_summary_bcc_through_gmail(self):
+        result = self.post()
+        self.assertEqual(result.status_code, 200, result.json)
+        headers = {h['name']: h['value'] for h in self.gmail.records['sent-message-1']['payload']['headers']}
+        self.assertEqual(headers['To'], 'owner@northwind.example')
+        self.assertEqual(headers['Bcc'], 'external@example.com, nonattendee@northwind.example, x@northwind.example.evil')
+        self.assertNotIn('external@example.com', result.json['recipients'])
+        self.assertEqual(self.post().status_code, 200)
+        self.assertEqual((self.gmail.creates, self.gmail.sends), (1, 1))

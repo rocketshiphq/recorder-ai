@@ -124,6 +124,7 @@ struct LibraryView: View {
 
 private struct LibraryRow: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var joining = MeetingJoinCoordinator.shared
     let recording: Recording
     let rename: () -> Void
     let delete: () -> Void
@@ -134,6 +135,14 @@ private struct LibraryRow: View {
     @State private var meetingShareConsent: Publisher.MeetingShareConsent?
     private var localVideoReady: Bool {
         recording.discardRequested != true && (recording.captureState == .complete || recording.captureState == .recovered)
+    }
+
+    private var canContinueMeeting: Bool {
+        guard !model.isBusy, !joining.busy, let occurrence = recording.meeting?.calendarOccurrenceID,
+              let invitation = joining.visibleMeetings.first(where: { $0.id == occurrence }),
+              joining.recoveryCloudID(for: invitation) != nil else { return false }
+        return MeetingResumePolicy.candidate(in: model.recordings, for: invitation,
+                                             owner: model.account?.userID, now: Date())?.id == recording.id
     }
 
     var body: some View {
@@ -148,6 +157,9 @@ private struct LibraryRow: View {
             Spacer()
             HStack(spacing: 6) {
                 if recording.isMeeting {
+                    if canContinueMeeting {
+                        Button("Continue note") { (NSApp.delegate as? AppDelegate)?.continueSavedMeetingRecording(recording) }
+                    }
                     Button("Meeting notes", action: notes)
                 }
                 if recording.upload == .uploaded {

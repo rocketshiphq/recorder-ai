@@ -158,8 +158,10 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func updateCapture(_ r: Recording, state: CaptureState, duration: Double, hasThumbnail: Bool? = nil) throws -> Recording {
-        let updated = try library.updateCapture(r, state: state, duration: duration, hasThumbnail: hasThumbnail)
+    func updateCapture(_ r: Recording, state: CaptureState, duration: Double, hasThumbnail: Bool? = nil,
+                       meetingStop: MeetingStopReason? = nil, stoppedAt: Date? = nil) throws -> Recording {
+        let updated = try library.updateCapture(r, state: state, duration: duration, hasThumbnail: hasThumbnail,
+                                                meetingStop: meetingStop, stoppedAt: stoppedAt)
         updateRecordingList(updated)
         return updated
     }
@@ -175,7 +177,7 @@ final class AppModel: ObservableObject {
         return bound
     }
 
-    private func updateRecordingList(_ r: Recording) {
+    func updateRecordingList(_ r: Recording) {
         if let i = recordings.firstIndex(where: { $0.id == r.id }) { recordings[i] = r } else { recordings.insert(r, at: 0) }
     }
 

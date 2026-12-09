@@ -132,6 +132,43 @@ namespace ReelNative
                 return;
             }
 
+            if (op == "discoverAttended")
+            {
+                ProviderUrl expected = null;
+                if (!Keys(message, "v", "id", "op") && !(Keys(message, "v", "id", "op", "url") &&
+                    ProviderUrl.TryParse(Field(message, "url"), out expected)))
+                { Send(Response(id, false, "invalid_request")); return; }
+                Worker(() => {
+                    WindowIdentity window; string room;
+                    string state = WindowsJoiner.DiscoverAttended(expected, out window, out room);
+                    var response = Response(id, state == "attended_call", state);
+                    if (state == "attended_call") {
+                        response["hwnd"] = window.Handle.ToString();
+                        response["pid"] = window.Pid;
+                        response["processStart"] = window.ProcessStartTicks.ToString();
+                        response["room"] = room;
+                    }
+                    Send(response);
+                });
+                return;
+            }
+
+            if (op == "verifyMeetingWindow")
+            {
+                string rawHwnd = Field(message, "hwnd");
+                ulong hwnd;
+                ProviderUrl url;
+                if (!Keys(message, "v", "id", "op", "hwnd", "url") || rawHwnd == null ||
+                    !Regex.IsMatch(rawHwnd, @"\A[1-9][0-9]{0,19}\z") || !UInt64.TryParse(rawHwnd, out hwnd) ||
+                    !ProviderUrl.TryParse(Field(message, "url"), out url))
+                { Send(Response(id, false, "invalid_request")); return; }
+                Worker(() => {
+                    string state = WindowsJoiner.VerifySelectedMeetingWindow(new IntPtr(unchecked((long)hwnd)), url);
+                    Send(Response(id, state == "verified_in_call", state));
+                });
+                return;
+            }
+
             if (op == "drawingTarget")
             {
                 string rawHwnd = Field(message, "hwnd");

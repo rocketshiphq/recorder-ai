@@ -217,7 +217,8 @@ class GCSStateStore:
         options = {} if timeout is None else {"timeout": timeout, "retry": None}
         blob.upload_from_string(json.dumps(state, separators=(",", ":")), content_type="application/json",
                                 if_generation_match=generation, **options)
-        blob.reload(**options)
+        # The upload response sets the generation of this write. A subsequent
+        # reload can observe a replacement written by another request.
         return int(blob.generation)
 
 

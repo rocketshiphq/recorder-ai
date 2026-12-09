@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import google_session_setup as setup
 
 URI = 'gs://private-bucket/reel-bot-auth/google/setup/config.json'
-EMAIL = 'bot@cedar.example'
+EMAIL = 'bot@northwind.example'
 
 
 def config():

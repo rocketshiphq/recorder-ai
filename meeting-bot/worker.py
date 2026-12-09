@@ -2,6 +2,7 @@
 import array
 import asyncio
 import json
+from http.client import HTTPSConnection
 import os
 from pathlib import Path
 import signal
@@ -20,7 +21,7 @@ from policy import meeting_url, validate_payload
 STOPPED = False
 SAFE_DETAILS = {
     'denied', 'human_action_required', 'admission_timeout', 'join_not_available',
-    'join_page_unavailable', 'admission_unconfirmed', 'execution_stopped',
+    'join_page_unavailable', 'admission_unconfirmed', 'execution_stopped', 'entry_authorization_failed',
     'meeting_access_lost', 'meeting_connection_lost', 'recorder_exited', 'media_stalled',
     'recorder_start_failed', 'callback_unavailable', 'display_unavailable',
     'transcription_failed', 'transcription_timeout', 'artifact_upload_failed',
@@ -124,6 +125,26 @@ class Run:
         if extra.get('detail') in SAFE_DETAILS:
             log['detail'] = extra['detail']
         print(json.dumps(log), flush=True)
+
+    async def authorize_entry(self):
+        def check():
+            if seconds_until(self.p, 'entry_deadline') <= 0:
+                raise RuntimeError('entry_authorization_failed')
+            callback = urlsplit(self.p['callback_url'])
+            conn = HTTPSConnection(callback.hostname, port=callback.port, timeout=4)
+            try:
+                conn.request('POST', '/internal/bot/authorize-entry', json.dumps({
+                    'execution_id': self.p['execution_id'], 'owner_id': self.p['owner_id'],
+                }), {'Authorization': 'Bearer ' + self.p['callback_token'],
+                      'Content-Type': 'application/json'})
+                if conn.getresponse().status != 204 or seconds_until(self.p, 'entry_deadline') <= 0:
+                    raise RuntimeError('entry_authorization_failed')
+            except Exception:
+                raise RuntimeError('entry_authorization_failed') from None
+            finally:
+                conn.close()
+
+        await asyncio.to_thread(check)
 
     async def diagnostic(self, page, stage):
         """Opt-in private QA snapshots; never include content in callbacks or logs."""
@@ -440,6 +461,11 @@ async def execute(run, root):
 
     try:
         capture_remaining(run.p)
+        authorize_entry = run.authorize_entry if run.p.get('gce_pilot') is True else None
+        if authorize_entry:
+            if not os.environ.get('BOT_GOOGLE_CHROME_PROFILE_DIR') or os.environ.get('BOT_GOOGLE_AUTH_STATE_URI'):
+                raise RuntimeError('google_auth_profile_invalid')
+            await authorize_entry()
         google_state = None
         google_email = os.environ.get('BOT_GOOGLE_ACCOUNT_EMAIL', '')
         google_uri = os.environ.get('BOT_GOOGLE_AUTH_STATE_URI', '')
@@ -510,7 +536,8 @@ async def execute(run, root):
                     async with timer:
                         await prepare_and_join(page, join_payload, run.callback, lambda: STOPPED,
                                                diagnostic=run.diagnostic, authenticated_google=authenticated_google,
-                                               join_not_before=time.monotonic() + hold if hold and hold > 0 else None)
+                                               join_not_before=time.monotonic() + hold if hold and hold > 0 else None,
+                                               **({'authorize_entry': authorize_entry} if authorize_entry else {}))
                         capture_remaining(run.p)
                         stage = 'recording_start'
                         recording = start_recording(root)
@@ -620,7 +647,26 @@ def main():
             raise ValueError('invalid_payload_size')
         p = validate_payload(json.loads(blob.download_as_bytes(timeout=30, if_generation_match=blob.generation)),
                              os.environ['BOT_CALLBACK_ORIGIN'])
+        gce_worker = os.environ.get('BOT_GCE_PILOT_WORKER') == '1'
+        if gce_worker and (
+                p.get('gce_pilot') is not True or uri.netloc != os.environ['BOT_BUCKET']
+                or uri.netloc != p['output_bucket'] or uri.path != '/' + p['output_prefix'] + 'payload.json'):
+            raise ValueError('invalid_pilot_payload')
         run = Run(p, client)
+        if gce_worker:
+            expired = seconds_until(p, 'entry_deadline') <= 0
+            if os.environ.get('BOT_GCE_REPORT_EXPIRY') == '1' and not expired:
+                # The queue and private payload must agree before the worker
+                # either reports expiration or opens a browser.
+                raise ValueError('invalid_pilot_deadline')
+            if expired:
+                # No room was opened. Retrying this callback with sequence
+                # one is safe if poweroff or a network failure interrupts it.
+                if not run.bucket.blob(p['output_prefix'] + 'execution.lock').exists(timeout=8):
+                    run.callback_sync('failed', detail='meet_worker_queue_expired')
+                    print(json.dumps({'execution_id': p['execution_id'], 'status': 'failed',
+                                      'detail': 'meet_worker_queue_expired'}), flush=True)
+                return 0
         if not run.claim():
             print('{"status":"duplicate_execution_skipped"}', flush=True)
             return 0

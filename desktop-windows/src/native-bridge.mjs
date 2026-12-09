@@ -9,12 +9,14 @@ const operationStates = {
   defaultRenderEndpoint: new Set(['endpoint_available','endpoint_unavailable','invalid_request']),
   samplePrimaryClick: new Set(['click_sample','no_click','invalid_request']),
   drawingTarget: new Set(['drawing_target','drawing_hidden','invalid_request']),
+  discoverAttended: new Set(['attended_call','no_attended_call','ambiguous_window','source_unverified','invalid_request']),
+  verifyMeetingWindow: new Set(['verified_in_call','different_room','not_in_call','source_unverified','invalid_request']),
   inspect: new Set(['in_call','left','unknown','invalid_request']),
   close: new Set(['closed','already_closed','released','close_failed','close_pending','not_owned','invalid_request']),
   cancel: new Set(['cancellation_requested','not_pending','invalid_request']),
   openGoogleSignIn: new Set(['browser_opened','chrome_unavailable','browser_failed','busy','cancelled','invalid_request']),
 };
-const successfulStates = new Set(['joined','endpoint_available','click_sample','no_click','drawing_target','drawing_hidden','in_call','left','closed','already_closed','cancellation_requested','browser_opened']);
+const successfulStates = new Set(['attended_call','joined','endpoint_available','click_sample','no_click','drawing_target','drawing_hidden','verified_in_call','in_call','left','closed','already_closed','cancellation_requested','browser_opened']);
 const sessionShape = /^[0-9a-f]{32}$/;
 const failure = message => new Error(message);
 
@@ -58,6 +60,7 @@ export function createNativeBridge({executable, spawn = spawnProcess, timeoutMs 
       try { data=JSON.parse(line); } catch { return stop(failure('Native helper returned an invalid response.')); }
       const request=pending.get(data?.id);
       const keys = ['v','id','ok','state'];
+      if (data?.state === 'attended_call') keys.push('hwnd','pid','processStart','room');
       if (data?.state === 'joined') keys.push('sessionId','hwnd','pid');
       if (data?.state === 'endpoint_available') keys.push('endpointId');
       if (data?.state === 'click_sample') keys.push('x','y');
@@ -68,6 +71,9 @@ export function createNativeBridge({executable, spawn = spawnProcess, timeoutMs 
       if (data.state === 'joined' && (!data.ok || !sessionShape.test(data.sessionId ?? '')
         || !/^[1-9][0-9]{0,19}$/.test(data.hwnd ?? '') || !Number.isInteger(data.pid) || data.pid <= 0))
         return stop(failure('Native helper returned an invalid response.'));
+      if (data.state === 'attended_call' && (!/^[1-9][0-9]{0,19}$/.test(data.hwnd ?? '') ||
+        !Number.isSafeInteger(data.pid) || data.pid < 1 || !/^[1-9][0-9]{0,18}$/.test(data.processStart ?? '') ||
+        !parseMeetingURL(data.room) || data.room.includes('?'))) return stop(failure('Invalid attended meeting.'));
       if (data.state === 'endpoint_available' && (typeof data.endpointId !== 'string' || !/^[0-9a-f]{64}$/.test(data.endpointId)))
         return stop(failure('Native helper returned an invalid response.'));
       if (data.state === 'click_sample' && (!Number.isFinite(data.x) || !Number.isFinite(data.y) || data.x < 0 || data.x > 1 || data.y < 0 || data.y > 1))
@@ -198,5 +204,12 @@ export function createNativeBridge({executable, spawn = spawnProcess, timeoutMs 
     }
     stop(failure('Native helper stopped.'));
   }
-  return {join,inspect,close,openGoogleSignIn,defaultRenderEndpoint,samplePrimaryClick,getDrawingTarget,dispose};
+  async function verifyMeetingWindow({hwnd,url} = {}) {
+    if (typeof hwnd !== 'string' || !/^[1-9][0-9]{0,19}$/.test(hwnd) || BigInt(hwnd) > 0xffffffffffffffffn
+      || typeof url !== 'string' || url.length > 4096 || /["\\]/u.test(url) || !parseMeetingURL(url)) return false;
+    try { return (await request('verifyMeetingWindow',{hwnd,url},Math.min(timeoutMs,6000))).state === 'verified_in_call'; }
+    catch { return false; }
+  }
+  const discoverAttended=url=>request('discoverAttended',url ? {url} : {});
+  return {discoverAttended,join,inspect,close,openGoogleSignIn,defaultRenderEndpoint,samplePrimaryClick,getDrawingTarget,verifyMeetingWindow,dispose};
 }

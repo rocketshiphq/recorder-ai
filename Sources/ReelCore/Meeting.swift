@@ -31,6 +31,103 @@ public struct MeetingDeliveryReceipt: Codable, Equatable, Sendable {
     }
 }
 
+public struct MeetingAttendeeCopy: Codable, Equatable, Sendable {
+    public let calendar: MeetingCalendarReference
+    public var status: Status = .pending
+    public var retryAt: Date?
+    public var deliveredCount: Int?
+    public var unresolvedCount: Int?
+
+    public enum Status: String, Codable, Sendable {
+        case pending, failed, delivered, unsupported
+        case partiallyDelivered = "partially_delivered"
+        case noVerifiedAttendees = "no_verified_attendees"
+        case attendanceUnavailable = "attendance_unavailable"
+
+        public var canRetry: Bool { self == .pending || self == .failed }
+    }
+
+    public init(calendar: MeetingCalendarReference, retryAt: Date) {
+        self.calendar = calendar
+        self.retryAt = retryAt
+    }
+}
+
+public enum MeetingStopReason: String, Codable, Equatable, Sendable {
+    case userStopped = "user_stopped"
+    case sourceLost = "source_lost"
+    case callEnded = "call_ended"
+    case scheduledEnd = "scheduled_end"
+    case permissionRevoked = "permission_revoked"
+    case captureFailed = "capture_failed"
+    case unknown
+
+    public var isInterruption: Bool {
+        switch self {
+        case .sourceLost, .permissionRevoked, .captureFailed, .unknown: true
+        case .userStopped, .callEnded, .scheduledEnd: false
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .userStopped: "Stopped manually"
+        case .sourceLost: "Recording source lost"
+        case .callEnded: "Call ended"
+        case .scheduledEnd: "Scheduled recording ended"
+        case .permissionRevoked: "Recording permission changed"
+        case .captureFailed: "Capture interrupted"
+        case .unknown: "Recording interrupted"
+        }
+    }
+}
+
+public struct MeetingCaptureGap: Codable, Equatable, Sendable {
+    public let interruptedAt: Date
+    public let resumedAt: Date
+    public let mediaOffsetSeconds: Double
+
+    public init(interruptedAt: Date, resumedAt: Date, mediaOffsetSeconds: Double) {
+        self.interruptedAt = interruptedAt
+        self.resumedAt = resumedAt
+        self.mediaOffsetSeconds = mediaOffsetSeconds
+    }
+}
+
+public struct MeetingResumeTake: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let previousState: CaptureState
+    public var resumedAt: Date?
+    public var gaps: [MeetingCaptureGap]?
+
+    public init(id: UUID = UUID(), previousState: CaptureState, resumedAt: Date? = nil) {
+        self.id = id
+        self.previousState = previousState
+        self.resumedAt = resumedAt
+    }
+}
+
+public enum MeetingResumePolicy {
+    public static func candidate(in recordings: [Recording], for invitation: CalendarMeeting,
+                                 owner: String?, now: Date) -> Recording? {
+        guard let owner, !owner.isEmpty, invitation.calendarID != "manual", !invitation.ownerDeclined,
+              CalendarMeeting.currentInvitation(for: invitation.id, matchingCall: [invitation], at: now) != nil else { return nil }
+        let matches = recordings.filter {
+            $0.discardRequested != true && $0.meeting?.calendarOccurrenceID == invitation.id &&
+                $0.meeting?.ownerUserID == owner
+        }
+        guard matches.count == 1, let recording = matches.first, canResumeSavedCapture(recording) else { return nil }
+        return recording
+    }
+
+    public static func canResumeSavedCapture(_ recording: Recording) -> Bool {
+        guard let meeting = recording.meeting, meeting.audioOnly == true, meeting.resumeTake == nil,
+              recording.discardRequested != true, recording.durationSeconds.isFinite, recording.durationSeconds > 0,
+              recording.captureState == .complete || recording.captureState == .recovered else { return false }
+        return meeting.captureStopReason != .callEnded && meeting.captureStopReason != .scheduledEnd
+    }
+}
+
 /// Local meeting context. This is intentionally absent from public RemoteMeta.
 public struct MeetingDetails: Codable, Equatable, Sendable {
     /// Absent on older meetings that may contain video.
@@ -39,6 +136,14 @@ public struct MeetingDetails: Codable, Equatable, Sendable {
     public var calendarOccurrenceID: String?
     public var ownerUserID: String?
     public var calendar: MeetingCalendarReference?
+    /// Only captures recorded with the attendee-copy disclosure enter this queue.
+    public var attendeeCopy: MeetingAttendeeCopy?
+    /// Local speech recognition can feed the reviewed calendar recap without enabling local-only mode.
+    public var localSpeechForCalendarRecap: Bool?
+    public var captureStopReason: MeetingStopReason?
+    public var captureStoppedAt: Date?
+    public var captureGaps: [MeetingCaptureGap]?
+    public var resumeTake: MeetingResumeTake?
     /// Absent on older recordings, so an update never bulk-emails the archive.
     public var deliveryStatus: DeliveryStatus?
     public var deliveryReceipt: MeetingDeliveryReceipt?
@@ -53,7 +158,9 @@ public struct MeetingDetails: Codable, Equatable, Sendable {
 
     /// Older apps skip manifests with an unknown delivery status, including during crash recovery.
     public var onDeviceTranscription: Bool { deliveryStatus == .onDeviceOnly }
-    public var mayAutomaticallyProcess: Bool { !needsContentReview && (deliveryStatus == .pending || deliveryStatus == .failed) }
+    public var mayAutomaticallyProcess: Bool {
+        captureStopReason?.isInterruption != true && !needsContentReview && (deliveryStatus == .pending || deliveryStatus == .failed)
+    }
     public var needsContentReview: Bool { deliveryStatus == .reviewRequired || summaryReviewPassed == false }
     public var permitsReviewedDelivery: Bool {
         !onDeviceTranscription && deliveryStatus != nil && !needsContentReview &&

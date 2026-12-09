@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCompanionStartup, createDesktopService, desktopBrowserAppArguments, desktopLaunchAction, desktopProductURL } from '../src/desktop-service.mjs';
-import { createMeetingCoordinator } from '../src/meeting-coordinator.mjs';
+import { createHash } from 'node:crypto';
+import { createCompanionStartup, createDesktopService, desktopBrowserAppArguments, desktopLaunchAction, desktopLocalCaptureRequest, desktopProductURL } from '../src/desktop-service.mjs';
+import { createMeetingCoordinator, meetingOccurrenceKey } from '../src/meeting-coordinator.mjs';
 
 const org = {meetingServiceURL:'https://meetings.northwind.example', viewerBase:'https://library.northwind.example', viewerPath:'reel', notesBaseURL:'https://library.northwind.example/reel', webBase:'https://record.northwind.example'};
 const initial = ownerUserID => ({ ownerUserID, autoJoin: false, participantConsent: false,
@@ -63,33 +64,49 @@ test('MSIX product launch arguments select the configured Recorder and Notetaker
   assert.throws(() => desktopProductURL('openRecorder', null), /organization has not configured/);
 });
 
-function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeeting, reminderScheduler, exportTrimmedCopy, manualCapture, processor, localSummarize } = {}) {
+test('local fallback protocol opens only the explicit window capture route', () => {
+  assert.deepEqual(desktopLocalCaptureRequest(['Reel.exe','reel-notetaker://record-open-call']),{eventID:null,mode:'record'});
+  assert.deepEqual(desktopLocalCaptureRequest(['Reel.exe','reel-notetaker://record-open-call/']),{eventID:null,mode:'record'});
+  assert.deepEqual(desktopLocalCaptureRequest(['Reel.exe',`reel-notetaker://record-open-call?id=${'a'.repeat(64)}`]),{eventID:'a'.repeat(64),mode:'record'});
+  assert.deepEqual(desktopLocalCaptureRequest(['Reel.exe',`reel-notetaker://resume-meeting?id=${'b'.repeat(64)}`]),{eventID:'b'.repeat(64),mode:'resume'});
+  for(const value of ['reel-notetaker://join-meeting?id=event','reel-notetaker://record-open-call?url=https://meet.google.com/abc-defg-hij',
+    'reel-notetaker://record-open-call?id=bad','reel-notetaker://record-open-call?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&other=1',
+    'reel-notetaker://resume-meeting','reel-notetaker://resume-meeting?id=bad',
+    'https://record-open-call','reel-notetaker://record-open-call.evil','reel-notetaker://user@record-open-call'])
+    assert.equal(desktopLocalCaptureRequest(['Reel.exe',value]),false,value);
+  assert.equal(desktopLocalCaptureRequest(['Reel.exe','reel-notetaker://record-open-call','reel-notetaker://record-open-call']),false);
+});
+
+function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeeting, reminderScheduler, exportTrimmedCopy, manualCapture, processor, localSummarize, fetch:fetcher,native,recorder,now } = {}) {
   let profile = { userID: 'owner-a', email: 'a@northwind.example', calendarConnected: true };
   let coordinatorOptions, coordinator, status = { phase: 'idle' }, statusNotify;
-  const settings = new Map(), recordings = [], calls = [], writes = [], snapshots = [], listeners = new Set();
+  const settings = new Map(), recordings = [], calls = [], writes = [], snapshots = [], listeners = new Set(), receipts=[];
   const notify = () => { for (const listener of listeners) listener(); };
   const auth = { getIdToken: async () => "fixture", getProfile: () => profile, onStateChange: fn => { listeners.add(fn); return () => listeners.delete(fn); },
     signOut() { profile = null; notify(); }, disconnectCalendar() { profile = { ...profile, calendarConnected: false }; notify(); },
     signIn: async () => {}, cancelSignIn() {} };
   const store = { getSettings: id => settings.get(id) ?? initial(id), list: id => id===profile?.userID ? recordings : [], hasCompleted: () => false,
     markCompleted: async () => {}, saveSettings: async value => { writes.push(value); settings.set(value.ownerUserID, value); return value; } };
+  store.saveContinuationReceipt=async value=>{receipts.push({...value,ownerUserID:value.ownerUserID});return value;};
+  store.listContinuationReceipts=ownerUserID=>receipts.filter(item=>item.ownerUserID===ownerUserID);
+  store.removeContinuationReceipt=async value=>{for(let i=receipts.length-1;i>=0;i--)if(receipts[i].ownerUserID===value.ownerUserID&&receipts[i].claimID===value.claimID)receipts.splice(i,1);};
   store.rename=async args=>{if(args.ownerUserID!==profile?.userID||!args.isCurrent())throw Error('account changed');const item=recordings.find(recording=>recording.id===args.id);if(!item)throw Error('unavailable');item.title=args.title.trim();};
   store.deleteRecording=async args=>{if(args.ownerUserID!==profile?.userID||!args.isCurrent())throw Error('account changed');if(args.localOnlyConfirmed!==true)throw Error('confirm local only');const index=recordings.findIndex(recording=>recording.id===args.id);if(index<0)throw Error('unavailable');recordings.splice(index,1);};
-  const service = createDesktopService({org, auth, store, discoverOutlook, fetch:async () => Response.json({events:[]}),
+  const service = createDesktopService({org, auth, store, discoverOutlook, fetch:fetcher ?? (async () => Response.json({events:[]})),
     reminderScheduler, manualCapture, processor, localSummarize,
     discover: discover ?? (async ({auth}) => ({ ownerUserID: auth.getProfile().userID, calendars: [{id:'cal',title:'Work'}], meetings: [
       { id:'one', title:'QA', start:'2026-11-06T15:00:00Z',end:'2026-11-06T16:00:00Z',platform:'google_meet',joinURL:'https://meet.google.com/aaa-bbbb-ccc',attendeeEmails:['private@example.com'] } ] })),
     createCoordinator(options) { coordinatorOptions = options; coordinator = realCoordinator ? createMeetingCoordinator({ ...options,
-      native: { join: async () => { throw Error('Unexpected test join'); }, inspect: async () => {}, close: async () => {} },
-      recorder: { start: async () => { throw Error('Unexpected test capture'); }, stop: async () => {} },
-      now: () => new Date('2026-11-06T10:00:00Z') }) : {
+      native: native ?? { join: async () => { throw Error('Unexpected test join'); }, inspect: async () => {}, close: async () => {} },
+      recorder: recorder ?? { start: async () => { throw Error('Unexpected test capture'); }, stop: async () => {} },
+      now: now ?? (() => new Date('2026-11-06T10:00:00Z')) }) : {
       getState: () => status, onStateChange: fn => { statusNotify = fn; return () => {}; },
       refresh: async () => { calls.push('refresh'); }, tick: async () => { calls.push('tick'); },
       cancel: async () => { calls.push('cancel'); }, dispose: async () => { calls.push('dispose'); } }; return coordinator; },
     openExternal: async url => calls.push(url), openProduct: async name => calls.push(name),
     openRecordings: async owner => calls.push(owner), openRecording: async file => calls.push(['play', file]), revealRecording: file => calls.push(['reveal', file]), copyText: text => calls.push(['copy', text]), shareMeeting, exportTrimmedCopy,
     onState: value => snapshots.push(value) });
-  return { service, auth, store, coordinator, settings, recordings, calls, writes, snapshots, coordinatorOptions: () => coordinatorOptions,
+  return { service, auth, store, coordinator, settings, recordings, calls, writes, snapshots, receipts, coordinatorOptions: () => coordinatorOptions,
     changeOwner(value) { profile = value; notify(); }, status(value) { status = value; statusNotify(value); } };
 }
 test('local playback and transcript copy are restricted to the active recording owner', async () => {
@@ -157,6 +174,129 @@ test('manual capture service actions remain owner-bound and validate picker payl
   assert.deepEqual(calls,[['list','owner-a'],['start',{ownerUserID:'owner-a',sourceID:'opaque',consentConfirmed:true,includeMicrophone:false,highlightClicks:true}],['stop','owner-a']]);
 });
 
+test('denial recovery claims only the current calendar event and records the user-selected existing window',async()=>{
+  const now=Date.now(), start=new Date(now-60_000).toISOString(), end=new Date(now+20*60_000).toISOString();
+  const eventID='a'.repeat(64), joinURL='https://meet.google.com/abc-defg-hij', requests=[], starts=[];
+  const meeting={id:'calendar-occurrence',calendarID:'primary',title:'Design review',start,end,platform:'google_meet',joinURL,
+    attendeeEmails:['guest@example.com'],calendar:{calendar_id:'primary',event_id:'google-event',occurrence_start:start}};
+  const fetch=async(url,options)=>{
+    requests.push({url,options});
+    if(options.method==='POST') return {ok:true,redirected:false,url,json:async()=>({status:'begun'})};
+    return {ok:true,redirected:false,url,json:async()=>({events:[],cloud_providers:['meet'],cloud_events:[{
+      id:eventID,calendar_id:'primary',join_url:joinURL,start,end,status:'failed',failure_category:'lobby_denied',
+      room_key:createHash('sha256').update(`${eventID}\0meet.google.com/abc-defg-hij`).digest('hex'),
+      failed_at:new Date(Date.now()-20*60_000).toISOString()
+    }]})};
+  };
+  let active=false;
+  const manualCapture={state:()=>({phase:active?'capturing':'idle'}),isActive:()=>active,list:async()=>{},
+    start:async args=>{starts.push(args);active=true;},stop:async()=>{active=false;},dispose:async()=>{active=false;},clearCatalog(){}};
+  const f=fixture({manualCapture,fetch,discover:async({auth})=>({ownerUserID:auth.getProfile().userID,calendars:[],meetings:[meeting]})});
+  await f.service.action('saveSettings',{ownerUserID:'owner-a',expectedOwnerUserID:'owner-a',autoJoin:false,participantConsent:true,
+    systemAudioConsent:true,meetingReminders:false,localTranscription:false,selection:{useAll:true,ids:[]}});
+  await f.service.pulse();
+  assert.equal(f.service.state().recoveryFailures.length,0,'The transient notice expires.');
+  assert.equal(f.service.state().resumeCandidates.length,1,'An explicit action remains available while the signed meeting is ongoing.');
+  await f.service.action('startWindowRecording',{expectedOwnerUserID:'owner-a',sourceID:'opaque',consentConfirmed:true,
+    continuationEventID:eventID,participantsConfirmed:true});
+  const begin=requests.find(item=>item.options.method==='POST');
+  assert.equal(begin.url,`https://meetings.northwind.example/calendar/desktop/${eventID}/continue`);
+  assert.deepEqual(JSON.parse(begin.options.body),{action:'begin',claim_id:JSON.parse(begin.options.body).claim_id,participant_consent_attested:true});
+  assert.equal(starts.length,1);
+  assert.equal(starts[0].sourceID,'opaque');
+  assert.equal(starts[0].meeting.calendar.event_id,'google-event');
+  assert.equal(starts[0].meeting.attendeeEmails[0],'guest@example.com');
+  assert.equal(starts[0].continuation.eventID,eventID);
+  assert.equal(starts[0].participantsConfirmed,true);
+  assert.equal(Object.hasOwn(starts[0],'url'),false);
+  assert.equal(f.service.state().resumeCandidates.length,0,'The active claim suppresses duplicate resume actions.');
+  await f.service.dispose();
+
+  const duplicateRequests=[],duplicateStarts=[];
+  const duplicate=fixture({fetch:async(url,options)=>{
+      duplicateRequests.push({url,options});
+      return {ok:true,redirected:false,url,json:async()=>({events:[],cloud_providers:['meet'],cloud_events:[{
+        id:eventID,calendar_id:'primary',join_url:joinURL,start,end,status:'failed',failure_category:'lobby_denied',
+        room_key:createHash('sha256').update(`${eventID}\0meet.google.com/abc-defg-hij`).digest('hex'),
+        failed_at:new Date(Date.now()-20*60_000).toISOString()
+      }]})};
+    },discover:async({auth})=>({ownerUserID:auth.getProfile().userID,calendars:[],meetings:[meeting]}),
+    manualCapture:{state:()=>({phase:'idle'}),isActive:()=>false,list:async()=>{},start:async args=>duplicateStarts.push(args),
+      stop:async()=>{},dispose:async()=>{},clearCatalog(){}}});
+  duplicate.store.hasCompleted=()=>true;
+  await duplicate.service.action('saveSettings',{ownerUserID:'owner-a',expectedOwnerUserID:'owner-a',autoJoin:false,participantConsent:true,
+    systemAudioConsent:true,meetingReminders:false,localTranscription:false,selection:{useAll:true,ids:[]}});
+  await assert.rejects(duplicate.service.action('startWindowRecording',{expectedOwnerUserID:'owner-a',sourceID:'opaque',consentConfirmed:true,
+    continuationEventID:eventID,participantsConfirmed:true}),/no longer available/i);
+  assert.equal(duplicateStarts.length,0);
+  assert.equal(duplicateRequests.some(item=>item.options.method==='POST'),false,'a locally completed occurrence must not be claimed again');
+  await duplicate.service.dispose();
+});
+
+test('ordinary Windows calendar capture reports completion and exposes its owned local note for same-meeting resume',async()=>{
+  const now=Date.now(),start=new Date(now-60_000).toISOString(),end=new Date(now+20*60_000).toISOString();
+  const serviceEventID='c'.repeat(64),googleEventID='google-native-id',joinURL='https://meet.google.com/abc-defg-hij',
+    roomKey=createHash('sha256').update(`${serviceEventID}\0meet.google.com/abc-defg-hij`).digest('hex'),posts=[];
+  let eventState='scheduled',stopReason=null,entryRequired=false;
+  const meeting={id:'calendar-capture',calendarID:'primary',title:'Design review',start,end,platform:'google_meet',joinURL,
+    attendeeEmails:['guest@example.com'],calendar:{calendar_id:'primary',event_id:googleEventID,occurrence_start:start}};
+  const recording={id:'f'.repeat(32),takes:[],title:meeting.title};let completed=false;
+  const fetch=async(url,options)=>{
+    if(options.method==='POST') {
+      const body=JSON.parse(options.body);posts.push({url,body});
+      if(url.endsWith('/state')) { eventState=body.state;stopReason=body.stop_reason??null;return {ok:true,redirected:false,url,json:async()=>({status:eventState})}; }
+      return {ok:true,redirected:false,url,json:async()=>({status:body.action==='begin'?'begun':'released'})};
+    }
+    return {ok:true,redirected:false,url,json:async()=>({cloud_providers:['meet'],cloud_events:[],events:[{
+      id:serviceEventID,calendar_id:'primary',join_url:joinURL,start,end,status:eventState,capture_provider:'desktop',room_key:roomKey,
+      ...(entryRequired?{desktop_entry_required:true}:{}),
+      ...(stopReason?{stop_reason:stopReason}:{})
+    }]})};
+  };
+  const starts=[],capture={playable:true,path:'/private/recording.mp4',id:recording.id};let activeTake=false;
+  const f=fixture({realCoordinator:true,fetch,discover:async({auth})=>({ownerUserID:auth.getProfile().userID,calendars:[],meetings:[meeting]}),
+    native:{join:async()=>({ok:true,state:'joined',sessionId:'a'.repeat(32),hwnd:'123',pid:42}),inspect:async()=>({state:'joined'}),close:async()=>({ok:true,state:'closed'})},
+    recorder:{start:async()=>{activeTake=true;return {id:'handle'};},stop:async()=>{activeTake=false;return capture;}},
+    manualCapture:{state:()=>({phase:'idle'}),isActive:()=>false,list:async()=>{},
+      start:async args=>{starts.push(args);},stop:async()=>{},dispose:async()=>{},clearCatalog(){}},
+    now:()=>new Date()});
+  const completedEntries=new Map();
+  f.store.hasCompleted=({occurrenceKey})=>completedEntries.has(occurrenceKey);
+  f.store.markCompleted=async({occurrenceKey})=>{completedEntries.set(occurrenceKey,recording);completed=true;};
+  f.store.getCompletedRecordingForOccurrence=({ownerUserID,occurrenceKey,calendarID,eventID:actualEventID})=>ownerUserID==='owner-a'
+    &&calendarID==='primary'&&actualEventID===googleEventID&&completedEntries.has(occurrenceKey)?recording:null;
+  f.store.list=()=>completed?[recording]:[];
+  await f.service.action('saveSettings',{ownerUserID:'owner-a',expectedOwnerUserID:'owner-a',autoJoin:false,participantConsent:true,
+    systemAudioConsent:true,meetingReminders:false,localTranscription:false,selection:{useAll:true,ids:[]}});
+  await f.service.pulse();
+  assert.equal(eventState,'scheduled','The server has no preseeded completion.');
+  await f.service.action('joinMeeting',{expectedOwnerUserID:'owner-a',id:meeting.id});
+  assert.equal(activeTake,true);
+  await f.service.action('stopRecording',{expectedOwnerUserID:'owner-a',stopReason:'user_stopped'});
+  assert.equal(activeTake,false);
+  const occurrenceKey=meetingOccurrenceKey(meeting);
+  assert.equal(completedEntries.has(occurrenceKey),true);
+  assert.equal(posts.length,2);
+  assert.deepEqual(posts.map(item=>item.body.state),['recording','completed']);
+  assert(posts.every(item=>item.url.endsWith(`/calendar/desktop/${serviceEventID}/state`)),'State uses the verified service event ID, not Google’s native event ID.');
+  assert.equal(stopReason,'user_stopped');
+  await f.service.pulse();
+  const candidate=f.service.state().resumeCandidates.find(item=>item.eventID===serviceEventID);
+  assert.equal(candidate.recording.id,recording.id,'The ordinary local note is matched on this PC and can resume in place.');
+  await f.service.action('startWindowRecording',{expectedOwnerUserID:'owner-a',sourceID:'opaque',consentConfirmed:true,
+    resumeEventID:serviceEventID,participantsConfirmed:true});
+  assert.equal(starts.length,1);
+  assert.equal(starts[0].resumeRecordingID,recording.id);
+  assert.equal(starts[0].resumeOccurrenceKey,occurrenceKey);
+  assert.deepEqual(posts.map(item=>item.body.state??item.body.action),['recording','completed','begin']);
+  await f.service.finishContinuation({ownerUserID:'owner-a',continuation:starts[0].continuation,recording:capture,stopReason:'user_stopped'});
+  const postCount=posts.length;entryRequired=true;
+  assert.equal(await f.coordinatorOptions().reportDesktopState({ownerUserID:'owner-a',meeting,state:'recording'}),false,
+    'Local lifecycle reporting skips events that require an /entry reservation.');
+  assert.equal(posts.length,postCount);
+  await f.service.dispose();
+});
+
 test('manual capture cannot overlap auto-join or an explicit meeting join',async()=>{
   let active=false,starts=0;
   const manualCapture={state:()=>({phase:active?'capturing':'idle'}),isActive:()=>active,
@@ -194,6 +334,21 @@ test('trim export resolves only owner-bound local files and validates a non-dest
   await assert.rejects(f.service.action('exportTrimmedCopy',{id,expectedOwnerUserID:'owner-a',start:0,end:12}),/valid trim range/i);
   await assert.rejects(f.service.action('exportTrimmedCopy',{id,expectedOwnerUserID:'owner-a',start:11.8,end:12}),/valid trim range/i);
   await assert.rejects(f.service.action('exportTrimmedCopy',{id:'c'.repeat(32),expectedOwnerUserID:'owner-a',start:2,end:8}),/valid trim range/i);
+  assert.equal(exports.length,1);
+});
+
+test('multi-take export requires an explicit take, labels that take, and blocks single-video sharing', async () => {
+  const exports=[];
+  const f=fixture({exportTrimmedCopy:async value=>exports.push(value)}), id='e'.repeat(32), first='1'.repeat(32), second='2'.repeat(32);
+  f.store.list=owner=>owner==='owner-a'?[{id,title:'Weekly meeting',durationSeconds:12,takes:[
+    {id:first,durationSeconds:12},{id:second,durationSeconds:4}]}]:[];
+  f.store.getTakePath=request=>request.ownerUserID==='owner-a'&&request.id===id&&request.takeID===second?'/private/meeting-take-2.mp4':null;
+  f.store.getRecordingPath=()=>'/private/meeting.mp4';
+  await assert.rejects(f.service.action('exportTrimmedCopy',{id,expectedOwnerUserID:'owner-a',start:0,end:4}),/choose a take/i);
+  await f.service.action('exportTrimmedCopy',{id,expectedOwnerUserID:'owner-a',takeID:second,start:0,end:4});
+  assert.deepEqual(exports,[{ownerUserID:'owner-a',id,file:'/private/meeting-take-2.mp4',title:'Weekly meeting - Take 2',start:0,end:4}]);
+  await assert.rejects(f.service.action('exportTrimmedCopy',{id,expectedOwnerUserID:'owner-a',takeID:first,start:0,end:13}),/valid trim range/i);
+  await assert.rejects(f.service.action('shareRecording',{id,expectedOwnerUserID:'owner-a'}),/export each labeled take/i);
   assert.equal(exports.length,1);
 });
 

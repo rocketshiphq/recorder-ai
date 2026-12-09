@@ -46,24 +46,26 @@ enum LocalMeetingJoin {
         return .dedicatedWindowUnavailable
     }
 
-    static func isStillInCall(windowID: CGWindowID) -> Bool? {
-        guard AXIsProcessTrusted() else { return nil }
-        guard let (window, link, pid, tab) = ownedCalls[windowID] else { return false }
-        guard let current = chromeWindows(pid: pid) else { return nil }
-        guard current.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }) else { return false }
-        guard let selected = selectedBrowserTab(window) else { return nil }
-        guard CFEqual(selected, tab) else { return false }
+    enum CaptureSource { case active, ended, unverified }
+
+    static func captureSource(windowID: CGWindowID) -> CaptureSource {
+        guard AXIsProcessTrusted() else { return .unverified }
+        guard let (window, link, pid, tab) = ownedCalls[windowID] else { return .unverified }
+        guard let current = chromeWindows(pid: pid) else { return .unverified }
+        guard current.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }) else { return .unverified }
+        guard let selected = selectedBrowserTab(window) else { return .unverified }
+        guard CFEqual(selected, tab) else { return .unverified }
         let nodes = descendants(window)
-        guard !nodes.isEmpty else { return nil }
-        guard let sameAddress = matchesWindow(window, nodes: nodes, expected: link) else { return nil }
-        guard sameAddress else { return false }
+        guard !nodes.isEmpty else { return .unverified }
+        guard let sameAddress = matchesWindow(window, nodes: nodes, expected: link) else { return .unverified }
+        guard sameAddress else { return .unverified }
         if link.platform == .zoom,
            dismissZoomTranscriptNotice(application: AXUIElementCreateApplication(pid), window: window, tab: tab,
-                                       id: windowID, pid: pid, link: link, nodes: nodes) { return nil }
+                                       id: windowID, pid: pid, link: link, nodes: nodes) { return .unverified }
         let controls = nodes.filter { string($0, kAXRoleAttribute) == kAXButtonRole }.map(label)
-        if MeetingCallControls.active(platform: link.platform, labels: controls) { return true }
-        if nodes.map(label).contains(where: MeetingCallControls.indicatesDeparture) { return false }
-        return nil
+        if MeetingCallControls.active(platform: link.platform, labels: controls) { return .active }
+        if nodes.map(label).contains(where: MeetingCallControls.indicatesDeparture) { return .ended }
+        return .unverified
     }
 
     /// Only closes the exact tab bound by this join, after revalidating its meeting.
@@ -72,20 +74,6 @@ enum LocalMeetingJoin {
         guard let (window, link, pid, tab) = ownedCalls.removeValue(forKey: windowID) else { return }
         if !closeOwnedTab(window: window, tab: tab, link: link, id: windowID, pid: pid, selectIfNeeded: true) {
             log.notice("Meeting tab cleanup unavailable")
-        }
-    }
-
-    /// Passive evidence that the person is still in a Google Meet call in another Chrome
-    /// window. Reads window titles only, never page content: an in-call Meet tab and its
-    /// picture-in-picture window are both titled "Meet - …".
-    /// Another Chrome window is showing this same meeting. A different call, such as the
-    /// person's next meeting, must never cause a rejoin of this one.
-    static func personAppearsInMeetCall(_ meeting: CalendarMeeting, excluding windowID: CGWindowID) -> Bool {
-        guard let chrome = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome").first,
-              let windows = chromeWindows(pid: chrome.processIdentifier) else { return false }
-        return windows.contains { info in
-            (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value != windowID &&
-                meeting.matchesMeetWindowTitle((info[kCGWindowName as String] as? String) ?? "")
         }
     }
 
@@ -537,7 +525,7 @@ enum LocalMeetingJoin {
 
     /// Chrome exposes native tabs as radio buttons in a tab group. Page content
     /// is pruned so an HTML tab group cannot be mistaken for the browser strip.
-    nonisolated private static func browserTabs(_ window: AXUIElement, deadline: Date = Date().addingTimeInterval(2)) -> [AXUIElement]? {
+    nonisolated private static func browserTabs(_ window: AXUIElement, deadline: Date = Date().addingTimeInterval(2), nestedGroups: Bool = false) -> [AXUIElement]? {
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var index = 0
         var groups: [AXUIElement] = []
@@ -555,20 +543,29 @@ enum LocalMeetingJoin {
                 queue.append((child, depth + 1))
             }
         }
-        guard index == queue.count, groups.count == 1,
-              let children = checkedChildren(groups[0]), children.count <= 200 else { return nil }
+        guard index == queue.count, nestedGroups || groups.count == 1 else { return nil }
         var tabs: [AXUIElement] = []
-        for child in children {
-            guard Date() < deadline else { return nil }
-            AXUIElementSetMessagingTimeout(child, 0.1)
-            guard let role = attribute(child, kAXRoleAttribute) as? String else { return nil }
-            if role == kAXRadioButtonRole { tabs.append(child) }
+        for group in groups {
+            guard Date() < deadline, let children = checkedChildren(group), children.count <= 200 else { return nil }
+            var groupTabs: [AXUIElement] = []
+            for child in children {
+                guard Date() < deadline else { return nil }
+                AXUIElementSetMessagingTimeout(child, 0.1)
+                guard let role = attribute(child, kAXRoleAttribute) as? String else { return nil }
+                if role == kAXRadioButtonRole { groupTabs.append(child) }
+            }
+            // Edge nests its strip inside a second AXTabGroup with no tab buttons.
+            // If two strips actually contain tabs, the selected document is ambiguous.
+            if !groupTabs.isEmpty {
+                guard tabs.isEmpty else { return nil }
+                tabs = groupTabs
+            }
         }
         return tabs
     }
 
-    nonisolated static func selectedBrowserTab(_ window: AXUIElement, deadline: Date = Date().addingTimeInterval(2)) -> AXUIElement? {
-        guard let tabs = browserTabs(window, deadline: deadline), !tabs.isEmpty else { return nil }
+    nonisolated static func selectedBrowserTab(_ window: AXUIElement, deadline: Date = Date().addingTimeInterval(2), nestedGroups: Bool = false) -> AXUIElement? {
+        guard let tabs = browserTabs(window, deadline: deadline, nestedGroups: nestedGroups), !tabs.isEmpty else { return nil }
         var selected: [AXUIElement] = []
         for tab in tabs {
             guard Date() < deadline, let value = attribute(tab, kAXValueAttribute) as? NSNumber,

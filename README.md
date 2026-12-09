@@ -82,7 +82,7 @@ Run `swift test` from the repository root. [Mac entry point](Sources/RecorderAI/
 
 Download new Mac installers from the product releases page. Mac builds with a configured update feed also offer **Check for Updates**. For a self-hosted web app, bring upstream changes into your deployment branch and redeploy with your existing configuration. To update the unpacked extension, replace its folder with the newly generated copy and choose **Reload** in the browser’s extensions page. [Mac releases](https://github.com/rocketshiphq/recorder-ai/releases) · [Extension updates](browser-extension/README.md#install-from-a-reel-deployment)
 
-Recorder AI and Notetaker AI share a Swift package, browser components and services. This repository includes the dependencies for building Recorder AI on its own. Its desktop and web snapshot is based on upstream revision `128af5742c13ed8e18b3ddd48a93b051c08153c0`.
+Recorder AI and Notetaker AI share a Swift package, browser components and services. This repository includes the dependencies for building Recorder AI on its own. The source here is synced from the shared upstream source as single "Sync from upstream" commits.
 
 ## Documentation and license
 

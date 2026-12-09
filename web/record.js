@@ -4,7 +4,7 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261204-notetaker-qa";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261207-windows-recovery";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
 import * as C from "./reel/core.js?v=20261204-tab-share";
 import * as store from "./reel/store.js?v=20261204-tab-share";
@@ -14,7 +14,7 @@ import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 import { Library, Publisher, APP } from "./reel/publisher.js?v=20261204-tab-share";
-import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261207-window-frame";
+import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261207-audio-holdback";
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
 import { createPreview } from "./reel/preview.js?v=20261029-windows1";
@@ -27,9 +27,10 @@ const query = new URLSearchParams(location.search);
 const tabEntry = query.get("source") === "tab";
 const notetakerCapture = document.querySelector('meta[name="reel-capture-url"]')?.content === "/notetaker/record";
 const meetingEntry = notetakerCapture || query.get("mode") === "meeting";
-const desktopDownload = document.querySelector('#account a[href="https://github.com/rocketshiphq/recorder-ai/releases/latest"]');
+const desktopDownload = document.querySelector("#account a[data-recorder-download]");
+if (desktopDownload && organization?.recorderDownloadURL) desktopDownload.href = organization.recorderDownloadURL;
 if (notetakerCapture && desktopDownload) {
-  desktopDownload.href = "https://github.com/rocketshiphq/notetaker-ai/releases/latest";
+  desktopDownload.href = organization?.notetakerDownloadURL || "https://github.com/rocketshiphq/notetaker-ai/releases/latest";
   desktopDownload.textContent = "Download Notetaker for Mac";
 }
 const extensionEntry = tabEntry && query.get("entry") === "extension";
@@ -582,7 +583,7 @@ async function start({ reuse = false, streamId = null } = {}) {
   catch (e) { return bail("Couldn't start recording: " + e.message); }
 
   const sessionObj = new CaptureSession({
-    settings: s, display: R.display, camera: camTrack, mic: R.mic, composite, region: R.region,
+    settings: s, display: R.display, trackAudioHoldback: true, camera: camTrack, mic: R.mic, composite, region: R.region,
     events: {
       onInit: (bytes, codecs) => queueWrite(async () => {
         await store.putFile(r.id, C.File.initSegment, bytes);
@@ -1486,7 +1487,7 @@ async function sendMeetingDelivery(recording, {lockHeld=false}={}) {
     r.meeting.deliveryReceipt = result; r.meeting.deliveryStatus = "confirmed";
     r.meeting.deliveryError = null; r.meeting.deliveryRetryAt = null;
     if (!await library.updateExisting(r, {meetingError:null})) return;
-    toast("Notes verified in Notion; recap delivered to " + result.recipients.length + " internal invitees.");
+    toast("Meeting notes saved. Summary email sent.");
     return result;
   } catch (error) {
     r = recording && library.get(recording.id);
@@ -1537,7 +1538,7 @@ async function loadDeliveryInvites() {
       deliveryCalendarEvents.set(event.id,event);
       select.add(new Option(event.title + " — " + new Date(event.start).toLocaleString(),event.id));
     }
-    status.textContent = events.length ? "Choose the invitation to send recaps to its internal invitees." : "No eligible invitations from your selected Google calendars. Manual meetings send a recap only to you.";
+    status.textContent = events.length ? "Choose the invitation to send recaps to its invitees." : "No eligible invitations from your selected Google calendars. Manual meetings send a recap only to you.";
   } catch {
     if (user?.uid === owner && authGeneration === generation && deliveryInvitesRequest === request) {
       status.textContent = "Calendar invitations are unavailable. Team delivery requires a verified invitation; manual meetings send a recap only to you.";
@@ -1564,7 +1565,7 @@ async function refreshMeetingNotes() {
   $("meeting-summary").textContent = r.summary || "Summary appears after transcription.";
   $("meeting-transcript").textContent = blob ? await blob.text() : "No transcript yet. The video is saved locally; choose Transcribe to retry.";
   const receipt = r.meeting?.deliveryReceipt;
-  $("meeting-notion-status").textContent = receipt?.verified ? "Verified in Notion; recap delivered to " + receipt.recipients.join(", ")
+  $("meeting-notion-status").textContent = receipt?.verified ? "Meeting notes saved. Summary email sent."
     : !r.meeting?.deliveryStatus ? "Older recordings keep their original delivery history. Automatic delivery applies to new meetings."
     : r.meeting.deliveryStatus === "noSpeech" ? "No speech was detected. The video is saved; notes were not sent."
     : r.meeting?.deliveryError || "Meeting delivery has not been confirmed yet.";

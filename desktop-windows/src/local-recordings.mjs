@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const MAX_PACKET = 16 * 1024 * 1024;
 const MAX_PENDING = 32 * 1024 * 1024;
+const AUDIO_RATE = 16_000;
 const text = (value, max = 4096) => typeof value === 'string' && value.length > 0 && value.length <= max;
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const defaults = ownerUserID => ({ ownerUserID, autoJoin: false, participantConsent: false,
@@ -27,8 +28,13 @@ function localSummaryMetadata(recording) {
 const metadata = recording => {
   const localSummary=localSummaryMetadata(recording);
   return ({ id: recording.id, title: recording.title, createdAt: recording.createdAt,
-  durationSeconds: recording.durationSeconds, ...(recording.share ? { shareStatus: structuredClone(recording.share.upload), shareIncludesTranscript: recording.share.includeTranscript === true } : {}),
+  durationSeconds: recording.durationSeconds,
+  ...(Number.isFinite(recording.timelineDurationSeconds)?{timelineDurationSeconds:recording.timelineDurationSeconds}:{}),
+  ...(Array.isArray(recording.takes)&&recording.takes.length>1?{takes:recording.takes.map(({id,title,createdAt,durationSeconds,gapBeforeSeconds})=>({id,title,createdAt,durationSeconds,gapBeforeSeconds}))}:{}),
+  ...(recording.share ? { shareStatus: structuredClone(recording.share.upload), shareIncludesTranscript: recording.share.includeTranscript === true } : {}),
   ...(recording.processing?.meeting?.manual === true ? { manualRecording: true } : {}),
+  ...(recording.attendeeCopies?.length ? { attendeeCopies: recording.attendeeCopies.map(({id,status,deliveredCount,unresolvedCount}) =>
+    ({status,deliveredCount,unresolvedCount,takeNumber:(recording.takes?.findIndex(take=>take.id===id) ?? 0)+1})) } : {}),
   ...(recording.share?.access ? { shareAccess: { passwordProtected: Boolean(recording.share.access.key), expiresAt: recording.share.access.expiresAt ?? null,
     updatePending: Boolean(recording.share.accessUpdate) } } : {}),
   ...(recording.processing ? { processing: { phase: recording.processing.phase, noSpeech: recording.processing.noSpeech === true,
@@ -127,6 +133,38 @@ function initTracks(bytes) {
     && extensions.every(box => tracks.has(uint(bytes, box.data + 4, box.end))), 'Missing fragmented track defaults');
   return tracks;
 }
+// Index each fragment's first sync sample. The HLS segments omit this file-level
+// index, which desktop media players use to seek without scanning the recording.
+function fragmentIndex(tracks) {
+  function box(type, contents) {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(8 + contents.length);
+    header.write(type, 4, 'ascii');
+    return Buffer.concat([header, contents]);
+  }
+  const tables = [];
+  for (const [id, points] of tracks) {
+    // ISO BMFF tfra version 1, 64-bit time and offset, one byte each for
+    // the traf/trun/sample numbers. Each track starts with a sync sample.
+    const data = Buffer.alloc(16 + 19 * points.length);
+    data[0] = 1;
+    data.writeUInt32BE(id, 4);
+    data.writeUInt32BE(points.length, 12);
+    let at = 16;
+    for (const point of points) {
+      data.writeBigUInt64BE(BigInt(point.time), at);
+      data.writeBigUInt64BE(BigInt(point.offset), at + 8);
+      data[at + 16] = point.traf;
+      data[at + 17] = data[at + 18] = 1;
+      at += 19;
+    }
+    tables.push(box('tfra', data));
+  }
+  const footer = box('mfro', Buffer.alloc(8));
+  footer.writeUInt32BE(8 + tables.reduce((size, table) => size + table.length, footer.length), 12);
+  return box('mfra', Buffer.concat([...tables, footer]));
+}
+
 async function videoDimensions(filePath) {
   const file = await fileIO.open(filePath, 'r');
   try {
@@ -204,7 +242,7 @@ function fragmentTracks(bytes, index, tracks) {
       ranges.push({ start, end: dataEnd }); sampleCount += count;
     }
     check(sampleCount > 0, 'Fragment track has no samples');
-    updates.set(id, { ...track, end: base + duration, samples: track.samples + sampleCount });
+    updates.set(id, { ...track, fragmentStart: base, end: base + duration, samples: track.samples + sampleCount });
   }
   check(updates.size > 0, 'Fragment has no known samples');
   let end = mdat.data;
@@ -239,18 +277,19 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     check(text(ownerUserID, 1024), 'Invalid recording owner');
     if (owners.has(ownerUserID)) return owners.get(ownerUserID);
     const dir = path.join(directory, createHash('sha256').update(ownerUserID).digest('hex'));
-    let state = { version: 1, ownerUserID, settings: defaults(ownerUserID), recordings: [], completed: {} };
+    let state = { version: 1, ownerUserID, settings: defaults(ownerUserID), recordings: [], completed: {}, continuationClaims: [] };
     try {
       const saved = JSON.parse(readFileSync(path.join(dir, 'library.json'), 'utf8'));
       check(saved.version === 1 && saved.ownerUserID === ownerUserID && Array.isArray(saved.recordings)
         && saved.completed && typeof saved.completed === 'object' && !Array.isArray(saved.completed), 'Invalid local recording metadata');
-      state = { ...saved, settings: { ...defaults(ownerUserID), ...(saved.settings ?? {}) } };
+      state = { ...saved, settings: { ...defaults(ownerUserID), ...(saved.settings ?? {}) },
+        continuationClaims:Array.isArray(saved.continuationClaims)?saved.continuationClaims:[] };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     const value = { dir, state, tail: Promise.resolve() }; owners.set(ownerUserID, value); return value;
   }
-  async function writeAll(handle, bytes) {
+  async function writeAll(handle, bytes, position = null) {
     for (let offset = 0; offset < bytes.length;) {
-      const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, null);
+      const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, position === null ? null : position + offset);
       check(Number.isInteger(bytesWritten) && bytesWritten > 0 && bytesWritten <= bytes.length - offset, 'Local recording write made no progress');
       offset += bytesWritten;
     }
@@ -275,12 +314,33 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     });
     value.tail = result.catch(() => {}); return result;
   }
-  async function begin({ ownerUserID, title = 'Meeting', createdAt = new Date().toISOString(), meeting = null } = {}) {
+  async function begin({ ownerUserID, title = 'Meeting', createdAt = new Date().toISOString(), meeting = null,
+    recordingID, resumeRecordingID, resumeOccurrenceKey, resumeTakeID, attendeeCopy = null } = {}) {
     const value = owner(ownerUserID);
     check(text(title) && Number.isFinite(Date.parse(createdAt)), 'Invalid recording metadata');
     createdAt = new Date(createdAt).toISOString();
+    let resumed=null;
+    if(resumeRecordingID!==undefined) {
+      check(/^[0-9a-f]{32}$/.test(resumeRecordingID??'') && /^[0-9a-f]{64}$/.test(resumeOccurrenceKey??'')
+        && /^[0-9a-f]{32}$/.test(resumeTakeID??'') && resumeTakeID!==resumeRecordingID
+        && recordingID===undefined && meeting?.calendar?.calendar_id && meeting?.calendar?.event_id,
+      'Invalid saved meeting continuation.');
+      const savedID=value.state.completed[resumeOccurrenceKey];
+      const saved=value.state.recordings.find(item=>item.id===resumeRecordingID&&item.id===savedID);
+      check(saved?.processing?.meeting?.manual!==true
+        && saved?.processing?.meeting?.calendar?.calendar_id===meeting.calendar.calendar_id
+        && saved?.processing?.meeting?.calendar?.event_id===meeting.calendar.event_id
+        && existsSync(path.join(value.dir,`${resumeRecordingID}.mp4`))
+        && existsSync(path.join(value.dir,`${resumeRecordingID}.pcm`)),
+      'No saved local note matches this current calendar occurrence.');
+      resumed=saved;title=saved.title;
+    } else {
+      check(resumeOccurrenceKey===undefined&&resumeTakeID===undefined
+        && (recordingID===undefined||/^[0-9a-f]{32}$/.test(recordingID)), 'Invalid recording ID.');
+    }
     await io.mkdir(value.dir, { recursive: true, mode: 0o700 });
-    const id = randomBytes(16).toString('hex'), finalPath = path.join(value.dir, `${id}.mp4`);
+    const id = resumed ? resumeTakeID : recordingID ?? randomBytes(16).toString('hex');
+    const finalPath = path.join(value.dir, `${id}.mp4`);
     const partialPath = finalPath + '.partial';
     const file = await io.open(partialPath, 'wx', 0o600);
     let audioFile = null, audioTail = Promise.resolve(), audioFailure = null, audioFrames = 0;
@@ -297,6 +357,8 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
       audioTail = operation.catch(() => {}); return operation;
     }
     function failAudio() { audioFailure ??= Error('The audio sidecar could not be saved.'); }
+    let movieHeader, movieTimescale, bytesWritten = 0;
+    const seekPoints = new Map();
     let tracks = null, lastIndex = 0, tail = Promise.resolve(), failure = null, pending = 0;
     let sealed = false, finishPromise, closePromise, abortPromise;
     const close = () => closePromise ??= file.close();
@@ -318,7 +380,15 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     function appendInit(bytes) {
       return append(bytes, packet => {
         check(!tracks, 'Recording init already appended');
-        const parsed = initTracks(packet); return () => { tracks = parsed; };
+        const parsed = initTracks(packet);
+        const header = one(children(packet, one(boxes(packet), 'moov')), 'mvhd');
+        const version = packet[header.data];
+        check(version === 0 || version === 1, 'Unsupported movie header');
+        const scalePosition = header.data + (version ? 20 : 12);
+        movieTimescale = uint(packet, scalePosition, header.end);
+        movieHeader = { position: scalePosition + 4, size: version ? 8 : 4 };
+        check(movieTimescale > 0 && movieHeader.position + movieHeader.size <= header.end, 'Invalid movie duration');
+        return () => { tracks = parsed; bytesWritten = packet.length; };
       });
     }
     function appendFragment({ index, duration, bytes } = {}) {
@@ -326,7 +396,16 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
         check(tracks && Number.isInteger(index) && index === lastIndex + 1, 'Recording fragment is out of order');
         check(Number.isFinite(duration) && duration >= 0, 'Invalid fragment duration');
         const updates = fragmentTracks(packet, index, tracks);
-        return () => { for (const [id, track] of updates) tracks.set(id, track); lastIndex = index; };
+        return () => {
+          let traf = 0;
+          for (const [id, track] of updates) {
+            tracks.set(id, track);
+            if (!seekPoints.has(id)) seekPoints.set(id, []);
+            seekPoints.get(id).push({ time: track.fragmentStart, offset: bytesWritten, traf: ++traf });
+          }
+          bytesWritten += packet.length;
+          lastIndex = index;
+        };
       });
     }
     function finish({ durationSeconds } = {}) {
@@ -339,6 +418,12 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
           if (failure) throw failure;
           check(Number.isFinite(durationSeconds) && durationSeconds > 0 && lastIndex > 0
             && [...tracks.values()].every(track => track.samples > 0), 'Recording has no complete video and audio samples');
+          await writeAll(file, fragmentIndex(seekPoints));
+          const duration = Math.round(movieTimescale * Math.max(...[...tracks.values()].map(track => track.end / track.timescale)));
+          const field = Buffer.alloc(movieHeader.size);
+          if (field.length === 8) field.writeBigUInt64BE(BigInt(duration));
+          else field.writeUInt32BE(Math.min(duration, 0xffffffff));
+          await writeAll(file, field, movieHeader.position);
           await file.sync(); await close(); await io.rename(partialPath, finalPath);
           if (meeting) {
             await audioTail;
@@ -349,11 +434,55 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
             if (audioFile) { await audioFile.close().catch(() => {}); audioFile = null; }
           }
           const videoTrack = [...tracks.values()].find(track => track.handler === 'vide');
+          if(resumed) {
+            check(!audioFailure && audioFrames>0,'The resumed meeting audio could not be saved.');
+            let savedTake, timelineDurationSeconds;
+            await mutate(value,state=>{
+              const original=state.recordings.find(item=>item.id===resumed.id);
+              check(original && state.completed[resumeOccurrenceKey]===resumed.id,
+                'The saved meeting note changed before its continuation was saved.');
+              const previousFrames=original.processing.audioFrames??0;
+              const existingTakes=Array.isArray(original.takes)?original.takes:[{
+                id:original.id,title:original.title,createdAt:original.createdAt,durationSeconds:original.durationSeconds,
+                startOffsetSeconds:0,gapBeforeSeconds:0,audioFrames:previousFrames
+              }];
+              const previousEnd=existingTakes.reduce((end,take)=>Math.max(end,
+                (take.startOffsetSeconds??0)+(take.durationSeconds??0)),0);
+              const elapsed=Math.max(0,(Date.parse(createdAt)-Date.parse(original.createdAt))/1000);
+              const startFrame=Math.max(previousFrames,Math.round(Math.max(previousEnd,elapsed)*AUDIO_RATE));
+              const gapBeforeSeconds=(startFrame-previousFrames)/AUDIO_RATE;
+              savedTake={id,title:meeting.title||'Meeting',createdAt,durationSeconds,
+                startOffsetSeconds:startFrame/AUDIO_RATE,gapBeforeSeconds,audioFrames};
+              timelineDurationSeconds=(startFrame+audioFrames)/AUDIO_RATE;
+              const oldProcessing=original.processing;
+              const oldAudioTakes=Array.isArray(oldProcessing.audioTakes)?oldProcessing.audioTakes:[{
+                id:original.id,startFrame:0,frameCount:previousFrames
+              }];
+              const {summary,summaryEngine,actionItems,receipt,localOnly,...processing}=oldProcessing;
+              original.takes=[...existingTakes,savedTake];
+              if (attendeeCopy) original.attendeeCopies = [...(original.attendeeCopies ?? []), {...attendeeCopy, id}];
+              original.timelineDurationSeconds=timelineDurationSeconds;
+              original.processing={...processing,phase:'pending',transcriptComplete:false,
+                nextFrame:oldProcessing.nextFrame??oldProcessing.transcribedFrames??0,
+                audioFrames:startFrame+audioFrames,
+                audioTakes:[...oldAudioTakes,{id,startFrame,frameCount:audioFrames}],noSpeech:false,error:null};
+              return state;
+            });
+            const originalPath=path.join(value.dir,`${resumed.id}.mp4`);
+            return {id:resumed.id,title:resumed.title,createdAt:resumed.createdAt,
+              durationSeconds:resumed.durationSeconds,timelineDurationSeconds,path:originalPath,playable:true,
+              take:{...savedTake,path:finalPath}};
+          }
           const recording = { id, title, createdAt, durationSeconds, width: videoTrack.width, height: videoTrack.height,
+            ...(attendeeCopy ? { attendeeCopies: [{...attendeeCopy, id}] } : {}),
             ...(meeting ? { processing: { title, createdAt, meeting, phase: audioFailure ? 'failed' : 'pending', ...(audioFailure ? { error: 'Meeting audio could not be saved.' } : {}), audioFrames } } : {}) };
           await mutate(value, state => { state.recordings.push(recording); return state; });
           return { ...recording, path: finalPath, playable: true };
-        } catch (error) { failure ??= error; await close().catch(() => {}); throw error; }
+        } catch (error) {
+          failure ??= error; await close().catch(() => {});
+          if(resumed) { await io.unlink(finalPath).catch(()=>{}); await io.unlink(audioFinal).catch(()=>{}); }
+          throw error;
+        }
       })();
       return finishPromise;
     }
@@ -364,7 +493,13 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
       abortPromise = finishPromise ? finishPromise.then(() => {}, () => {}) : Promise.all([tail.then(() => close()).catch(() => {}), audioTail.then(() => audioFile?.close()).catch(() => {})]).then(() => {});
       return abortPromise;
     }
-    return { id, appendInit, appendFragment, appendAudio, failAudio, finish, abort };
+    async function discard() {
+      check(!finishPromise, 'Recording is already being saved');
+      await abort();
+      await io.unlink(partialPath);
+      if (meeting) await io.rm(audioPartial, { force: true });
+    }
+    return { id, appendInit, appendFragment, appendAudio, failAudio, finish, abort, discard };
   }
   function list(ownerUserID) { return owner(ownerUserID).state.recordings.slice().reverse().map(metadata); }
   async function rename({ ownerUserID, expectedOwnerUserID, id, title, isCurrent = () => true } = {}) {
@@ -389,7 +524,10 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     check(/^[0-9a-f]{32}$/.test(id ?? ''), 'Invalid local recording.');
     return withRecordingLock({ ownerUserID, id }, async () => {
       check(isCurrent(), 'The account changed. Refresh your recordings.');
-      const value = owner(ownerUserID), paths = [path.join(value.dir, `${id}.mp4`), path.join(value.dir, `${id}.pcm`)];
+      const value = owner(ownerUserID),item=value.state.recordings.find(recording=>recording.id===id);
+      check(item, 'This saved recording is unavailable.');
+      const takeIDs=[...new Set([id,...(item.takes??[]).map(take=>take?.id).filter(takeID=>/^[0-9a-f]{32}$/.test(takeID??''))])];
+      const paths=takeIDs.flatMap(takeID=>[path.join(value.dir,`${takeID}.mp4`),path.join(value.dir,`${takeID}.pcm`)]);
       const staged = [];
       // Move media aside first. If the atomic library update fails, restore the files.
       try {
@@ -416,13 +554,15 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     });
   }
   function getSettings(ownerUserID) { return structuredClone(owner(ownerUserID).state.settings); }
-  async function saveSettings({ ownerUserID, expectedOwnerUserID, autoJoin, participantConsent, systemAudioConsent, meetingReminders, localTranscription, selection, calendarSource } = {}) {
+  async function saveSettings({ ownerUserID, expectedOwnerUserID, attendedCountdown=true, attendedAdHoc=false, autoJoin, participantConsent, systemAudioConsent, automaticMicrophone, meetingReminders, localTranscription, selection, calendarSource } = {}) {
     check(ownerUserID === expectedOwnerUserID && text(ownerUserID, 1024), 'The settings owner changed');
-    check([autoJoin, participantConsent, systemAudioConsent, meetingReminders, localTranscription].every(flag => typeof flag === 'boolean')
+    check([attendedCountdown, attendedAdHoc, autoJoin, participantConsent, systemAudioConsent, meetingReminders, localTranscription].every(flag => typeof flag === 'boolean')
+      && (automaticMicrophone === undefined || typeof automaticMicrophone === 'boolean')
       && typeof selection?.useAll === 'boolean' && Array.isArray(selection.ids) && selection.ids.length <= 250
       && selection.ids.every(id => text(id, 1024)), 'Invalid recording settings');
     check(!autoJoin || (participantConsent && systemAudioConsent), 'Automatic recording requires both permissions');
-    const settings = { ownerUserID, ...(calendarSource==='outlook'?{calendarSource}:{}), autoJoin, participantConsent, systemAudioConsent, meetingReminders, localTranscription,
+    const settings = { ownerUserID, attendedCountdown, attendedAdHoc, ...(calendarSource==='outlook'?{calendarSource}:{}), autoJoin, participantConsent, systemAudioConsent, meetingReminders, localTranscription,
+      ...(automaticMicrophone === undefined ? {} : { automaticMicrophone }),
       selection: { useAll: selection.useAll, ids: [...new Set(selection.ids)] } };
     const state = await mutate(owner(ownerUserID), state => { state.settings = settings; return state; });
     return structuredClone(state.settings);
@@ -430,6 +570,48 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
   function hasCompleted({ ownerUserID, occurrenceKey } = {}) {
     check(text(occurrenceKey), 'Invalid meeting occurrence');
     return Object.hasOwn(owner(ownerUserID).state.completed, occurrenceKey);
+  }
+  function getCompletedRecordingForOccurrence({ownerUserID,occurrenceKey,calendarID,eventID}={}) {
+    check(text(occurrenceKey)&&text(calendarID,1024)&&text(eventID,1024),'Invalid meeting occurrence.');
+    const value=owner(ownerUserID),id=value.state.completed[occurrenceKey];
+    if(!/^[0-9a-f]{32}$/.test(id??'')) return null;
+    const recording=value.state.recordings.find(item=>item.id===id);
+    if(!recording||recording.processing?.meeting?.manual===true
+      ||recording.processing?.meeting?.calendar?.calendar_id!==calendarID
+      ||recording.processing?.meeting?.calendar?.event_id!==eventID
+      ||!existsSync(path.join(value.dir,`${id}.mp4`))
+      ||!existsSync(path.join(value.dir,`${id}.pcm`))) return null;
+    const details=metadata(recording);
+    return {id:recording.id,title:recording.title,createdAt:recording.createdAt,
+      durationSeconds:recording.durationSeconds,timelineDurationSeconds:recording.timelineDurationSeconds,
+      takes:details.takes??[]};
+  }
+  async function saveContinuationReceipt({ownerUserID,eventID,claimID,recordingID}={}) {
+    check(/^[a-f0-9]{64}$/.test(eventID??'')
+      &&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(claimID??'')
+      &&/^[0-9a-f]{32}$/.test(recordingID??''),'Invalid local continuation receipt.');
+    const receipt={eventID,claimID,recordingID,createdAt:new Date().toISOString()};
+    await mutate(owner(ownerUserID),state=>{
+      const previous=state.continuationClaims.find(item=>item.claimID===claimID);
+      check(!previous||(previous.eventID===eventID&&previous.recordingID===recordingID),
+        'The local continuation receipt changed.');
+      if(!previous) state.continuationClaims.push(receipt);
+      return state;
+    });
+    return structuredClone(receipt);
+  }
+  function listContinuationReceipts(ownerUserID) {
+    return structuredClone(owner(ownerUserID).state.continuationClaims??[]);
+  }
+  async function removeContinuationReceipt({ownerUserID,claimID,eventID,recordingID}={}) {
+    check(/^[a-f0-9]{64}$/.test(eventID??'')
+      &&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(claimID??'')
+      &&/^[0-9a-f]{32}$/.test(recordingID??''),'Invalid local continuation receipt.');
+    await mutate(owner(ownerUserID),state=>{
+      state.continuationClaims=state.continuationClaims.filter(item=>!(item.claimID===claimID
+        &&item.eventID===eventID&&item.recordingID===recordingID));
+      return state;
+    });
   }
   async function markCompleted({ ownerUserID, occurrenceKey, recording } = {}) {
     check(text(occurrenceKey), 'Invalid meeting occurrence');
@@ -452,6 +634,26 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
     const value = owner(ownerUserID);
     const file = path.join(value.dir, `${id}.mp4`);
     return value.state.recordings.some(recording => recording.id === id) && existsSync(file) ? file : null;
+  }
+  function getTakePath({ownerUserID,id,takeID}={}) {
+    check(/^[0-9a-f]{32}$/.test(id??'')&&/^[0-9a-f]{32}$/.test(takeID??''),'Invalid saved meeting take.');
+    const value=owner(ownerUserID),item=value.state.recordings.find(recording=>recording.id===id);
+    if(!item||!(takeID===id||item.takes?.some(take=>take.id===takeID))) return null;
+    const file=path.join(value.dir,`${takeID}.mp4`);
+    return existsSync(file)?file:null;
+  }
+  function listAttendeeCopies(ownerUserID) {
+    return owner(ownerUserID).state.recordings.flatMap(recording => (recording.attendeeCopies ?? [])
+      .map(copy => ({recordingID:recording.id, ...structuredClone(copy)})));
+  }
+  async function saveAttendeeCopy({ownerUserID, recordingID, id, result}) {
+    await mutate(owner(ownerUserID), state => {
+      const recording = state.recordings.find(item => item.id === recordingID);
+      const copy = recording?.attendeeCopies?.find(item => item.id === id);
+      check(copy && getTakePath({ownerUserID,id:recordingID,takeID:id}), 'Recording no longer exists');
+      Object.assign(copy, result);
+      return state;
+    });
   }
   async function getShareRecord({ ownerUserID, id }) {
     check(/^[0-9a-f]{32}$/.test(id ?? ''), 'Invalid recording.');
@@ -544,7 +746,14 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
   function getAudioInfo({ ownerUserID, id }) {
     const value = owner(ownerUserID), item = value.state.recordings.find(recording => recording.id === id);
     check(item?.processing?.audioFrames > 0, 'Meeting audio is unavailable');
-    return { path: path.join(value.dir, `${id}.pcm`), sampleRate: 16000, channels: 1, frameCount: item.processing.audioFrames };
+    const result={path:path.join(value.dir,`${id}.pcm`),sampleRate:AUDIO_RATE,channels:1,frameCount:item.processing.audioFrames};
+    if(Array.isArray(item.processing.audioTakes)&&item.processing.audioTakes.length>1)
+      result.takes=item.processing.audioTakes.map(take=>({path:path.join(value.dir,`${take.id}.pcm`),
+        startFrame:take.startFrame,frameCount:take.frameCount}));
+    return result;
   }
-  return { begin, list, rename, deleteRecording, withRecordingLock, getRecordingPath, getSettings, saveSettings, hasCompleted, markCompleted, getProcessing, getShareRecord, bindShare, saveShareState, saveShareAccessUpdate, listProcessing, saveProcessing, getAudioInfo };
+  return { begin, list, rename, deleteRecording, withRecordingLock, getRecordingPath, getTakePath, getSettings, saveSettings,
+    listAttendeeCopies, saveAttendeeCopy,
+    hasCompleted, getCompletedRecordingForOccurrence, markCompleted, saveContinuationReceipt, listContinuationReceipts,
+    removeContinuationReceipt, getProcessing, getShareRecord, bindShare, saveShareState, saveShareAccessUpdate, listProcessing, saveProcessing, getAudioInfo };
 }

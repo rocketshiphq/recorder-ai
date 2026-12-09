@@ -25,13 +25,22 @@ export async function* pcmChunks(info, { startFrame = 0, signal } = {}) {
     && info.frameCount > 0
     && Number.isSafeInteger(startFrame) && startFrame >= 0 && startFrame <= info.frameCount,
   'Meeting audio has an invalid format or duration.');
-  const file = await open(info.path, 'r');
-  try {
-    const stat = await file.stat();
-    check(stat.isFile() && stat.size === info.frameCount * 2, 'Meeting audio is incomplete.');
-    for (let start = startFrame; start < info.frameCount;) {
+  const takes=Array.isArray(info.takes)?info.takes:[{path:info.path,startFrame:0,frameCount:info.frameCount}];
+  let priorEnd=0;
+  for(const take of takes) {
+    check(typeof take?.path==='string'&&Number.isSafeInteger(take.startFrame)&&take.startFrame>=priorEnd
+      &&Number.isSafeInteger(take.frameCount)&&take.frameCount>0&&take.startFrame+take.frameCount<=info.frameCount,
+    'Meeting audio takes are invalid.');
+    priorEnd=take.startFrame+take.frameCount;
+    let localStart=Math.max(0,startFrame-take.startFrame);
+    if(localStart>=take.frameCount) continue;
+    const file = await open(take.path, 'r');
+    try {
+      const stat = await file.stat();
+      check(stat.isFile() && stat.size === take.frameCount * 2, 'Meeting audio is incomplete.');
+      for (let start = localStart; start < take.frameCount;) {
       if (signal?.aborted) throw cancelled();
-      const frames = Math.min(CHUNK_FRAMES, info.frameCount - start), bytes = Buffer.alloc(frames * 2);
+      const frames = Math.min(CHUNK_FRAMES, take.frameCount - start), bytes = Buffer.alloc(frames * 2);
       // A short filesystem read is not EOF. Fill the entire intended chunk.
       for (let offset = 0; offset < bytes.length;) {
         if (signal?.aborted) throw cancelled();
@@ -39,8 +48,8 @@ export async function* pcmChunks(info, { startFrame = 0, signal } = {}) {
         check(bytesRead > 0, 'Could not read all meeting audio.'); offset += bytesRead;
       }
       let count = frames;
-      if (start + frames < info.frameCount) {
-        const high = Math.min(frames, info.frameCount - start - RATE);
+      if (start + frames < take.frameCount) {
+        const high = Math.min(frames, take.frameCount - start - RATE);
         let energy = Infinity, best = high;
         for (let pos = frames - SEARCH_FRAMES; pos + WINDOW <= high; pos += WINDOW) {
           let sum = 0;
@@ -50,10 +59,11 @@ export async function* pcmChunks(info, { startFrame = 0, signal } = {}) {
         count = best;
       }
       check(count > 0, 'Could not create a meeting audio chunk.');
-      yield { startFrame: start, endFrame: start + count, audio: wav(bytes.subarray(0, count * 2)) };
+      yield { startFrame: take.startFrame+start, endFrame: take.startFrame+start+count, audio: wav(bytes.subarray(0, count * 2)) };
       start += count;
     }
-  } finally { await file.close(); }
+    } finally { await file.close(); }
+  }
 }
 
 /** Convert only the known PCM16LE WAV chunks produced above into Whisper's 16 kHz float input. */
@@ -77,8 +87,10 @@ function calendarContext(meeting) {
 }
 function receiptOK(value, domain, onlyRecipient = null) {
   if (value?.verified !== true || value.email_status !== 'confirmed' || typeof value.page_id !== 'string'
-    || !value.page_id || !Array.isArray(value.recipients) || value.recipients.some(email => !internalEmail(email, domain))) return false;
+    || !Array.isArray(value.recipients) || value.recipients.some(email => !internalEmail(email, domain))) return false;
   if (onlyRecipient && (value.recipients.length !== 1 || value.recipients[0].toLowerCase() !== onlyRecipient)) return false;
+  if (!value.page_id) return value.route === "reel" && value.url === ""
+    && /^https:\/\/[^\s#]+#meetings\/reel_[a-f0-9]{64}$/.test(value.notes_url);
   try { const url = new URL(value.url); return url.protocol === 'https:' && ['notion.so', 'www.notion.so', 'app.notion.com'].includes(url.hostname); }
   catch { return false; }
 }
@@ -146,7 +158,8 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
       if (requestedMode !== undefined) check(manualRecording && ['local','cloud'].includes(requestedMode), 'Invalid manual transcription mode.');
       if (requestedMode && processing.transcriptionMode && requestedMode !== processing.transcriptionMode)
         throw Error('This recording already has a saved transcription mode. Retry with that mode.');
-      const transcriptionMode=processing.transcriptionMode??requestedMode??(processing.phase==='pending'&&!processing.nextFrame?modeForOwner(ownerUserID):'cloud');
+      const transcriptionMode=meeting.privateLocalOnly === true ? 'local'
+        : processing.transcriptionMode??requestedMode??(processing.phase==='pending'&&!processing.nextFrame?modeForOwner(ownerUserID):'cloud');
       check(transcriptionMode==='cloud'||transcriptionMode==='local','Meeting transcription mode is invalid.');
       if(transcriptionMode==='local')check(typeof localTranscribe==='function','Local transcription is unavailable in this build.');
       const calendar = calendarContext(meeting);

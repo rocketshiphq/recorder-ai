@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseMeetingURL, shouldPrompt } = require('./parser.js');
-const { recordPage, isRecordPage } = require('./organization.js');
+const { recordPage, isRecordPage, isSchedulePage } = require('./organization.js');
 
 test('accepts supported meeting URLs and retains valid query/passcode data', () => {
   const meeting = parseMeetingURL('https://us05web.zoom.us/j/123456789?pwd=abc%2B123');
@@ -23,9 +23,9 @@ test('trusts the exact configured record origin and routes', () => {
 });
 
 test('canonicalizes the current Google Meet /meet/ route and preserves its query', () => {
-  const meeting = parseMeetingURL('https://meet.google.com/meet/abc-wxyz-def?authuser=2');
+  const meeting = parseMeetingURL('https://meet.google.com/meet/jrf-rewx-zea?authuser=2');
   assert.equal(meeting.provider, 'google-meet');
-  assert.equal(meeting.url, 'https://meet.google.com/abc-wxyz-def?authuser=2');
+  assert.equal(meeting.url, 'https://meet.google.com/jrf-rewx-zea?authuser=2');
 });
 
 test('rejects unrelated, deceptive, non-HTTPS, and non-meeting provider pages', () => {
@@ -49,4 +49,14 @@ test('does not prompt after active join evidence', () => {
   const meeting = parseMeetingURL('https://meet.google.com/abc-defg-hij');
   assert.equal(shouldPrompt(meeting, { activelyJoined: true }), false);
   assert.equal(shouldPrompt(meeting, { activelyJoined: false }), true);
+});
+
+test('branded workspace relays only on the configured Notetaker route', () => {
+  const recorder = recordPage({homepage_url:'https://record.example'});
+  const manifest = {content_scripts:[{matches:['https://team.example/notetaker*'], js:['organization.js','reel-relay.js']}]};
+  assert.ok(isSchedulePage('https://team.example/notetaker#meetings', recorder, manifest));
+  for (const url of ['https://team.example/notetaker-clone', 'https://team.example/record', 'https://other.example/notetaker']) {
+    assert.equal(isSchedulePage(url, recorder, manifest), false);
+  }
+  assert.equal(isSchedulePage('https://team.example/notetaker', recorder, {}), false);
 });

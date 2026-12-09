@@ -16,7 +16,7 @@ class OrganizationConfigurationTests(unittest.TestCase):
         with patch.dict(os.environ, {"REEL_ORGANIZATION_DOMAIN": "Acme.Example"}, clear=True):
             self.assertEqual(organization_domain(), "acme.example")
             self.assertTrue(is_internal_email("Nina@Acme.Example"))
-            for address in ("nina@cedar.example", "nina@acme.example.evil",
+            for address in ("nina@northwind.example", "nina@acme.example.evil",
                             "nina@sub.acme.example", "nina@notacme.example",
                             "nina@@acme.example", "nina\r\nBcc: outsider@acme.example"):
                 with self.subTest(address=address):
@@ -30,7 +30,7 @@ class OrganizationConfigurationTests(unittest.TestCase):
                     os.environ["REEL_ORGANIZATION_DOMAIN"] = domain
                 self.assertEqual(organization_domain(), "")
                 self.assertFalse(is_internal_email("owner@acme.example"))
-                self.assertFalse(is_internal_email("owner@cedar.example"))
+                self.assertFalse(is_internal_email("owner@northwind.example"))
                 self.assertFalse(is_internal_email("owner@"))
 
     def test_firebase_project_is_deployment_configuration(self):

@@ -31,7 +31,7 @@
     <div class="actions" id="account">
       <a class="button" href="#local-recordings">Local recordings</a>
       <a class="button" href="/library" target="_blank" rel="noopener">Online library</a>
-      <a class="button" href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a>
+      <a class="button" data-recorder-download href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a>
       <button id="install-reel" type="button" hidden>Install Recorder AI</button>
       <span id="user" class="muted small"></span>
       <button id="sign-in" type="button" class="primary" hidden>Sign in with Google</button>
@@ -47,7 +47,7 @@
       <summary>Install Recorder AI</summary>
       <p>In Chrome or Edge, choose Install app from the address bar or browser menu. On a Mac, you can also open Recorder AI in Safari and choose File → Add to Dock.</p>
       <p>You can also record here without installing. Keep Recorder AI open until uploads finish. Shortcuts work while the recorder or its floating controls are focused. The browser asks you what to share for each new recording.</p>
-      <p>To record the current tab in Chrome or Edge, download the <a href="/downloads/reel-meeting-prompt-0.2.1.zip" download>Recorder AI extension</a> and unzip it. Open your browser’s extensions page, turn on Developer mode, choose Load unpacked, and select the unzipped folder. On Windows, the extension also adds global recording shortcuts.</p>
+      <p>To record the current tab in Chrome or Edge, download the <a href="/downloads/reel-meeting-prompt-0.2.4.zip" download>Recorder AI extension</a> and unzip it. Open your browser’s extensions page, turn on Developer mode, choose Load unpacked, and select the unzipped folder. On Windows, the extension also adds global recording shortcuts.</p>
     </details>
     <p id="install-status" class="small muted" role="status"></p>
     <div id="meeting-calendar-panel"></div>
@@ -75,7 +75,7 @@
         <label>Attendee emails <input id="meeting-attendees" placeholder="Emails, separated by commas"></label>
         <p class="muted small">Records video, your microphone and computer sound. For Google Meet or Teams in a browser, share the meeting tab and tick <b>Also share tab audio</b>. For Zoom or Teams desktop, share your screen with system audio. Keep this window open until transcription finishes.</p>
         <p class="muted small">Meeting audio is sent securely to OpenAI for transcription and AI meeting notes. Organization sign-in is required. The video stays in this browser unless you choose Share video. When signed in, its title and date appear in your private Meetings portal.</p>
-        <p class="muted small">New meeting notes are automatically saved in Notion. Recaps go to internal calendar invitees, including nonattendees; external invitees are excluded. A manual meeting without an invitation sends a recap only to you.</p>
+        <p class="muted small">New meeting notes are automatically saved in Notion. Calendar invitees receive the summary, including anyone who missed the call. A manual meeting without an invitation sends a recap only to you.</p>
       </section>
       <div id="ordinary-settings">
       <div class="recorder-preview">
@@ -259,7 +259,7 @@
     <a id="meeting-notion-link" target="_blank" rel="noopener" hidden>Open notes in Notion</a>
     <div class="dialog-actions">
       <button id="meeting-retranscribe" type="button">Transcribe</button>
-      <button id="meeting-download-transcript" type="button">Download transcript</button>
+        <button id="meeting-download-transcript" type="button">Download transcript</button>
       <button id="meeting-send-notion" type="button">Send notes to Notion</button>
       <button id="meeting-notes-close" type="button">Close</button>
     </div>
@@ -325,7 +325,7 @@
 
   <div id="toast" class="toast" role="status" hidden></div>
   <footer class="foot muted small"><a href="/notetaker" class="muted">Notetaker AI meetings</a></footer>
-  <script type="module" src="./reel/install.js?v=20261204-notetaker-qa"></script>
-  <script type="module" src="./record.js?v=20261207-window-frame"></script>
+  <script type="module" src="./reel/install.js?v=20261207-windows-recovery"></script>
+  <script type="module" src="./record.js?v=20261208-personal-note-copy"></script>
 </body>
 </html>

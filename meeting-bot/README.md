@@ -76,6 +76,21 @@ Set the worker's `BOT_GOOGLE_AUTH_STATE_URI` to a private `gs://BUCKET/reel-bot-
 
 Run the temporary setup service with IAM authentication required, one instance, instance-based CPU and a 900-second timeout. Access its viewer through `gcloud run services proxy`. Sign in to the dedicated account in the normal Chrome window and quit Chrome to trigger collection. The setup process reopens the isolated profile via Playwright, verifies the expected account and exports only Google state to the private destination with a generation precondition. Delete the temporary setup service and config once the export is complete. Give its identity access only to the config object and the intended output object.
 
+## Compute Engine pilot queue
+
+Use the persistent Chrome profile above and install the worker and its dependencies on the dedicated VM. Run `python3 gce_queue.py` as a boot-started service under the same non-root Linux user that completed Chrome sign-in. Use one service with systemd `KillMode=mixed` and a stop timeout that allows audio upload and the final callback. The runner forwards termination to its active worker and waits for cleanup. Set the following in its private environment:
+
+- `BOT_GCE_PILOT_BUCKET` is the dedicated queue bucket. `BOT_BUCKET` is the API's private payload and artifact bucket.
+- For a scoped pilot, set `BOT_GCE_PILOT_OWNER_HASHES` to a comma-separated list of SHA-256 hashes of the authorized Firebase UIDs. For the organization deployment, set `BOT_GCE_TEAM_ENABLED=1` on both the API and worker. Restrict queue writes to the meeting API. The worker accepts valid owner hashes from that queue, and the API confirms each execution's eligibility and consent before entry.
+- `BOT_GCE_PILOT_HOST_LOCK` is an absolute path in a private, worker-owned directory. Acquire that file with `flock` when opening Chrome interactively, for the entire browser process lifetime.
+- `BOT_CALLBACK_ORIGIN`, `BOT_GOOGLE_CHROME_PROFILE_DIR`, and `BOT_GOOGLE_ACCOUNT_EMAIL` use the worker settings above. Leave `BOT_GOOGLE_AUTH_STATE_URI` unset.
+
+Use the VM's attached identity through Application Default Credentials. It needs queue object list, get and delete in the dedicated queue bucket. In the artifact bucket, scope read to the deployment's payloads and execution locks and scope create to execution locks and capture artifacts. The VM also needs HTTPS access to the meeting API and Google Meet.
+
+The API publishes a create-only `ready/<execution-uuid>.json` marker with `execution_id`, `owner_hash` and `entry_deadline`. One signed-in profile and one audio capture stack support one room at a time. The consumer starts the live marker with the earliest deadline. A waiting meeting that misses its deadline reports a failure without opening Chrome. The existing create-only GCS execution lock prevents restarts from requesting entry again. The worker checks current consent with the meeting API before opening Meet, before requesting entry, in the lobby and before confirming admission.
+
+Set `BOT_GCE_IDLE_SECONDS` to enable idle shutdown after that many seconds of successful empty queue polls. Enable the API's scheduled queue wake checks before turning this on so a marker published during VM shutdown can start the host again. Grant the worker OS user passwordless sudo only for `/usr/bin/systemctl poweroff --no-block`. A busy or inaccessible queue and an interactive Chrome session suspend the idle countdown. Set a VM run-duration cap to bound cost if worker startup fails.
+
 ## Local tests
 
 ```sh

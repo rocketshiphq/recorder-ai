@@ -1,0 +1,475 @@
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from google.cloud import storage
+
+import calendar_runtime as runtime
+from app import create_app
+from test_app import FakeStore
+
+
+@pytest.fixture
+def pilot(monkeypatch):
+    owner = "owner@example.com"
+    instance = "projects/pilot-synthetic/zones/us-central1-a/instances/meet-pilot"
+    monkeypatch.setenv("BOT_GCE_PILOT_OWNER_EMAILS", owner)
+    monkeypatch.delenv("BOT_GCE_TEAM_ENABLED", raising=False)
+    monkeypatch.delenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", raising=False)
+    monkeypatch.setenv("BOT_GCE_PILOT_EVENT_IDS", "test-meet,second-test-meet")
+    monkeypatch.setenv("BOT_GCE_PILOT_INSTANCE", instance)
+    monkeypatch.setenv("BOT_GCE_PILOT_BUCKET", "private-queue")
+    monkeypatch.setenv("BOT_BUCKET", "private-payload")
+    monkeypatch.setenv("BOT_JOB_NAME", "projects/pilot-synthetic/locations/us-central1/jobs/old")
+    monkeypatch.setenv("MEETING_SERVICE_URL", "https://meetings.example")
+    monkeypatch.setenv("MEETING_CLOUD_PROVIDERS", "google_meet,teams")
+    current = datetime.now(UTC)
+    store = FakeStore()
+    event = {"id": "test-meet", "title": "Synthetic", "start": current.isoformat(),
+             "end": (current + timedelta(minutes=10)).isoformat(),
+             "calendar_id": "primary", "join_url": "https://meet.google.com/abc-defg-hij",
+             "ical_uid": "qa", "organizer_email": owner, "participant_roster": [owner, "other@example.com"],
+             "attendees": [owner], "attempted": True, "status": "dispatching",
+             "automatic_approval_scope": "qa-scope"}
+    config = {"enabled": True, "calendar_ids": ["primary"], "scope_revision": "qa-scope", "consent_mode": "approved"}
+
+    def save(who, uid, occurrence):
+        key = "calendar/" + runtime.digest(who)
+        store.cas(key, {"identity": {"owner_uid": uid}, "config": config,
+                        "events": {occurrence["id"]: occurrence}}, 0)
+        return key
+
+    key = save(owner, "synthetic-uid", event)
+    calls = []
+    claimed = set()
+
+    class Bucket:
+        def __init__(self, bucket):
+            self.bucket = bucket
+
+        def blob(self, path):
+            def write(body, *, if_generation_match, **kwargs):
+                assert if_generation_match == 0
+                calls.append((self.bucket, path, json.loads(body)))
+            return SimpleNamespace(upload_from_string=write, exists=lambda **kwargs: path in claimed)
+
+        def list_blobs(self, *, prefix, start_offset, max_results, **kwargs):
+            names = sorted(name for bucket, name, *_ in calls
+                           if bucket == self.bucket and name.startswith(prefix) and name >= start_offset)
+            return [SimpleNamespace(name=name) for name in names[:max_results]]
+
+    class Session:
+        status = "TERMINATED"
+        start_code = 200
+        statuses = {}
+
+        def get(self, url, **kwargs):
+            calls.append(("get", url))
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": self.statuses.get(url, self.status)})
+
+        def post(self, url, **kwargs):
+            calls.append(("post", url, kwargs))
+            def raise_for_status():
+                if self.start_code >= 400:
+                    raise RuntimeError("start denied")
+            return SimpleNamespace(status_code=self.start_code, raise_for_status=raise_for_status,
+                                   json=lambda: {"name": "operations/legacy-test"})
+
+    session = Session()
+    monkeypatch.setattr(runtime, "cloud_session", lambda: session)
+    monkeypatch.setattr(storage, "Client", lambda: SimpleNamespace(bucket=Bucket))
+    return SimpleNamespace(owner=owner, instance=instance, key=key, event=event, store=store, calls=calls, claimed=claimed,
+                           session=session, save=save, dispatch=runtime.BotDispatcher(store))
+
+
+@pytest.mark.parametrize("start_code", [200, 409, 503])
+def test_pilot_targets_only_configured_host_and_writes_metadata_marker(pilot, start_code):
+    pilot.session.start_code = start_code
+    assert pilot.dispatch(pilot.owner, pilot.event)["status"] == "requesting_entry"
+    (payload_bucket, path, payload), get, start, (queue, marker, data) = pilot.calls
+    execution = payload["execution_id"]
+    assert payload_bucket == "private-payload"
+    assert path == payload["output_prefix"] + "payload.json"
+    assert payload["gce_pilot"] is True
+    assert get == ("get", "https://compute.googleapis.com/compute/v1/" + pilot.instance)
+    assert start[1] == get[1] + "/start"
+    assert start[2] == {"params": {"requestId": execution}, "timeout": 8}
+    assert (queue, marker) == ("private-queue", "ready/" + execution + ".json")
+    assert data == {"execution_id": execution, "owner_hash": runtime.digest(payload["owner_id"]),
+                    "entry_deadline": pilot.event["end"]}
+
+
+def test_definitive_start_denial_leaves_no_ready_marker(pilot):
+    pilot.session.start_code = 403
+    with pytest.raises(RuntimeError, match="start denied"):
+        pilot.dispatch(pilot.owner, pilot.event)
+    assert [call[0] for call in pilot.calls] == ["private-payload", "get", "post"]
+
+
+@pytest.mark.parametrize(("owner", "provider", "expected"), [
+    ("owner@example.com", "meet", True),
+    ("owner@example.com", "teams", False),
+    ("other@example.com", "meet", False),
+])
+def test_pilot_selection_requires_both_exact_owner_and_meet(pilot, owner, provider, expected):
+    assert bool(runtime.gce_pilot_target(owner, provider, pilot.event["id"])) is expected
+
+
+def test_pilot_and_legacy_owner_share_one_occurrence_claim(pilot):
+    other = "other@example.com"
+    follower = dict(pilot.event, id="follower-test", attendees=[other])
+    pilot.save(other, "follower-uid", follower)
+    pilot.session.status = "RUNNING"
+    pilot.dispatch(pilot.owner, pilot.event)
+    pilot.dispatch(other, follower)
+    assert [call[0] for call in pilot.calls] == ["private-payload", "get", "private-queue"]
+
+
+@pytest.mark.parametrize("revoke", ["none", "automatic", "calendar", "scope", "target", "event_allowlist", "terminal", "expiry"])
+def test_worker_entry_requires_current_execution_and_consent(pilot, monkeypatch, revoke):
+    pilot.session.status = "RUNNING"
+    pilot.dispatch(pilot.owner, pilot.event)
+    payload = pilot.calls[0][2]
+    execution = payload["execution_id"]
+    record_key = "executions/" + execution
+
+    state, generation = pilot.store.load(pilot.key)
+    if revoke == "automatic":
+        state["config"]["consent_mode"] = "ask"
+    if revoke == "calendar":
+        state["config"]["calendar_ids"] = []
+    if revoke == "scope":
+        state["config"]["scope_revision"] = "new-scope"
+    if revoke == "terminal":
+        state["events"][pilot.event["id"]]["status"] = "cancelled"
+    pilot.store.cas(pilot.key, state, generation)
+    if revoke == "expiry":
+        record, generation = pilot.store.load(record_key)
+        record["entry_deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        pilot.store.cas(record_key, record, generation)
+    if revoke == "target":
+        monkeypatch.setenv("BOT_GCE_PILOT_INSTANCE", pilot.instance + "-new")
+
+    if revoke == "event_allowlist":
+        monkeypatch.setenv("BOT_GCE_PILOT_EVENT_IDS", "another-synthetic-event")
+
+    client = create_app(store=pilot.store).test_client()
+    path = "/internal/bot/authorize-entry"
+    body = {"execution_id": execution, "owner_id": payload["owner_id"]}
+    headers = {"Authorization": "Bearer " + payload["callback_token"]}
+    if revoke == "terminal":
+        # A late worker callback cannot reopen a cancelled invitation.
+        report = client.post("/internal/bot/status", json={**body, "status": "requesting_entry", "sequence": 1},
+                             headers=headers)
+        assert report.status_code == 200
+        assert pilot.store.load(pilot.key)[0]["events"][pilot.event["id"]]["status"] == "cancelled"
+    assert client.post(path, json=body, headers={"Authorization": "Bearer wrong-token"}).status_code == 403
+    assert client.post(path, json=body, headers=headers).status_code == (204 if revoke == "none" else 403)
+
+
+def test_revoking_approval_during_host_start_suppresses_marker(pilot):
+    start = pilot.session.post
+
+    def revoke_during_start(*args, **kwargs):
+        response = start(*args, **kwargs)
+        state, generation = pilot.store.load(pilot.key)
+        state["config"]["consent_mode"] = "ask"
+        pilot.store.cas(pilot.key, state, generation)
+        return response
+
+    pilot.session.post = revoke_during_start
+    with pytest.raises(runtime.CalendarMeetingError, match="approval was revoked"):
+        pilot.dispatch(pilot.owner, pilot.event)
+    assert [call[0] for call in pilot.calls] == ["private-payload", "get", "post"]
+
+
+def test_unlisted_meet_owner_starts_the_legacy_cloud_run_job(pilot):
+    owner = "other@example.com"
+    event = dict(pilot.event, id="legacy", organizer_email=owner, attendees=[owner])
+    pilot.save(owner, "legacy-uid", event)
+    pilot.dispatch(owner, event)
+    assert [call[0] for call in pilot.calls] == ["private-payload", "post"]
+    assert "gce_pilot" not in pilot.calls[0][2]
+    assert pilot.calls[1][1].endswith("/jobs/old:run")
+
+
+
+def test_unlisted_same_owner_occurrence_starts_legacy_cloud_run_job(pilot):
+    event = dict(pilot.event, id="ordinary-team-occurrence")
+    state, generation = pilot.store.load(pilot.key)
+    state["events"][event["id"]] = event
+    pilot.store.cas(pilot.key, state, generation)
+    pilot.dispatch(pilot.owner, event)
+    assert [call[0] for call in pilot.calls] == ["private-payload", "post"]
+    assert pilot.calls[1][1].endswith("/jobs/old:run")
+
+
+@pytest.fixture
+def team(monkeypatch, pilot):
+    monkeypatch.setenv("BOT_GCE_TEAM_ENABLED", "1")
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
+    monkeypatch.setenv("REEL_MEETING_ALLOWED_DOMAIN", "example.com")
+    monkeypatch.delenv("REEL_ACCOUNT_ACCESS", raising=False)
+    owner = "another@example.com"
+    event = dict(pilot.event, id="ordinary-team-occurrence", organizer_email=owner, attendees=[owner])
+    key = pilot.save(owner, "another-uid", event)
+    return SimpleNamespace(**{**vars(pilot), "owner": owner, "event": event, "key": key})
+
+
+@pytest.mark.parametrize(("owner", "provider", "calendar_backed", "public", "domain_enabled", "expected"), [
+    ("owner@example.com", "meet", True, False, True, True),
+    ("owner@sub.example.com", "meet", True, False, True, False),
+    ("owner@external.example", "meet", True, False, True, False),
+    ("owner@example.com", "meet", False, False, True, False),
+    ("owner@example.com", "teams", True, False, True, False),
+    ("owner@example.com", "meet", True, True, True, False),
+    ("owner@example.com", "meet", True, False, False, False),
+])
+def test_team_routing_stays_within_org_meet_calendar(team, monkeypatch, owner, provider,
+                                                       calendar_backed, public, domain_enabled, expected):
+    if public:
+        monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    if not domain_enabled:
+        monkeypatch.delenv("REEL_MEETING_ALLOWED_DOMAIN")
+    assert bool(runtime.gce_team_target(owner, provider, calendar_backed)) is expected
+
+
+def test_team_queues_ordinary_occurrence_before_start_and_rechecks_at_entry(team, monkeypatch):
+    assert team.dispatch(team.owner, team.event)["status"] == "requesting_entry"
+    (_, _, payload), (queue, path, marker), get, start = team.calls
+    execution = payload["execution_id"]
+    assert (queue, path, marker["owner_hash"]) == ("private-queue", "ready/" + execution + ".json",
+                                                   runtime.digest("another-uid"))
+    assert get[0] == "get" and start[0] == "post"
+    assert team.store.load("executions/" + execution)[0]["gce_team"] is True
+    client = create_app(store=team.store).test_client()
+
+    def authorize():
+        return client.post("/internal/bot/authorize-entry",
+                           json={"execution_id": execution, "owner_id": payload["owner_id"]},
+                           headers={"Authorization": "Bearer " + payload["callback_token"]})
+
+    assert authorize().status_code == 204
+    monkeypatch.delenv("BOT_GCE_TEAM_ENABLED")
+    assert authorize().status_code == 403
+
+
+def test_team_routing_preserves_provider_owner_allowlist(team, monkeypatch):
+    monkeypatch.setenv("MEETING_GOOGLE_CLOUD_OWNER_EMAILS", "owner@example.com")
+    with pytest.raises(runtime.CalendarMeetingError, match="Open Reel"):
+        team.dispatch(team.owner, team.event)
+    assert team.calls == []
+
+
+def test_team_routing_requires_unrevoked_standing_consent(team):
+    state, generation = team.store.load(team.key)
+    state["config"]["consent_mode"] = "ask"
+    team.store.cas(team.key, state, generation)
+    with pytest.raises(runtime.CalendarMeetingError, match="approved calendar occurrence"):
+        team.dispatch(team.owner, team.event)
+    assert team.calls == []
+
+
+def test_teams_keeps_legacy_job_on_team_rollout(team):
+    changed = "https://teams.microsoft.com/meet/12345678901"
+    state, generation = team.store.load(team.key)
+    state["events"][team.event["id"]]["join_url"] = changed
+    team.store.cas(team.key, state, generation)
+    team.dispatch(team.owner, {**team.event, "join_url": changed})
+    assert [call[0] for call in team.calls] == ["private-payload", "post"]
+    assert team.calls[1][1].endswith("/jobs/old:run")
+
+
+def test_team_reconciliation_wakes_host_after_stopping_race(team, monkeypatch):
+    from google.oauth2 import id_token
+
+    account = "scheduler@example.iam.gserviceaccount.com"
+    monkeypatch.setenv("INTERNAL_SERVICE_ACCOUNT", account)
+    monkeypatch.setattr(id_token, "verify_oauth2_token",
+                        lambda *args, **kwargs: {"email": account, "email_verified": True})
+    monkeypatch.setattr(runtime, "reconcile_processing", lambda *args: (0, 0))
+    team.store.prefix = ""
+    team.store.bucket = SimpleNamespace(list_blobs=lambda **kwargs: [])
+    client = create_app(store=team.store).test_client()
+
+    def sync():
+        return client.post("/internal/calendar/sync", json={}, headers={"Authorization": "Bearer internal"})
+
+    team.session.status = "STOPPING"
+    team.dispatch(team.owner, team.event)
+    assert [call[0] for call in team.calls] == ["private-payload", "private-queue", "get"]
+    assert sync().status_code == 200
+    assert team.calls[-1][0] == "get"
+    team.session.status = "TERMINATED"
+    assert sync().status_code == 200
+    assert team.calls[-1][0] == "post"
+    assert team.calls[-1][2]["params"]["requestId"] != team.calls[0][2]["execution_id"]
+    assert [call[0] for call in team.calls].count("private-queue") == 1
+
+
+def test_team_start_error_leaves_marker_for_reconciliation(team):
+    team.session.start_code = 403
+    assert team.dispatch(team.owner, team.event)["status"] == "requesting_entry"
+    assert [call[0] for call in team.calls] == ["private-payload", "private-queue", "get", "post"]
+    team.session.start_code = 200
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(team.store))
+    assert [call[0] for call in team.calls][-2:] == ["get", "post"]
+
+
+@pytest.mark.parametrize("change", ["revoked", "claimed", "cancelled", "expired"])
+def test_team_reconciliation_wakes_only_for_live_unclaimed_work(team, change):
+    team.session.status = "RUNNING"
+    team.dispatch(team.owner, team.event)
+    team.session.status = "TERMINATED"
+    payload = team.calls[0][2]
+    key = "executions/" + payload["execution_id"]
+    if change in {"revoked", "cancelled"}:
+        state, generation = team.store.load(team.key)
+        if change == "revoked":
+            state["config"]["enabled"] = False
+        else:
+            state["events"][team.event["id"]]["status"] = "cancelled"
+        team.store.cas(team.key, state, generation)
+    elif change == "claimed":
+        team.claimed.add(payload["output_prefix"] + "execution.lock")
+    else:
+        record, generation = team.store.load(key)
+        record["entry_deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        team.store.cas(key, record, generation)
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(team.store))
+    assert [call[0] for call in team.calls] == ["private-payload", "private-queue", "get"]
+    record, _ = team.store.load(key)
+    if change == "expired":
+        assert record["status"] == "failed"
+        assert record["failure_code"] == "meet_worker_queue_expired"
+        assert team.store.load(team.key)[0]["events"][team.event["id"]]["status"] == "failed"
+    else:
+        assert record["status"] == "requesting_entry"
+
+
+@pytest.fixture
+def overflow(team, monkeypatch):
+    base = "https://compute.googleapis.com/compute/v1/"
+    secondary = team.instance + "-overflow"
+    monkeypatch.setenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", secondary)
+    team.session.statuses = {base + team.instance: "RUNNING", base + secondary: "TERMINATED"}
+    team.dispatch(team.owner, team.event)
+    primary = team.calls[0][2]
+    client = create_app(store=team.store).test_client()
+
+    def request(path, payload, **body):
+        return client.post(path, json={"execution_id": payload["execution_id"], "owner_id": payload["owner_id"], **body},
+                           headers={"Authorization": "Bearer " + payload["callback_token"]})
+
+    def track_primary(*, authorize=True):
+        team.claimed.add(primary["output_prefix"] + "execution.lock")
+        # A peer can remove the queue marker after seeing this immutable claim.
+        team.calls[:] = [call for call in team.calls if call[0] != "private-queue"]
+        if authorize:
+            assert request("/internal/bot/authorize-entry", primary).status_code == 204
+        assert request("/internal/bot/status", primary, status="recording", sequence=1).status_code == 200
+
+    def queue_second(*, shared=False, same_room=False, aged=True):
+        owner = "shared@example.com" if shared else "second@example.com"
+        event = dict(team.event, id="second-event", attendees=[owner],
+                     join_url=(team.event["join_url"] if shared or same_room else "https://meet.google.com/xyz-abcd-efg"))
+        if not shared:
+            event["ical_uid"] = "distinct"
+        key = team.save(owner, "second-uid", event)
+        team.dispatch(owner, event)
+        if shared:
+            return None, key
+        payload = [call[2] for call in team.calls if call[:1] == ("private-payload",)][-1]
+        if aged:
+            record_key = "executions/" + payload["execution_id"]
+            record, generation = team.store.load(record_key)
+            record["created_at"] = (datetime.now(UTC) - runtime.GCE_OVERFLOW_GRACE - timedelta(seconds=1)).isoformat()
+            team.store.cas(record_key, record, generation)
+        return payload, key
+
+    return SimpleNamespace(**vars(team), primary=primary, request=request, track_primary=track_primary,
+                           queue_second=queue_second, secondary_url=base + secondary)
+
+
+@pytest.mark.parametrize("authorize", [True, False])
+def test_overflow_wakes_for_distinct_waiting_room_after_primary_marker_is_removed(overflow, authorize):
+    overflow.track_primary(authorize=authorize)
+    waiting, _ = overflow.queue_second()
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert [call[1] for call in overflow.calls if call[0] == "post"] == [overflow.secondary_url + "/start"]
+    assert len([call for call in overflow.calls if call[0] == "private-queue"]) == 1
+    data = {"status": "failed", "sequence": 1, "detail": "denied"}
+    assert overflow.request("/internal/bot/status", waiting, **data).status_code == 200
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert [call[1] for call in overflow.calls if call[0] == "post"] == [overflow.secondary_url + "/start"]
+
+
+@pytest.mark.parametrize("reason", ["single", "shared", "same_room", "young", "revoked", "cancelled",
+                                    "claimed", "primary_cold", "unconfigured", "same_host", "foreign_host", "denied"])
+def test_overflow_never_starts_without_distinct_waiting_and_active_work(overflow, monkeypatch, reason):
+    if reason == "single":
+        key = "executions/" + overflow.primary["execution_id"]
+        record, generation = overflow.store.load(key)
+        record["created_at"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+        overflow.store.cas(key, record, generation)
+    else:
+        overflow.track_primary()
+    if reason == "shared":
+        overflow.queue_second(shared=True)
+    elif reason != "single":
+        waiting, key = overflow.queue_second(same_room=reason == "same_room", aged=reason != "young")
+        if reason in {"revoked", "cancelled"}:
+            state, generation = overflow.store.load(key)
+            if reason == "revoked":
+                state["config"]["consent_mode"] = "ask"
+            else:
+                state["events"]["second-event"]["status"] = "cancelled"
+            overflow.store.cas(key, state, generation)
+        if reason == "claimed":
+            overflow.claimed.add(waiting["output_prefix"] + "execution.lock")
+        if reason == "primary_cold":
+            overflow.session.statuses.pop("https://compute.googleapis.com/compute/v1/" + overflow.instance)
+        if reason == "unconfigured":
+            monkeypatch.delenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE")
+        if reason == "same_host":
+            monkeypatch.setenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", overflow.instance)
+        if reason == "foreign_host":
+            monkeypatch.setenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", overflow.instance.replace("pilot-synthetic", "other") + "-secondary")
+        if reason == "denied":
+            assert overflow.request("/internal/bot/status", waiting, status="failed", sequence=1, detail="denied").status_code == 200
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert all(call[1] != overflow.secondary_url + "/start" for call in overflow.calls if call[0] == "post")
+
+
+def test_overflow_does_not_wake_after_busy_recording_finishes(overflow):
+    overflow.track_primary()
+    overflow.queue_second()
+    assert overflow.request("/internal/bot/status", overflow.primary, status="failed",
+                            sequence=2, detail="execution_stopped").status_code == 200
+    assert overflow.store.load(runtime.GCE_ACTIVE_KEY)[0] == {}
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert not [call for call in overflow.calls if call[0] == "post"]
+
+
+def test_queue_reconciliation_warning_excludes_error_details(team, monkeypatch, caplog):
+    from google.oauth2 import id_token
+    from requests import HTTPError
+
+    account = "scheduler@example.iam.gserviceaccount.com"
+    monkeypatch.setenv("INTERNAL_SERVICE_ACCOUNT", account)
+    monkeypatch.setattr(id_token, "verify_oauth2_token",
+                        lambda *args, **kwargs: {"email": account, "email_verified": True})
+    monkeypatch.setattr(runtime, "reconcile_processing", lambda *args: (0, 0))
+    team.store.prefix = ""
+    team.store.bucket = SimpleNamespace(list_blobs=lambda **kwargs: [])
+
+    def deny_queue_listing(_store):
+        raise HTTPError("private diagnostic detail", response=SimpleNamespace(status_code=403))
+
+    monkeypatch.setattr(runtime, "reconcile_gce_team_queue", deny_queue_listing)
+    response = create_app(store=team.store).test_client().post(
+        "/internal/calendar/sync", json={}, headers={"Authorization": "Bearer internal"})
+    assert response.status_code == 200
+    assert "HTTPError, HTTP 403" in caplog.text
+    assert "private diagnostic detail" not in caplog.text

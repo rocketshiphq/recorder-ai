@@ -22,9 +22,11 @@ export async function deliverMeeting(options) {
   const result = await request(options, '/delivery/complete', options.payload);
   let safeURL = false;
   try { const url = new URL(result.url); safeURL = url.protocol === 'https:' && ['www.notion.so','notion.so','app.notion.com'].includes(url.hostname); } catch {}
-  if (result.verified !== true || result.email_status !== 'confirmed' || !safeURL || !result.page_id ||
+  const privateNote = result.route === "reel" && result.url === "" && result.page_id === ""
+    && /^https:\/\/[^\s#]+#meetings\/reel_[a-f0-9]{64}$/.test(result.notes_url);
+  if (result.verified !== true || result.email_status !== 'confirmed' || (!privateNote && (!safeURL || !result.page_id)) ||
       !Array.isArray(result.recipients) || result.recipients.some(email => !internalEmail(email, options.allowedEmailDomain))) {
-    throw new Error('Meeting delivery did not return verified Notion and recap receipts.');
+    throw new Error('Meeting delivery did not return a verified recap receipt.');
   }
   return result;
 }

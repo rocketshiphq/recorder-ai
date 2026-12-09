@@ -300,6 +300,71 @@ def test_calendar_sync_reaches_every_connected_owner_and_wraps(setup, monkeypatc
     assert attempts == [failing, *healthy[:23]]
 
 
+@pytest.mark.parametrize("stage", ["update", "wrap"])
+@pytest.mark.parametrize("failure", ["throttle", "ambiguous", "competing", "forbidden", "persistent"])
+def test_calendar_cursor_handles_retry_and_competing_writes(setup, monkeypatch, caplog, stage, failure):
+    import calendar_runtime as runtime
+    from google.api_core.exceptions import Forbidden, PreconditionFailed, ServiceUnavailable, TooManyRequests
+    from google.oauth2 import id_token
+    from requests.exceptions import ReadTimeout
+
+    client, store, claims, _, _ = setup
+    monkeypatch.setenv("INTERNAL_SERVICE_ACCOUNT", "scheduler@example.iam.gserviceaccount.com")
+    monkeypatch.setenv("MEETING_SERVICE_URL", "https://meeting-service.example.com")
+    monkeypatch.setattr(id_token, "verify_oauth2_token", lambda *args, **kwargs: {
+        "email": "scheduler@example.iam.gserviceaccount.com", "email_verified": True,
+    })
+    monkeypatch.setattr(runtime, "reconcile_processing", lambda *args: (0, 0))
+    monkeypatch.setattr(runtime.time, "sleep", lambda _seconds: None)
+    store.prefix = ""
+    owner_key = "calendar/" + runtime.digest(claims["email"])
+    store.bucket = SimpleNamespace(list_blobs=lambda **kwargs: [SimpleNamespace(name=owner_key + ".json")])
+    store.cas(owner_key, {"identity": {"owner_email": claims["email"], "owner_uid": claims["sub"]},
+                          "config": {"enabled": True, "calendar_ids": ["primary"], "consent_mode": "ask"}}, 0)
+    cursor_key = "calendar-sweep/cursor"
+    original = store.cas
+    attempts = []
+    peer_cursor = {"after": "calendar/peer.json", "write_id": "peer"}
+
+    def faulting_cas(key, value, generation, **options):
+        if key != cursor_key or bool(value["after"]) != (stage == "update"):
+            return original(key, value, generation, **options)
+        attempts.append((value, generation))
+        if failure == "forbidden":
+            raise Forbidden("private object diagnostic")
+        if failure == "persistent":
+            raise ServiceUnavailable("private object diagnostic")
+        if len(attempts) == 1 and failure == "throttle":
+            raise TooManyRequests("private object diagnostic")
+        if len(attempts) == 1 and failure == "ambiguous":
+            original(key, value, generation, **options)
+            raise ReadTimeout("private object diagnostic")
+        if failure == "competing":
+            original(key, peer_cursor, generation, **options)
+        if store.load(key)[1] != generation:
+            raise PreconditionFailed("private object diagnostic")
+        return original(key, value, generation, **options)
+
+    monkeypatch.setattr(store, "cas", faulting_cas)
+    response = post(client, "/internal/calendar/sync", {})
+    assert "private object diagnostic" not in caplog.text
+    if failure in {"forbidden", "persistent"}:
+        assert response.status_code == 503
+        expected = "Forbidden, HTTP 403" if failure == "forbidden" else "ServiceUnavailable, HTTP 503"
+        assert f"Calendar sync cursor {stage} could not be confirmed ({expected})" in caplog.text
+        assert len(attempts) == (1 if failure == "forbidden" else 2)
+        assert (store.load(cursor_key)[0] or {}).get("after") == (owner_key + ".json" if stage == "wrap" else None)
+    else:
+        assert response.status_code == 200
+        if failure == "competing":
+            assert store.load(cursor_key)[0] == peer_cursor
+            assert response.json["synced"] == (1 if stage == "wrap" else 0)
+        else:
+            assert response.json["synced"] == 1
+            assert attempts[0] == attempts[1]
+            assert store.load(cursor_key)[0]["after"] == ""
+
+
 def test_execution_callback_checks_token_owner_sequence_and_terminal_state(setup):
     client, store, claims, _, _ = setup
     execution, token = str(uuid.uuid4()), "x" * 64
@@ -1212,7 +1277,7 @@ def test_shared_capture_follower_sees_status_without_leader_private_receipts(set
     response = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"})
     public = response.json["events"][0]
     assert public["status"] == "recording" and public["notion_status"] == "delivered"
-    assert public["detail"] == "Meeting is being recorded for this invitation. Notes appear in Mission Control."
+    assert public["detail"] == "Meeting is being recorded for this invitation. Notes appear in the meeting library."
     assert all(field not in public for field in ["notion_url", "video_available", "transcript_available", "shared_claim", "execution_id"])
     path = "/calendar/meetings/" + events[owners[1]]
     assert client.get(path + "/artifacts/video", headers={"Authorization": "Bearer firebase"}).status_code == 400
@@ -1252,6 +1317,16 @@ def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(set
     leader = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"}).json["events"][0]
     assert leader["status"] == "failed" and leader.get("failure_category") == category
     assert "detail" not in leader
+    desktop = client.get("/calendar/desktop", headers={"Authorization": "Bearer firebase"}).json
+    item = next(item for item in desktop["cloud_events"] if item["id"] == leader["id"])
+    assert item.get("failure_category") == category
+    if category:
+        assert item["failed_at"] == failed["failed_at"]
+    continuation = "/calendar/desktop/" + leader["id"] + "/continue"
+    attempt = {"action": "begin", "claim_id": str(uuid.uuid4()), "participant_consent_attested": True}
+    assert post(client, continuation, attempt).status_code == (200 if category in {"lobby_denied", "lobby_timeout"} else 409)
+    if category in {"lobby_denied", "lobby_timeout"}:
+        assert post(client, continuation, {**attempt, "action":"release", "stop_reason":"user_stopped"}).status_code == 200
     select(owners[1])
     follower = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"}).json["events"][0]
     assert follower["status"] == "failed"
@@ -1364,7 +1439,7 @@ def test_shared_capture_claim_committed_before_timeout_still_launches_once(setup
     ("completed", "no_speech", "no_speech", "No meeting speech was captured for this invitation."),
     ("completed", "review_required", "review_required", "Meeting notes for this invitation require review."),
     ("completed", "transcript_too_long", "transcript_too_long", "Meeting transcript for this invitation exceeds the summary limit."),
-    ("completed", "delivered", "delivered", "Meeting notes for this invitation are available in Mission Control."),
+    ("completed", "delivered", "delivered", "Meeting notes for this invitation are available in the meeting library."),
 ])
 def test_shared_capture_follower_detail_matches_capture_and_notes_state(setup, monkeypatch, status, processing, notion, detail):
     owners, _, select, dispatch, _ = shared_calendar(setup, monkeypatch)
@@ -1919,3 +1994,67 @@ def test_join_link_is_given_only_to_the_owner_one_meeting_at_a_time(setup):
     state["events"][event_id]["status"] = "cancelled"
     store.cas(key, state, generation)
     assert client.get(f"/calendar/meetings/{event_id}/join", headers={"Authorization": "Bearer firebase"}).status_code == 404
+
+
+def test_saved_desktop_occurrence_remains_visible_with_allowlisted_stop_reason(setup, monkeypatch):
+    monkeypatch.setenv("MEETING_CAPTURE_PROVIDER", "desktop")
+    client, _, _, _, _ = setup
+    event = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]
+    route = f"/calendar/desktop/{event['id']}/state"
+    body = {"state": "completed", "recording_enabled_by_user": True}
+    assert post(client, route, {**body, "stop_reason": "a private URL"}).status_code == 400
+    assert post(client, route, {**body, "state": "joined", "stop_reason": "source_lost"}).status_code == 400
+    assert post(client, route, {**body, "stop_reason": "source_lost"}).status_code == 200
+    assert post(client, route, body).status_code == 200  # legacy replay preserves reason
+    assert post(client, route, {**body, "state": "recording"}).status_code == 409
+    restored = client.get("/calendar/desktop?local_entry=1", headers={"Authorization": "Bearer firebase"}).json["events"][0]
+    assert restored["id"] == event["id"] and restored["status"] == "completed"
+    assert restored["capture_provider"] == "desktop" and restored["stop_reason"] == "source_lost"
+    assert restored["meeting_platform"] == "google_meet"
+    assert restored["room_key"] == hashlib.sha256((event["id"] + "\0meet.google.com/abc-defg-hij").encode()).hexdigest()
+
+
+def test_explicit_same_note_continuation_deduplicates_and_preserves_terminal_receipt(setup, monkeypatch):
+    monkeypatch.setenv("MEETING_CAPTURE_PROVIDER", "desktop")
+    client, _, _, calls, _ = setup
+    event = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]
+    base = "/calendar/desktop/" + event["id"]
+    first = {"claim_id": str(uuid.uuid4()), "action": "begin", "participant_consent_attested": True}
+    second = {**first, "claim_id": str(uuid.uuid4())}
+    def send(data):
+        return post(client, base + "/continue", data)
+    assert send(first).status_code == 409
+    assert post(client, base + "/state", {"state":"completed", "recording_enabled_by_user":True, "stop_reason":"source_lost"}).status_code == 200
+    assert send({**first, "participant_consent_attested": False}).status_code == 400
+    assert send(first).json == send(first).json == {"status":"begun"}
+    assert send(second).status_code == 409
+    aborted = {**first, "claim_id": str(uuid.uuid4())}
+    assert send({**aborted, "action":"release"}).json == {"status":"released"}
+    assert send(aborted).status_code == 409
+    end = {**first, "action":"release", "stop_reason":"user_stopped"}
+    assert send(end).json == {"status":"released"}
+    assert send(first).status_code == 409
+    assert send(second).json == {"status":"begun"}
+    assert send(end).json == {"status":"released"}  # delayed delivery cannot release second's claim
+    record = client.get("/calendar/settings", headers={"Authorization":"Bearer firebase"}).json["events"][0]
+    assert record["continuation_status"] == "begun" and record["status"] == "completed" and record["stop_reason"] == "source_lost"
+    assert first["claim_id"] not in str(record) and not calls
+
+
+def test_saved_desktop_recording_can_finish_after_calendar_end(setup, monkeypatch):
+    monkeypatch.setenv("MEETING_CAPTURE_PROVIDER", "desktop")
+    client, store, claims, _, _ = setup
+    event_id = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]["id"]
+    path = "/calendar/desktop/" + event_id + "/state"
+    def report(status):
+        return post(client, path, {"state": status, "recording_enabled_by_user": True})
+
+    key = "calendar/" + hashlib.sha256(claims["email"].encode()).hexdigest()
+    assert report("recording").status_code == 200
+    state, generation = store.load(key)
+    state["events"][event_id]["end"] = "2020-01-01T00:00:00Z"
+    store.cas(key, state, generation)
+    assert report("completed").status_code == 200
+    assert report("completed").status_code == 200
+    assert report("recording").status_code == 400
+    assert report("failed").status_code != 200

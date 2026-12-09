@@ -27,7 +27,7 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
   const preload = fileURLToPath(new URL('../capture/preload.cjs', import.meta.url));
   const captures = new Map(), handles = new WeakMap();
   let current = null;
-  const terminal = capture => ['failed', 'completed'].includes(capture.phase);
+  const terminal = capture => ['failed', 'completed', 'discarded'].includes(capture.phase);
   function destroy(capture) {
     if (capture.window && !capture.window.isDestroyed()) capture.window.destroy();
   }
@@ -47,7 +47,7 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     clear(capture); destroy(capture);
     capture.cleanup = Promise.resolve(capture.writer?.abort()).catch(() => {});
     capture.started.reject(error); capture.done.reject(error); capture.failed.reject(error);
-    if (capture.returned) { try { onFailure(error); } catch { /* composition listener isolation */ } }
+    if (capture.returned) { try { onFailure(error,{ownerUserID:capture.ownerUserID,manual:capture.manual}); } catch { /* composition listener isolation */ } }
   }
   function authenticate(event, message) {
     const capture = captures.get(message?.token), contents = capture?.window?.webContents;
@@ -120,7 +120,7 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
         if (capture.phase === 'starting') fail(capture, Error('The recording source ended before capture started.'));
         else if (capture.phase === 'recording' && !capture.sourceEndRequested) {
           capture.sourceEndRequested = true;
-          try { Promise.resolve(onSourceEnded()).catch(error => fail(capture, error)); }
+      try { Promise.resolve(onSourceEnded({ownerUserID:capture.ownerUserID,manual:capture.manual})).catch(error => fail(capture, error)); }
           catch (error) { fail(capture, error); }
         }
       } else if (message.type === 'failed') {
@@ -192,10 +192,23 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     } catch (error) { capture.writer.failAudio?.(); throw error; }
   });
   async function initialize(capture, args) {
-    const title = args.manual === true ? args.title : (args.meeting.title || 'Meeting');
+    const manualOnly=args.meeting?.manual===true;
+    const title = manualOnly ? args.title : (args.meeting.title || 'Meeting');
+    const calendar = args.meeting.calendar ?? null;
+    const privateLocalOnly = store.getSettings?.(args.ownerUserID)?.localTranscription === true
+      || (args.attendeeCopyAllowed === false && !calendar);
+    const retryAt = Date.parse(args.meeting.end);
+    const attendeeCopy = !manualOnly && args.attendeeCopyAllowed !== false && args.meeting.platform === 'google_meet'
+      && calendar?.calendar_id && calendar?.event_id && Number.isFinite(retryAt)
+      && !privateLocalOnly
+      ? {calendar, retryAt, status:'pending'} : null;
     const writer = await store.begin({ ownerUserID: args.ownerUserID, title,
-      createdAt: new Date().toISOString(), meeting: args.manual === true ? { manual: true }
-        : { attendees: args.meeting.attendeeEmails ?? [], calendar: args.meeting.calendar ?? null } });
+      createdAt: new Date().toISOString(), meeting: manualOnly ? { manual: true }
+        : { attendees: args.meeting.attendeeEmails ?? [], calendar, ...(privateLocalOnly ? {privateLocalOnly:true} : {}) },
+      attendeeCopy,
+      ...(args.recordingID?{recordingID:args.recordingID}:{}),
+      ...(args.resumeRecordingID?{resumeRecordingID:args.resumeRecordingID,
+        resumeOccurrenceKey:args.resumeOccurrenceKey,resumeTakeID:args.resumeTakeID}:{}) });
     capture.writer = writer;
     if (terminal(capture)) { await writer.abort(); return; }
     const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 0, height: 0 } });
@@ -241,6 +254,10 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     await window.loadURL(captureURL);
     capture.audioEndpoint = await readAudioEndpoint();
     if (terminal(capture)) return;
+    if (args.confirmSource) {
+      check(await args.confirmSource() === true, 'The original call could not be verified.');
+      if (terminal(capture)) return;
+    }
     contents.send(COMMAND, { type: 'start', token: capture.token, sourceId: capture.sourceId, deadline: capture.startDeadline, canRefreshAudio: Boolean(defaultRenderEndpoint),
       microphone: args.microphone, ...(capture.clickSamplingEnabled ? { selectedHwnd: capture.selectedHwnd } : {}) });
   }
@@ -248,12 +265,17 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     try {
       check(!current, 'A meeting recording is already active.');
       check(typeof args.hwnd === 'string' && /^[1-9]\d{0,19}$/.test(args.hwnd)
-        && (args.manual === true ? args.pid === undefined && args.meeting?.manual === true && typeof args.title === 'string'
-          && args.title.trim().length > 0 && args.title.length <= 160 && typeof args.sourceName === 'string'
-          && args.sourceName.length <= 1024 : Number.isSafeInteger(args.pid) && args.pid > 0
+        && (args.manual === true ? args.pid === undefined && args.meeting && typeof args.meeting === 'object'
+          && (args.meeting.manual === true ? typeof args.title === 'string' && args.title.trim().length > 0 && args.title.length <= 160
+            : typeof args.meeting.title === 'string' && args.meeting.calendar?.calendar_id && args.meeting.calendar?.event_id)
+          && typeof args.sourceName === 'string' && args.sourceName.length <= 1024 : Number.isSafeInteger(args.pid) && args.pid > 0
           && args.meeting && typeof args.meeting === 'object')
         && typeof args.ownerUserID === 'string' && args.ownerUserID.length > 0
         && args.systemAudio === true && typeof args.microphone === 'boolean' && args.signal
+        && (args.confirmSource === undefined || typeof args.confirmSource === 'function')
+        && (args.recordingID === undefined || /^[0-9a-f]{32}$/.test(args.recordingID))
+        && (args.resumeRecordingID === undefined || (/^[0-9a-f]{32}$/.test(args.resumeRecordingID)
+          && /^[0-9a-f]{64}$/.test(args.resumeOccurrenceKey??'') && /^[0-9a-f]{32}$/.test(args.resumeTakeID??'')))
         && (args.highlightClicks === undefined || typeof args.highlightClicks === 'boolean')
         && typeof args.signal.addEventListener === 'function', 'Invalid meeting capture request');
       if (args.signal.aborted) throw abortError();
@@ -324,6 +346,7 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     const capture = handle && handles.get(handle);
     if (!capture) return Promise.reject(Error('Unknown recording handle.'));
     if (capture.stopPromise) return capture.stopPromise;
+    if (capture.phase === 'discarded') return Promise.reject(Error('This take was discarded.'));
     if (capture.failure) return Promise.reject(capture.failure);
     capture.phase = 'stopping';
     capture.drawing?.close();
@@ -348,5 +371,14 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     capture.stopPromise = Promise.race([finish, capture.failed.promise]);
     return capture.stopPromise;
   }
-  return { start, stop, setPaused, ...(openDrawingOverlay ? { setDrawing } : {}) };
+  async function discard(handle) {
+    const capture = handles.get(handle);
+    check(capture?.manual && capture.phase === 'recording', 'This recording cannot be discarded.');
+    capture.phase = 'discarded';
+    clear(capture);
+    destroy(capture);
+    await capture.packets;
+    await capture.writer.discard();
+  }
+  return { start, stop, discard, setPaused, ...(openDrawingOverlay ? { setDrawing } : {}) };
 }

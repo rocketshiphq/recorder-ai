@@ -86,6 +86,15 @@ final class MeetingJoinCoordinator: ObservableObject {
         if AppModel.shared.account != nil { await refresh() }
         return !Task.isCancelled && generation == AppModel.shared.accountGeneration && !blocksAttendedRoom(call)
     }
+
+    func attendedDeliveryInvitation(for call: ActiveMeeting) -> CalendarMeeting? {
+        guard googleCalendarVerified, hasCurrentAccount, !blocksAttendedRoom(call) else { return nil }
+        let now = Date()
+        let matches = visibleMeetings.filter { call.matches($0) && $0.start <= now && now < $0.end }
+        guard matches.count == 1, let meeting = matches.first,
+              meeting.deliveryCalendar != nil, !meeting.cancelled, !meeting.isPrivate else { return nil }
+        return meeting
+    }
     private var desktopEntries: [String: String] = [:]
 
     func isSkipped(_ meeting: CalendarMeeting) -> Bool {
@@ -319,20 +328,20 @@ final class MeetingJoinCoordinator: ObservableObject {
         }
     }
 
-    func refresh() async {
+    func refresh(allowAutomaticJoin: Bool = true) async {
         if let refreshTask {
             await refreshTask.task.value
-            if !Task.isCancelled, refreshTask.scope != refreshScope { await refresh() }
+            if !Task.isCancelled, refreshTask.scope != refreshScope { await refresh(allowAutomaticJoin: allowAutomaticJoin) }
             return
         }
         let scope = refreshScope
         let task = Task {
             defer { self.refreshTask = nil }
-            await self.reloadCalendars(scope: scope)
+            await self.reloadCalendars(scope: scope, allowAutomaticJoin: allowAutomaticJoin)
         }
         refreshTask = (scope, task)
         await task.value
-        if !Task.isCancelled, scope != refreshScope { await refresh() }
+        if !Task.isCancelled, scope != refreshScope { await refresh(allowAutomaticJoin: allowAutomaticJoin) }
     }
 
     private var refreshScope: RefreshScope {
@@ -340,7 +349,7 @@ final class MeetingJoinCoordinator: ObservableObject {
                      selection: CalendarSelection.load(from: OrganizationState.defaults))
     }
 
-    private func reloadCalendars(scope: RefreshScope) async {
+    private func reloadCalendars(scope: RefreshScope, allowAutomaticJoin: Bool) async {
         let owner = await CloudAuth.shared.current?.userID
         guard refreshScope == scope, AppModel.shared.account?.userID == owner else { return }
         let currentConsentOwner = owner ?? "local:\(getuid())"
@@ -455,7 +464,7 @@ final class MeetingJoinCoordinator: ObservableObject {
         if !cloudFailure, standingConsent,
            let saved = OrganizationState.defaults.stringArray(forKey: "meetingCalendar.standingGoogleCalendars"),
            verifiedGoogleIDs != Set(saved) { invalidateStandingConsent() }
-        if !readinessAttempted, !cloudFailure, localFirstApproved, hasScopedGoogleConsent,
+        if allowAutomaticJoin, !readinessAttempted, !cloudFailure, localFirstApproved, hasScopedGoogleConsent,
            localAutomationAvailable, let session = await CloudAuth.shared.current, session.userID == owner {
             await sendDesktopReadiness(token: session.idToken, scope: scope, scopeRevision: googleScopeRevision)
         }
@@ -484,7 +493,7 @@ final class MeetingJoinCoordinator: ObservableObject {
         else if !AXIsProcessTrusted() { calendarStatus = "To join in Chrome, allow \(ReelProduct.current.displayName) in System Settings → Privacy & Security → Accessibility." }
         else if includedCalendars(scope).isEmpty && verifiedGoogleIDs.isEmpty { calendarStatus = discovery.authorizationMessage }
         else { calendarStatus = "Joining in Chrome is on while this Mac is awake. \(meetings.filter { $0.calendarID != "manual" }.count) upcoming or ongoing meetings found." }
-        if !ProductOwnership.localOnlyNotetaker && localAutomationAvailable && !busy && AppModel.shared.phase == .idle {
+        if allowAutomaticJoin && !ProductOwnership.localOnlyNotetaker && localAutomationAvailable && !busy && AppModel.shared.phase == .idle {
             if let due = meetings.first(where: {
                 canScheduleAutomaticJoin($0) &&
                 !isSkipped($0) && hasStandingConsent(for: $0) && schedule.shouldAttempt(key: Self.key($0), start: $0.start, end: $0.end, now: Date()) && AppModel.shared.existingMeeting(forOccurrence: $0.id) == nil
@@ -499,6 +508,47 @@ final class MeetingJoinCoordinator: ObservableObject {
         await refresh()
         selectedID = cloudIDs[id] ?? visibleMeetings.first { Self.key($0) == id || $0.id == id }?.id
         consent = false
+    }
+
+    func continuationClaim(for cloudID: String, expiresAt: Date) -> MeetingContinuationClaim? {
+        guard hasCurrentAccount, let owner = AppModel.shared.account?.userID,
+              cloudID.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { return nil }
+        return MeetingContinuationClaim(
+            url: base.appendingPathComponent("calendar/desktop/\(cloudID)/continue"),
+            eventID: cloudID, owner: owner, accountGeneration: AppModel.shared.accountGeneration, expiresAt: expiresAt
+        )
+    }
+
+    func releaseAbandonedContinuations() async {
+        let model = AppModel.shared
+        guard let owner = model.account?.userID else { return }
+        let library = model.library
+        let receipts = MeetingContinuationReceipt.abandoned(owner: owner, in: library)
+        guard !receipts.isEmpty, let session = try? await CloudAuth.shared.validSession(),
+              session.userID == owner, model.account?.userID == owner else { return }
+        for receipt in receipts {
+            guard !Task.isCancelled, model.account?.userID == owner else { return }
+            if library.isCaptureLive(receipt.recordingID) { continue }
+            let url = base.appendingPathComponent("calendar/desktop/\(receipt.eventID)/continue")
+            let recording = model.recording(id: receipt.recordingID)
+            let reason = recording?.meeting?.resumeTake == nil ? recording?.meeting?.captureStopReason ?? .unknown : .unknown
+            let result = await MeetingContinuationClaim.request(url: url, id: receipt.claimID, action: "release",
+                                                                token: session.idToken, reason: reason)
+            if result == .released || (result == .conflict && Date().timeIntervalSince(receipt.createdAt) >= 30) {
+                receipt.remove(from: library)
+            }
+        }
+    }
+
+    func recoveryCloudID(for invitation: CalendarMeeting) -> String? {
+        guard hasCurrentAccount else { return nil }
+        return cloudIDs.first { $0.value == invitation.id }?.key
+    }
+
+    func invitationForRecovery(cloudID: String) -> CalendarMeeting? {
+        guard hasCurrentAccount, cloudID.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+              let id = cloudIDs[cloudID] else { return nil }
+        return visibleMeetings.first { $0.id == id }
     }
 
     var readyForManualLink: Bool {
@@ -728,11 +778,14 @@ final class MeetingJoinCoordinator: ObservableObject {
                     }
                     var captureID: String?
                     guard RecorderController.shared.start(window: window, focusWindowOnStart: false,
-                                                          authorization: locallyAuthorized, authorizeStart: authorizeStart,
-                                                          captureSetupFinished: { started in
+                                                          authorization: locallyAuthorized, authorizeStart: {
+                        guard LocalMeetingJoin.captureSource(windowID: id) == .active else { return false }
+                        if let authorizeStart, !(await authorizeStart()) { return false }
+                        return LocalMeetingJoin.captureSource(windowID: id) == .active
+                    }, captureSetupFinished: { started in
                         if started { captureID = RecorderController.shared.currentRecordingID }
                         claimSetupFinished?(started)
-                    }) else {
+                    }, attendeeCopy: RecorderController.shared.attendeeCopy(for: meeting)) else {
                         status = "A previous recording is still finishing setup cleanup. Try again shortly."
                         retryable = automatic
                         await markCloud(meeting, state: "failed", expectedOwner: owner)
@@ -784,26 +837,6 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     func cancel() { joinTask?.cancel() }
-
-    /// Joins the meeting again in a fresh window and moves the active recording onto it.
-    /// The old window stays open until then because closing a captured window ends capture.
-    private func rejoinForCapture(_ meeting: CalendarMeeting, recordingID: String) async -> CGWindowID? {
-        do {
-            let result = try await LocalMeetingJoin.join(url: meeting.joinURL, consentConfirmed: true,
-                                                         closeOnFailure: true) { self.status = $0 }
-            guard case .joined(let id) = result else { return nil }
-            guard RecorderController.shared.currentRecordingID == recordingID,
-                  let window = try await ScreenCapture.shareableContent().windows.first(where: { $0.windowID == id }),
-                  await RecorderController.shared.retargetMeeting(window: window) else {
-                LocalMeetingJoin.closeOwned(windowID: id)
-                return nil
-            }
-            return id
-        } catch {
-            log.error("Rejoin failed")
-            return nil
-        }
-    }
 
     /// An automatic join that gives up must say so; the status line is only visible in the active product.
     private func notifyMissedJoin(_ meeting: CalendarMeeting, reason: String) {
@@ -890,9 +923,11 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     @discardableResult
-    private func markCloud(_ meeting: CalendarMeeting, state: String, expectedOwner: String?) async -> Bool {
+    private func markCloud(_ meeting: CalendarMeeting, state: String, expectedOwner: String?,
+                           stopReason: MeetingStopReason? = nil) async -> Bool {
         // A pre-entry lease has no owner-calendar side effects until capture actually starts.
-        if desktopEntries[meeting.id] != nil && !["joined", "recording", "completed"].contains(state) { return false }
+        if desktopEntries[meeting.id] != nil, stopReason == nil,
+           !["joined", "recording", "completed"].contains(state) { return false }
         guard let id = cloudIDs.first(where: { $0.value == meeting.id })?.key,
               let owner = await CloudAuth.shared.current, owner.userID == expectedOwner else { return false }
         do {
@@ -907,10 +942,15 @@ final class MeetingJoinCoordinator: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             var body: [String: Any] = ["state": state, "recording_enabled_by_user": true]
             if let entryID = desktopEntries[meeting.id] { body["entry_id"] = entryID }
+            if let stopReason { body["stop_reason"] = stopReason.rawValue }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (_, response) = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
             return (response as? HTTPURLResponse)?.statusCode == 200
         } catch { return false }
+    }
+
+    func reportLocalCaptureEnd(_ meeting: CalendarMeeting, owner: String?, reason: MeetingStopReason, saved: Bool) async {
+        await markCloud(meeting, state: saved ? "completed" : "failed", expectedOwner: owner, stopReason: reason)
     }
 
     private func isAutomaticCaptureAuthorized(for meeting: CalendarMeeting, consentRevision: Int) -> Bool {
@@ -934,7 +974,8 @@ final class MeetingJoinCoordinator: ObservableObject {
               MeetingCapturePolicy.shouldStopOnRevocation(
                 automatic: automatic, authorizationValid: authorizationValid,
                 recording: recording, occurrenceID: meeting.id, ownerUserID: expectedOwner) else { return false }
-        RecorderController.shared.stop() // Finishes and saves the matching local recording.
+        RecorderController.shared.stop(meetingReason: .permissionRevoked)
+        Task { await self.reportCaptureWhenSaved(meeting, recordingID: recordingID, owner: expectedOwner) }
         LocalMeetingJoin.closeOwned(windowID: windowID)
         return true
     }
@@ -944,8 +985,7 @@ final class MeetingJoinCoordinator: ObservableObject {
         captureWatch?.cancel()
         captureWatch = Task {
             let occurrenceID = meeting.calendarID == "manual" ? nil : meeting.id
-            // Replaced when Reel follows the meeting into a new window after being moved out.
-            var windowID = initialWindowID
+            let windowID = initialWindowID
             defer { LocalMeetingJoin.forget(windowID: windowID) }
             var captureStarted = false
             defer {
@@ -1002,8 +1042,11 @@ final class MeetingJoinCoordinator: ObservableObject {
             status = "Joined and capturing meeting audio locally."
             let deadline = min(meeting.end.addingTimeInterval(300), Date().addingTimeInterval(3 * 3600))
             var watchdog = MeetingCallWatchdog()
-            var recoveries = 0
-            let model = AppModel.shared
+            RecorderController.shared.protectCalendarCapture(recordingID: recordingID) {
+                AppModel.shared.account?.userID == expectedOwner &&
+                    (!automatic || self.isAutomaticCaptureAuthorized(for: meeting, consentRevision: consentRevision)) &&
+                    LocalMeetingJoin.captureSource(windowID: windowID) == .active
+            }
             while !Task.isCancelled, RecorderController.shared.currentRecordingID == recordingID,
                   AppModel.shared.phase == .recording || AppModel.shared.phase == .paused {
                 let authorized = await captureAuthorized(meeting, expectedOwner: expectedOwner, automatic: automatic,
@@ -1014,52 +1057,45 @@ final class MeetingJoinCoordinator: ObservableObject {
                                                   automatic: automatic, authorizationValid: false)
                     return
                 }
-                let active = LocalMeetingJoin.isStillInCall(windowID: windowID)
+                if !ActiveMeetingDetector.accessibilityAvailable {
+                    RecorderController.shared.stop(meetingReason: .permissionRevoked)
+                    break
+                }
+                let source = LocalMeetingJoin.captureSource(windowID: windowID)
+                if source != .active { RecorderController.shared.pauseForUnverifiedSource(recordingID: recordingID) }
+                let active: Bool? = source == .active ? true : source == .ended ? false : nil
                 let now = Date()
-                if now >= deadline || watchdog.shouldStop(active: active, now: now) {
-                    // Reel joins with the person's own Google account, so choosing "Switch here"
-                    // in their window moves the call away from Reel's. While they are still in
-                    // the call, rejoin beside them and keep the same recording.
-                    if automatic, !coordinated, active == false, now < deadline, recoveries < 3,
-                       meeting.platform == .googleMeet, meeting.end.timeIntervalSince(now) > 120,
-                       LocalMeetingJoin.personAppearsInMeetCall(meeting, excluding: windowID) {
-                        recoveries += 1
-                        log.notice("Call left \(ReelProduct.current.displayName)'s window while the meeting continues; rejoining attempt=\(recoveries, privacy: .public)")
-                        status = "\(ReelProduct.current.displayName) was moved out of the call. Rejoining."
-                        if let replacement = await rejoinForCapture(meeting, recordingID: recordingID) {
-                            LocalMeetingJoin.forget(windowID: windowID)
-                            windowID = replacement
-                            watchdog = MeetingCallWatchdog()
-                            status = "Rejoined and capturing meeting audio locally."
-                            log.notice("Rejoined; recording continues in the new window")
-                            continue
-                        }
-                        log.notice("Rejoin unavailable; stopping the recording")
-                        Notifier.post(title: "\(ReelProduct.current.displayName) left “\(meeting.title)” early",
-                                      body: "\(ReelProduct.current.displayName) could not rejoin. Open \(ReelProduct.current.displayName) to record the rest of this meeting.", url: nil)
-                    }
-                    RecorderController.shared.stop()
+                let reason = now >= deadline ? .scheduledEnd : watchdog.stopReason(active: active, now: now)
+                if let reason {
+                    RecorderController.shared.stop(meetingReason: reason)
                     if automatic { LocalMeetingJoin.closeOwned(windowID: windowID) }
-                    // Preserve provider completion timing while the local file finalizes.
-                    _ = await joinedUpdate.value
-                    await markCloud(meeting, state: "completed", expectedOwner: expectedOwner)
                     break
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
-            while !Task.isCancelled, model.captureSaveErrors[recordingID] == nil,
-                  let clip = model.recording(id: recordingID),
-                  clip.captureState == .finalizing || model.phase == .finishing {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard !Task.isCancelled, model.account?.userID == expectedOwner else { return }
-            if let error = model.captureSaveErrors[recordingID] {
-                if model.phase == .idle && !busy { status = "Couldn’t save the meeting recording. " + error }
-                return
-            }
-            guard MeetingCapturePolicy.isSavedCapture(model.recording(id: recordingID), occurrenceID: occurrenceID) else { return }
-            if model.phase == .idle && !busy { status = "Recording saved locally." }
+            _ = await joinedUpdate.value
+            await reportCaptureWhenSaved(meeting, recordingID: recordingID, owner: expectedOwner)
         }
+    }
+
+    private func reportCaptureWhenSaved(_ meeting: CalendarMeeting, recordingID: String, owner: String?) async {
+        let model = AppModel.shared
+        while !Task.isCancelled, model.captureSaveErrors[recordingID] == nil,
+              let clip = model.recording(id: recordingID),
+              clip.captureState == .finalizing || model.phase == .finishing {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !Task.isCancelled, model.account?.userID == owner else { return }
+        if let error = model.captureSaveErrors[recordingID] {
+            await reportLocalCaptureEnd(meeting, owner: owner, reason: .captureFailed, saved: false)
+            if model.phase == .idle && !busy { status = "Couldn’t save the meeting recording. " + error }
+            return
+        }
+        let occurrenceID = meeting.calendarID == "manual" ? nil : meeting.id
+        guard let recording = model.recording(id: recordingID),
+              MeetingCapturePolicy.isSavedCapture(recording, occurrenceID: occurrenceID) else { return }
+        await reportLocalCaptureEnd(meeting, owner: owner, reason: recording.meeting?.captureStopReason ?? .unknown, saved: true)
+        if model.phase == .idle && !busy { status = "Recording saved locally." }
     }
 
     private static let reminderPrefix = "reel-meeting-"
@@ -1132,4 +1168,85 @@ private final class DesktopCalendarRedirectBlocker: NSObject, URLSessionTaskDele
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
+
+
+/// A user-approved continuation owns one server lease until capture setup fails or the audio is saved.
+@MainActor
+final class MeetingContinuationClaim {
+    enum Result: Equatable { case begun, released, conflict, unavailable }
+
+    private let id = UUID()
+    private let url: URL
+    private let eventID: String
+    private let owner: String
+    private let accountGeneration: UInt64
+    private let expiresAt: Date
+    private var cleanupToken: String?
+    private var registered: (receipt: MeetingContinuationReceipt, library: LibraryStore)?
+    private var recordingID: String?
+
+    init(url: URL, eventID: String, owner: String, accountGeneration: UInt64, expiresAt: Date) {
+        self.url = url
+        self.eventID = eventID
+        self.owner = owner
+        self.accountGeneration = accountGeneration
+        self.expiresAt = expiresAt
+    }
+
+    func bind(recordingID: String) {
+        self.recordingID = recordingID
+    }
+
+    private var currentAccount: Bool {
+        AppModel.shared.accountGeneration == accountGeneration && AppModel.shared.account?.userID == owner
+    }
+
+    func begin() async -> Bool {
+        guard let recordingID, currentAccount, Date() < expiresAt, !Task.isCancelled,
+              let session = try? await CloudAuth.shared.validSession(),
+              session.userID == owner, currentAccount, Date() < expiresAt, !Task.isCancelled else { return false }
+        let library = AppModel.shared.library
+        let receipt = MeetingContinuationReceipt(claimID: id, eventID: eventID, recordingID: recordingID, ownerID: owner)
+        do { try receipt.persist(in: library) }
+        catch { return false }
+        registered = (receipt, library)
+        cleanupToken = session.idToken
+        let result = await Self.request(url: url, id: id, action: "begin", token: session.idToken)
+        if result == .conflict {
+            receipt.remove(from: library)
+            cleanupToken = nil
+        }
+        return result == .begun && currentAccount && Date() < expiresAt && !Task.isCancelled
+    }
+
+    func release(reason: MeetingStopReason) async {
+        guard let token = cleanupToken, let registered else { return }
+        cleanupToken = nil
+        if await Self.request(url: url, id: id, action: "release", token: token, reason: reason) == .released {
+            registered.receipt.remove(from: registered.library)
+        }
+    }
+
+    static func request(url: URL, id: UUID, action: String, token: String,
+                        reason: MeetingStopReason? = nil) async -> Result {
+        do {
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            var body: [String: Any] = ["action": action, "claim_id": id.uuidString.lowercased(),
+                                      "participant_consent_attested": true]
+            if let reason { body["stop_reason"] = reason.rawValue }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, response) = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 409 { return .conflict }
+            guard status == 200,
+                  let response = try JSONSerialization.jsonObject(with: data) as? [String: String] else { return .unavailable }
+            if response["status"] == "begun", action == "begin" { return .begun }
+            if response["status"] == "released", action == "release" { return .released }
+            return .unavailable
+        } catch { return .unavailable }
+    }
 }

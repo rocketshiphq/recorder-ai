@@ -49,6 +49,61 @@ service cloud.firestore {
         : true /* __ALLOW_LEGACY_WRITES__ */ && !('recordingNonce' in data);
     }
 
+    function ownsPersonalNotes(uid) {
+      return false /* __ENABLE_PERSONAL_NOTES__ */
+        && request.auth != null && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider in ['google.com', 'apple.com'];
+    }
+    function removalPath(uid) {
+      return /databases/$(database)/documents/users/$(uid)/notetakerAccount/state;
+    }
+    function newSessionAfter(removal) {
+      return removal.status == 'deleted'
+        && request.auth.token.auth_time * 1000 > removal.deletedAt.toMillis();
+    }
+    match /users/{uid}/notetakerAccount/state {
+      allow get: if ownsPersonalNotes(uid);
+      function startRemoval() {
+        return request.resource.data.keys().hasOnly(['status', 'deletedAt'])
+          && request.resource.data.status == 'deleting'
+          && request.resource.data.deletedAt == request.time;
+      }
+      allow create: if ownsPersonalNotes(uid) && startRemoval();
+      allow update: if ownsPersonalNotes(uid) && (
+        (newSessionAfter(resource.data) && startRemoval()) ||
+        (resource.data.status == 'deleting' && request.resource.data.status == 'deleted'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])));
+    }
+    match /users/{uid}/notetakerNotes/{noteID} {
+      function currentLibrary() {
+        return !exists(removalPath(uid)) || newSessionAfter(get(removalPath(uid)).data);
+      }
+      function removingLibrary() {
+        return exists(removalPath(uid)) && get(removalPath(uid)).data.status == 'deleting';
+      }
+      function validNote(d) {
+        return noteID.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+          && d.keys().hasOnly(['title', 'summary', 'transcript', 'createdAt', 'updatedAt', 'deleted'])
+          && d.title is string && d.title.size() > 0 && d.title.size() <= 500
+          && d.summary is string && d.summary.size() <= 100000
+          && d.transcript is string && d.transcript.size() <= 600000
+          && d.createdAt is timestamp && d.createdAt <= request.time
+          && d.updatedAt == request.time && d.deleted is bool;
+      }
+      allow read: if ownsPersonalNotes(uid) && (currentLibrary() || removingLibrary());
+      allow delete: if ownsPersonalNotes(uid) && removingLibrary();
+      allow create: if ownsPersonalNotes(uid) && currentLibrary()
+        && (!exists(removalPath(uid)) || request.resource.data.createdAt > get(removalPath(uid)).data.deletedAt) && validNote(request.resource.data)
+        && !request.resource.data.deleted;
+      // Preserve the deletion marker so an offline client cannot revive a deleted note.
+      allow update: if ownsPersonalNotes(uid) && currentLibrary() && !resource.data.deleted
+        && validNote(request.resource.data)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (!request.resource.data.deleted || (request.resource.data.title == 'Deleted'
+          && request.resource.data.summary == '' && request.resource.data.transcript == ''));
+    }
+
     // The library is private to its owner, including listing. Public viewers still use
     // the existing direct share link and cannot discover anyone's recordings here.
     match /users/{uid}/recordings/{shareID} {

@@ -176,9 +176,10 @@ async function start({ sourceId: selectedSource, canRefreshAudio: refreshEnabled
     if (includeMicrophone) {
       try { microphone = await navigator.mediaDevices.getUserMedia({ audio: true, video: false }); }
       catch { if (!failed && !stopping) fail('microphone_unavailable'); return; }
-      if (failed || stopping) { releaseTracks(); return; }
-      if (microphone.getAudioTracks().length !== 1) throw Error('Microphone audio required');
-      microphone.getAudioTracks()[0].addEventListener('ended', sourceEnded);
+      if (failed || stopping || sourceEnding) { releaseTracks(); return; }
+      const tracks = microphone.getAudioTracks();
+      if (tracks.length !== 1 || tracks[0].readyState !== 'live') { fail('microphone_unavailable'); return; }
+      tracks[0].addEventListener('ended', sourceEnded);
     }
     if (failed || stopping || sourceEnding) return;
     const displaySize = await firstFrameSize(videoTrack, deadline);
@@ -207,7 +208,10 @@ async function start({ sourceId: selectedSource, canRefreshAudio: refreshEnabled
     if (!/^avc1\./.test(info.video ?? '') || info.audio !== 'mp4a.40.2') throw Error('H.264 and AAC required');
     await api.ready(info);
     if (failed || stopping) { releaseTracks(); return; }
-    capture.begin(); startClickSampling(); status.textContent = 'Recording the meeting locally. All computer sound is included.';
+    capture.begin(); startClickSampling();
+    status.textContent = includeMicrophone
+      ? 'Recording the meeting locally with computer sound and your microphone.'
+      : 'Recording the meeting locally with computer sound.';
   } catch (error) { if (!stopping && !sourceEnding) fail('capture_failed', error?.name); }
 }
 function stop() {

@@ -6,7 +6,7 @@ import { Publisher } from "../../web/reel/publisher.js";
 function fixture() {
   let current = C.newRecording({ id: "local", shareID: "abcdefghij0123456789", createdAt: new Date(), upload: "uploaded" });
   current.captureState = "complete"; current.transcriptStatus = "ready";
-  let signedIn = { uid: "owner", email: "owner@cedar.example" };
+  let signedIn = { uid: "owner", email: "owner@northwind.example" };
   const writes = [];
   const publisher = new Publisher({ library: {
     get: () => current && structuredClone(current), update: async (r) => { current = structuredClone(r); }, setProgress() {},

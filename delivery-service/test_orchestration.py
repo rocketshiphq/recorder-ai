@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from app import create_app, deliver, DeliveryError, ProviderPending, verify_firebase
+from app import create_app, deliver, DeliveryError, ProviderPending, verify_firebase, digest_key
 from providers import choose_route
-from test_delivery import CalendarSelections, EXAMPLE_CONFIG, Service
+from test_delivery import CalendarSelections, ORG_CONFIG, Service
 
 class Store:
     def __init__(self): self.items = {}
@@ -41,7 +41,7 @@ class Providers:
         self.guard()
         if self.fail == 'route': raise RuntimeError('route failed')
     def find_email(self, key, *, since=None): return self.sent.get(key) or self.drafts.get(key)
-    def message_id(self, key): return key + '@cedar.example'
+    def message_id(self, key): return key + '@northwind.example'
     def create_draft(self, key, message):
         self.guard(); self.drafts[key] = {'state':'draft','provider_draft_id':'draft'}
         return 'draft'
@@ -53,56 +53,163 @@ class Providers:
 
 class OrchestrationTests(unittest.TestCase):
     def setUp(self):
-        configuration = patch.dict('os.environ', EXAMPLE_CONFIG)
+        configuration = patch.dict('os.environ', ORG_CONFIG)
         configuration.start()
         self.addCleanup(configuration.stop)
         self.store = Store(); self.providers = Providers(); self.now = 1000
-        self.event = {'id':'event', 'iCalUID':'uid','start':{'dateTime':'2026-11-10T10:00:00Z'}, 'summary':'Authoritative title', 'attendees':[{'email':'nonattendee@cedar.example','responseStatus':'declined'},{'email':'external@example.com'},{'email':'x@cedar.example.evil'}], 'organizer':{'email':'owner@cedar.example'}}
-        self.payload = {'id':'ee5ecec6-e403-4163-8f95-b503e3648c40','title':'Test','started_at':'2026-11-10T10:00:00Z','attendees':['forged@cedar.example'],'summary':'Notes','segments':[{'start':0,'end':1,'text':'Full transcript'}], 'calendar':{'event_id':'event','ical_uid':'uid','occurrence_start':'2026-11-10T10:00:00Z'}}
-        self.claims = {'iss':'https://securetoken.google.com/demo-reel','aud':'demo-reel','sub':'uid','email':'owner@cedar.example','email_verified':True}
+        self.event = {'id':'event', 'iCalUID':'uid','start':{'dateTime':'2026-11-10T10:00:00Z'}, 'summary':'Authoritative title', 'attendees':[{'email':'nonattendee@northwind.example','responseStatus':'declined'},{'email':'external@example.com'},{'email':'x@northwind.example.evil'}], 'organizer':{'email':'owner@northwind.example'}}
+        self.payload = {'id':'ee5ecec6-e403-4163-8f95-b503e3648c40','title':'Test','started_at':'2026-11-10T10:00:00Z','attendees':['forged@northwind.example'],'summary':'Notes','segments':[{'start':0,'end':1,'text':'Full transcript'}], 'calendar':{'event_id':'event','ical_uid':'uid','occurrence_start':'2026-11-10T10:00:00Z'}}
+        self.claims = {'iss':'https://securetoken.google.com/demo-reel','aud':'demo-reel','sub':'uid','email':'owner@northwind.example','email_verified':True}
         self.calendar_store = CalendarSelections()
         for name in ('owner', 'nonattendee', 'reader', 'uninvited', 'late', 'third'):
-            self.calendar_store.select(f'{name}@cedar.example')
+            self.calendar_store.select(f'{name}@northwind.example')
         self.client = create_app(lambda token:self.claims, lambda email:Service([self.event]), store=self.store,
                                  calendar_store=self.calendar_store, providers=self.providers, clock=lambda:self.now).test_client()
     def post(self, payload=None): return self.client.post('/delivery/complete', json=payload or self.payload, headers={'Authorization':'Bearer x'})
     def test_authoritative_recipients_and_receipt(self):
         result = self.post(); self.assertEqual(result.status_code,200,result.json)
-        self.assertEqual(result.json['recipients'], ['nonattendee@cedar.example','owner@cedar.example'])
+        self.assertEqual(result.json['recipients'], ['nonattendee@northwind.example','owner@northwind.example'])
         self.assertEqual(set(result.json), {'verified','page_id','url','recipients','email_status','route','suppressed_duplicate','notes_url'})
     def test_people_added_after_recording_started_get_nothing(self):
-        self.event['attendees'].append({'email':'late@cedar.example','responseStatus':'accepted'})
+        self.event['attendees'].append({'email':'late@northwind.example','responseStatus':'accepted'})
         args = (self.payload, self.claims['email'], self.store, self.providers,
                 lambda owner: Service([self.event]), lambda: self.now)
         receipt = deliver(*args, calendar_selection=lambda: ('primary',),
-                          invited=['owner@cedar.example', 'nonattendee@cedar.example'])
-        self.assertEqual(receipt['recipients'], ['nonattendee@cedar.example', 'owner@cedar.example'])
+                          invited=['owner@northwind.example', 'nonattendee@northwind.example'])
+        self.assertEqual(receipt['recipients'], ['nonattendee@northwind.example', 'owner@northwind.example'])
 
     def test_unlisted_owner_meetings_are_not_filed_in_notion(self):
-        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'someone-else@cedar.example'}):
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'someone-else@northwind.example'}):
             args = (self.payload, self.claims['email'], self.store, self.providers,
                     lambda owner: Service([self.event]), lambda: self.now)
             receipt = deliver(*args, calendar_selection=lambda: ('primary',))
         self.assertEqual(self.providers.creates, 0)
         self.assertEqual(receipt['url'], '')
         self.assertEqual(self.providers.sends, 1)  # the recap email still goes to the invitees
-        self.assertEqual(receipt['recipients'], ['nonattendee@cedar.example', 'owner@cedar.example'])
+        self.assertEqual(receipt['recipients'], ['nonattendee@northwind.example', 'owner@northwind.example'])
+
+    def test_notion_filing_is_off_without_explicit_owner_allowlist(self):
+        args = (self.payload, self.claims['email'], self.store, self.providers,
+                lambda owner: Service([self.event]), lambda: self.now)
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': ''}):
+            receipt = deliver(*args, calendar_selection=lambda: ('primary',))
+        meeting_id = 'reel_' + digest_key('calendar', 'uid', '2026-11-10T10:00:00Z')
+        note, _ = self.store.load('notes/' + meeting_id)
+        self.assertEqual((self.providers.creates, self.providers.sends), (0, 1))
+        self.assertEqual((receipt['url'], receipt['route']), ('', 'reel'))
+        self.assertTrue(receipt['notes_url'].startswith('https://library.northwind.example/reel#meetings/'))
+        self.assertIsNotNone(note)  # The private Reel library still receives the notes.
+
+    def test_private_archive_mode_bypasses_1on1_client_and_followup_routing(self):
+        one_on_one = self.providers.one_on_one_route = Mock(return_value={'kind': 'one_on_one', 'data_source_id': 'member-db'})
+        self.providers.one_on_one_filed = Mock(return_value=False)
+        choose_calendar = self.providers.choose_calendar_route = Mock(return_value={'kind': 'client', 'data_source_id': 'client-db'})
+        self.providers.apply_route = Mock()
+        self.providers.submit_followups = Mock(return_value=True)
+        with patch.dict('os.environ', {'NOTION_PRIVATE_ARCHIVE_ONLY': 'true',
+                                       'NOTION_DELIVERY_OWNERS': 'owner@northwind.example'}):
+            result = self.post()
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual((result.json['route'], result.json['email_status']), ('private', 'confirmed'))
+        self.assertEqual(self.providers.creates, 1)
+        self.assertEqual(self.providers.sends, 1)
+        one_on_one.assert_not_called()
+        choose_calendar.assert_not_called()
+        self.providers.apply_route.assert_not_called()
+        self.providers.submit_followups.assert_not_called()
+
+    def test_private_pair_with_hidden_or_unnamed_guests_uses_default_archive(self):
+        import json
+        self.event['attendees'] = [{'email': 'reader@northwind.example'}]
+        route = {'owner@northwind.example|reader@northwind.example': '00000000-0000-4000-8000-000000000001'}
+        self.providers.find_notion = Mock(wraps=self.providers.find_notion)
+        with patch.dict('os.environ', {'NOTION_PRIVATE_ARCHIVE_ONLY': 'true', 'REEL_DELIVERY_PROVIDER': 'canonical',
+                                       'NOTION_PRIVATE_1ON1_ROUTES': json.dumps(route)}):
+            for hidden in (True, False):
+                self.store.items.clear()
+                self.event['guestsCanSeeOtherGuests'] = not hidden
+                self.event['attendees'][0]['additionalGuests'] = int(not hidden)
+                response = self.post()
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(self.providers.find_notion.call_args.kwargs, {})
+                self.providers.find_notion.reset_mock()
+
+    def test_private_one_on_one_pins_destination_across_lost_create_response(self):
+        import json
+        self.event['attendees'] = [{'email': 'reader@northwind.example'}]
+        database = '00000000-0000-4000-8000-000000000001'
+        route = {'owner@northwind.example|reader@northwind.example': database}
+        find, create = self.providers.find_notion, self.providers.create_notion
+        self.providers.find_notion = Mock(side_effect=lambda mid, database_id: find(mid))
+        self.providers.prepare_notion = Mock(side_effect=lambda *args, database_id: lambda: create(*args))
+        self.providers.verify_notion_with_notes_url = Mock(return_value=None)
+        self.providers.fail = 'lost_notion'
+        with patch.dict('os.environ', {'NOTION_PRIVATE_ARCHIVE_ONLY': 'true', 'REEL_DELIVERY_PROVIDER': 'canonical',
+                                       'NOTION_PRIVATE_1ON1_ROUTES': json.dumps(route)}):
+            self.assertNotEqual(self.post().status_code, 200)
+            result = self.post()
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual((self.providers.creates, self.providers.sends), (1, 1))
+        for operation in (self.providers.find_notion, self.providers.prepare_notion, self.providers.verify_notion_with_notes_url):
+            self.assertTrue(operation.called)
+            self.assertTrue(all(call.kwargs == {'database_id': database} for call in operation.call_args_list))
+
+    def test_retry_does_not_resume_stale_notion_filing_or_client_route(self):
+        from app import canonical_occurrence
+        identity = ('calendar', *canonical_occurrence(self.event))
+        key = 'occurrence/' + digest_key(*identity)
+        recording_key = digest_key(self.claims['email'], self.payload['id'])
+        old_page = {'page_id': 'old-page', 'url': 'https://notion.so/old-page'}
+        self.store.cas(key, {
+            'recording_key': recording_key, 'notion_filing': True, 'notion': old_page,
+            'notion_create_uncertain': True, 'route': {'kind': 'client'},
+            'route_verified': False, 'route_retry_after': 0,
+        }, 0)
+        apply_route = self.providers.apply_route = Mock()
+        args = (self.payload, self.claims['email'], self.store, self.providers,
+                lambda owner: Service([self.event]), lambda: self.now)
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': ''}):
+            receipt = deliver(*args, calendar_selection=lambda: ('primary',))
+        final, _ = self.store.load(key)
+        meeting_id = 'reel_' + digest_key(*identity)
+        self.assertEqual((self.providers.creates, self.providers.sends), (0, 1))
+        self.assertEqual((receipt['url'], receipt['route']), ('', 'reel'))
+        self.assertEqual(final['notion'], old_page)  # Preserve the old page without using or deleting it.
+        self.assertEqual(final['route'], {'kind': 'reel'})
+        apply_route.assert_not_called()
+        self.assertIsNotNone(self.store.load('notes/' + meeting_id)[0])
+
+    def test_explicit_no_filing_receipt_stays_off_if_allowlist_returns(self):
+        from app import canonical_occurrence
+        identity = ('calendar', *canonical_occurrence(self.event))
+        key = 'occurrence/' + digest_key(*identity)
+        recording_key = digest_key(self.claims['email'], self.payload['id'])
+        self.store.cas(key, {
+            'recording_key': recording_key, 'notion_filing': False,
+            'route': {'kind': 'client'}, 'route_verified': False,
+        }, 0)
+        args = (self.payload, self.claims['email'], self.store, self.providers,
+                lambda owner: Service([self.event]), lambda: self.now)
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'owner@northwind.example'}):
+            receipt = deliver(*args, calendar_selection=lambda: ('primary',))
+        self.assertEqual((self.providers.creates, self.providers.sends), (0, 1))
+        self.assertEqual((receipt['url'], receipt['route']), ('', 'reel'))
 
     def test_internal_one_to_one_delivers_without_notion(self):
-        self.event['attendees'] = [{'email':'owner@cedar.example','responseStatus':'accepted'},
-                                   {'email':'ana@cedar.example','responseStatus':'accepted'}]
+        self.event['attendees'] = [{'email':'owner@northwind.example','responseStatus':'accepted'},
+                                   {'email':'avery@northwind.example','responseStatus':'accepted'}]
         self.providers.apply_route = Mock(side_effect=AssertionError('no Notion page to route'))
-        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'someone-else@cedar.example'}):
+        with patch.dict('os.environ', {'NOTION_DELIVERY_OWNERS': 'someone-else@northwind.example'}):
             args = (self.payload, self.claims['email'], self.store, self.providers,
                     lambda owner: Service([self.event]), lambda: self.now)
             receipt = deliver(*args, calendar_selection=lambda: ('primary',))
-        self.assertEqual(receipt['recipients'], ['ana@cedar.example', 'owner@cedar.example'])
+        self.assertEqual(receipt['recipients'], ['avery@northwind.example', 'owner@northwind.example'])
         self.assertEqual((self.providers.creates, self.providers.sends), (0, 1))
 
     def _one_on_one(self, filed):
-        self.event['attendees'] = [{'email':'owner@cedar.example','responseStatus':'accepted'},
-                                   {'email':'ana@cedar.example','responseStatus':'accepted'}]
-        route = {'kind':'one_on_one', 'data_source_id':'ana-1on1'}
+        self.event['attendees'] = [{'email':'owner@northwind.example','responseStatus':'accepted'},
+                                   {'email':'avery@northwind.example','responseStatus':'accepted'}]
+        route = {'kind':'one_on_one', 'data_source_id':'avery-1on1'}
         self.providers.one_on_one_route = Mock(return_value=route)
         self.providers.one_on_one_filed = Mock(return_value=filed)
         self.providers.apply_route = Mock()
@@ -116,7 +223,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual((receipt['route'], self.providers.creates, self.providers.sends), ('one_on_one', 1, 1))
         self.assertEqual(self.providers.apply_route.call_args.args[1], route)
         self.providers.one_on_one_route.assert_called_once_with(
-            'Authoritative title', ['ana@cedar.example', 'owner@cedar.example'])
+            'Authoritative title', ['avery@northwind.example', 'owner@northwind.example'])
         self.assertEqual(deliver(*args, calendar_selection=lambda: ('primary',))['route'], 'one_on_one')
         self.assertEqual((self.providers.creates, self.providers.sends), (1, 1))
 
@@ -124,7 +231,7 @@ class OrchestrationTests(unittest.TestCase):
         _, args = self._one_on_one(filed=True)
         receipt = deliver(*args, calendar_selection=lambda: ('primary',))
         self.assertEqual((receipt['url'], self.providers.creates, self.providers.sends), ('', 0, 1))
-        self.assertEqual(receipt['recipients'], ['ana@cedar.example', 'owner@cedar.example'])
+        self.assertEqual(receipt['recipients'], ['avery@northwind.example', 'owner@northwind.example'])
         self.providers.apply_route.assert_not_called()
 
     def test_one_to_one_without_a_teammate_database_stays_private(self):
@@ -181,7 +288,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_manual_is_owner_only_private(self):
         self.payload['calendar'] = None
         result = self.post(); self.assertEqual(result.status_code,200,result.json)
-        self.assertEqual(result.json['recipients'], ['owner@cedar.example']); self.assertEqual(result.json['route'],'private')
+        self.assertEqual(result.json['recipients'], ['owner@northwind.example']); self.assertEqual(result.json['route'],'private')
     def test_unselected_calendar_cannot_route_or_send_notes(self):
         service = Service([])
         service.event_api.get = Mock()
@@ -215,7 +322,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json['recipients'], [self.claims['email']])
     def test_shared_calendar_reader_cannot_trigger_delivery(self):
-        self.claims['email'] = 'reader@cedar.example'
+        self.claims['email'] = 'reader@northwind.example'
         result = self.post()
         self.assertEqual(result.status_code,403,result.json)
         self.assertEqual(self.providers.creates,0)
@@ -230,7 +337,7 @@ class OrchestrationTests(unittest.TestCase):
         first = self.post(); self.assertEqual(first.status_code,200,first.json)
         changed = {**self.payload,'summary':'changed'}
         self.assertEqual(self.post(changed).status_code,409)
-        self.claims['email'] = 'nonattendee@cedar.example'
+        self.claims['email'] = 'nonattendee@northwind.example'
         second = self.post({**self.payload,'id':'8683e027-f581-40cb-b7c9-7be1c64d2320','summary':'other device'})
         self.assertEqual(second.status_code,200,second.json); self.assertTrue(second.json['suppressed_duplicate'])
         self.assertEqual(self.providers.creates,1); self.assertEqual(self.providers.sends,1)
@@ -303,7 +410,7 @@ class RecoveryEdgeTests(unittest.TestCase):
         self.assertEqual(self.post().status_code,200)
         self.assertEqual(self.providers.sends,1)
     def test_accessible_shared_calendar_does_not_authorize_an_uninvited_caller(self):
-        self.claims['email']='uninvited@cedar.example'
+        self.claims['email']='uninvited@northwind.example'
         result=self.post()
         self.assertEqual(result.status_code,403)
         self.assertEqual(self.providers.creates,0)
@@ -321,9 +428,9 @@ class SlackRecapTests(unittest.TestCase):
     def enable_slack(self):
         self.slack = Mock()
         self.slack.resolve_dm.side_effect = lambda email: {
-            'owner@cedar.example': 'DOWNER',
-            'nonattendee@cedar.example': 'DDECLINED',
-            'unanswered@cedar.example': None,
+            'owner@northwind.example': 'DOWNER',
+            'nonattendee@northwind.example': 'DDECLINED',
+            'unanswered@northwind.example': None,
         }[email]
         self.slack.post_dm.return_value = '1000.001'
         self.client = create_app(
@@ -332,13 +439,13 @@ class SlackRecapTests(unittest.TestCase):
 
     def test_one_private_dm_per_matched_reel_recipient(self):
         self.enable_slack()
-        self.event['attendees'].append({'email': 'unanswered@cedar.example', 'responseStatus': 'needsAction'})
+        self.event['attendees'].append({'email': 'unanswered@northwind.example', 'responseStatus': 'needsAction'})
         self.payload['summary'] = 'Outcome\n**Approved** <@everyone>\n\nAction items\n• Review the draft'
         result = self.post()
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(result.json['slack'], {'sent': 2, 'unmatched': 1})
         self.assertEqual([call.args[0] for call in self.slack.resolve_dm.call_args_list], [
-            'nonattendee@cedar.example', 'owner@cedar.example', 'unanswered@cedar.example'])
+            'nonattendee@northwind.example', 'owner@northwind.example', 'unanswered@northwind.example'])
         posts = [call.args for call in self.slack.post_dm.call_args_list]
         self.assertEqual([channel for channel, _, _ in posts], ['DDECLINED', 'DOWNER'])
         self.assertNotEqual(posts[0][2], posts[1][2])
@@ -370,7 +477,7 @@ class SlackRecapTests(unittest.TestCase):
         self.payload['calendar'] = None
         result = self.post()
         self.assertEqual(result.status_code, 200, result.json)
-        self.slack.resolve_dm.assert_called_once_with('owner@cedar.example')
+        self.slack.resolve_dm.assert_called_once_with('owner@northwind.example')
         self.assertEqual(self.slack.post_dm.call_args.args[0], 'DOWNER')
 
     def test_short_slack_budget_preserves_confirmed_recap(self):
@@ -484,7 +591,7 @@ class HistoricalLegacyDeliveryTests(unittest.TestCase):
         self.now+=90*24*60*60
         direct_reference=self.payload['calendar']
         actual_start=self.event['start']['dateTime']
-        self.payload['calendar']={'legacy_occurrence_id':hashlib.sha256(('owner@cedar.example\0event\0'+actual_start).encode()).hexdigest(),'occurrence_start':actual_start}
+        self.payload['calendar']={'legacy_occurrence_id':hashlib.sha256(('owner@northwind.example\0event\0'+actual_start).encode()).hexdigest(),'occurrence_start':actual_start}
         first=self.post()
         self.assertEqual(first.status_code,200,first.json)
         self.payload={**self.payload,'id':'8683e027-f581-40cb-b7c9-7be1c64d2320','calendar':direct_reference}
@@ -516,9 +623,9 @@ class SharedNotesTests(OrchestrationTests):
         from threading import Barrier, BrokenBarrierError
         from app import _index_key, list_shared_notes
         ids = ['reel_' + c * 64 for c in 'ab']
-        self.store.items[_index_key('owner@cedar.example')] = ({'meetings': {i: [] for i in ids}}, 1)
+        self.store.items[_index_key('owner@northwind.example')] = ({'meetings': {i: [] for i in ids}}, 1)
         for index, meeting_id in enumerate(ids):
-            self.store.items['notes/' + meeting_id] = ({'id': meeting_id, 'recipients': ['owner@cedar.example'],
+            self.store.items['notes/' + meeting_id] = ({'id': meeting_id, 'recipients': ['owner@northwind.example'],
                 'segments': [], 'transcript_text': '', 'started_at': f'2026-11-{index + 1:02d}T00:00:00Z'}, 1)
         original = self.store.load
         barrier = Barrier(2, timeout=2)
@@ -528,18 +635,18 @@ class SharedNotesTests(OrchestrationTests):
                 except BrokenBarrierError: raise AssertionError('Note reads were serialized')
             return original(key)
         self.store.load = load
-        result = list_shared_notes(self.store, 'owner@cedar.example')
+        result = list_shared_notes(self.store, 'owner@northwind.example')
         self.assertEqual([row['id'] for row in result], list(reversed(ids)))
-        self.store.items['notes/' + ids[0]][0]['recipients'] = ['other@cedar.example']
+        self.store.items['notes/' + ids[0]][0]['recipients'] = ['other@northwind.example']
         with self.assertRaises(DeliveryError):
-            list_shared_notes(self.store, 'owner@cedar.example')
+            list_shared_notes(self.store, 'owner@northwind.example')
 
     def test_authorization_snapshot_and_detail(self):
         # A declined invitee is still authorized; a forged payload attendee is not.
-        self.event['attendees'].append({'email':'third@cedar.example','responseStatus':'needsAction'})
+        self.event['attendees'].append({'email':'third@northwind.example','responseStatus':'needsAction'})
         result = self.post(); self.assertEqual(result.status_code, 200, result.json)
         note_id = result.json['notes_url'].split('/')[-1]
-        for email in ('owner@cedar.example', 'nonattendee@cedar.example', 'third@cedar.example'):
+        for email in ('owner@northwind.example', 'nonattendee@northwind.example', 'third@northwind.example'):
             self.claims['email'] = email
             listing = self.get('/delivery/meetings')
             self.assertEqual(listing.status_code, 200, listing.json)
@@ -548,8 +655,8 @@ class SharedNotesTests(OrchestrationTests):
             self.assertEqual(listing.headers['Cache-Control'], 'no-store')
             detail = self.get('/delivery/meetings/' + note_id)
             self.assertEqual(detail.json['meeting']['transcript_text'], 'Full transcript')
-            self.assertEqual(detail.json['meeting']['recipients'], ['nonattendee@cedar.example','owner@cedar.example','third@cedar.example'])
-        self.claims['email'] = 'forged@cedar.example'
+            self.assertEqual(detail.json['meeting']['recipients'], ['nonattendee@northwind.example','owner@northwind.example','third@northwind.example'])
+        self.claims['email'] = 'forged@northwind.example'
         self.assertEqual(self.get('/delivery/meetings').json['meetings'], [])
         self.assertEqual(self.get('/delivery/meetings/' + note_id).status_code, 404)
 
@@ -617,7 +724,7 @@ class SharedNotesTests(OrchestrationTests):
         self.payload['calendar'] = None
         result = self.post(); self.assertEqual(result.status_code, 200, result.json)
         note_id = result.json['notes_url'].split('/')[-1]
-        self.claims['email'] = 'nonattendee@cedar.example'
+        self.claims['email'] = 'nonattendee@northwind.example'
         self.assertEqual(self.get('/delivery/meetings').json['meetings'], [])
         self.assertEqual(self.get('/delivery/meetings/' + note_id).status_code, 404)
 
@@ -640,14 +747,14 @@ class SharedNotesTests(OrchestrationTests):
         self.assertEqual(self.get('/delivery/meetings?limit=101').status_code,400)
         self.assertEqual(self.get('/delivery/meetings?cursor=-1').status_code,400)
         from app import _index_key
-        self.store.items[_index_key('owner@cedar.example')] = ({'meetings':[]},1)
+        self.store.items[_index_key('owner@northwind.example')] = ({'meetings':[]},1)
         self.assertEqual(self.get('/delivery/meetings').status_code,503)
 
     def test_long_transcript_and_duplicate_cannot_replace(self):
         self.payload['segments'][0]['text'] = 'x' * 100000
         first = self.post(); self.assertEqual(first.status_code,200,first.json)
         note_id = first.json['notes_url'].split('/')[-1]
-        self.claims['email'] = 'nonattendee@cedar.example'
+        self.claims['email'] = 'nonattendee@northwind.example'
         other = {**self.payload,'id':'8683e027-f581-40cb-b7c9-7be1c64d2320','segments':[{'text':'different'}]}
         second = self.post(other); self.assertTrue(second.json['suppressed_duplicate'])
         self.assertEqual(len(self.get('/delivery/meetings/' + note_id).json['meeting']['transcript_text']), 100000)
@@ -656,7 +763,7 @@ class SharedNotesTests(OrchestrationTests):
     def test_index_cas_race_preserves_other_meeting(self):
         from google.api_core.exceptions import PreconditionFailed
         from app import _index_key
-        key = _index_key('owner@cedar.example')
+        key = _index_key('owner@northwind.example')
         original = self.store.cas
         raced = [False]
         unrelated = 'reel_' + 'a' * 64
@@ -674,7 +781,7 @@ class SharedNotesTests(OrchestrationTests):
 
     def test_old_confirmed_receipt_is_not_backfilled(self):
         from app import digest_key
-        receipt = {'verified':True,'page_id':'old','url':'https://notion.so/old','recipients':['owner@cedar.example'],'email_status':'confirmed','route':'private','suppressed_duplicate':False}
+        receipt = {'verified':True,'page_id':'old','url':'https://notion.so/old','recipients':['owner@northwind.example'],'email_status':'confirmed','route':'private','suppressed_duplicate':False}
         key = 'occurrence/' + digest_key('calendar','uid','2026-11-10T10:00:00Z')
         self.store.items[key] = ({'recording_key':'previous','receipt':receipt},1)
         result = self.post()
@@ -684,20 +791,20 @@ class SharedNotesTests(OrchestrationTests):
         self.assertFalse(any(k.startswith('notes/') for k in self.store.items))
 
     def test_three_capture_owners_have_only_their_own_recording_ids(self):
-        self.event['attendees'].append({'email':'third@cedar.example'})
+        self.event['attendees'].append({'email':'third@northwind.example'})
         first = self.post(); self.assertEqual(first.status_code, 200, first.json)
         note_id = first.json['notes_url'].split('/')[-1]
-        pairs = [('nonattendee@cedar.example','8683e027-f581-40cb-b7c9-7be1c64d2320'),('third@cedar.example','db8c5cd7-ac90-4784-8590-d44ab486bf4d')]
+        pairs = [('nonattendee@northwind.example','8683e027-f581-40cb-b7c9-7be1c64d2320'),('third@northwind.example','db8c5cd7-ac90-4784-8590-d44ab486bf4d')]
         for email, recording_id in pairs:
             self.claims['email'] = email
             result = self.post({**self.payload, 'id':recording_id, 'summary':'later capture'})
             self.assertEqual(result.status_code, 200, result.json)
             self.assertEqual(self.get('/delivery/meetings/' + note_id).json['meeting']['local_recording_ids'], [recording_id])
-        self.claims['email'] = 'owner@cedar.example'
+        self.claims['email'] = 'owner@northwind.example'
         self.assertEqual(self.get('/delivery/meetings/' + note_id).json['meeting']['local_recording_ids'], [self.payload['id']])
         self.assertEqual((self.providers.creates,self.providers.sends), (1,1))
-        self.event['attendees'].append({'email':'late@cedar.example'})
-        self.claims['email'] = 'late@cedar.example'
+        self.event['attendees'].append({'email':'late@northwind.example'})
+        self.claims['email'] = 'late@northwind.example'
         denied = self.post({**self.payload,'id':'0b3b8223-0e19-4c7a-b0b8-abfe874cf6d3'})
         self.assertEqual(denied.status_code,403)
         self.assertNotIn('recipients', denied.json)
@@ -722,10 +829,10 @@ class SharedNotesTests(OrchestrationTests):
 
     def test_legacy_receipt_rejects_later_invitee_without_disclosing_receipt(self):
         from app import digest_key
-        receipt = {'verified':True,'page_id':'secret-page','url':'https://notion.so/secret','recipients':['owner@cedar.example'],'email_status':'confirmed','route':'private'}
+        receipt = {'verified':True,'page_id':'secret-page','url':'https://notion.so/secret','recipients':['owner@northwind.example'],'email_status':'confirmed','route':'private'}
         key = 'occurrence/' + digest_key('calendar','uid','2026-11-10T10:00:00Z')
         self.store.items[key] = ({'recording_key':'previous','receipt':receipt},1)
-        self.claims['email'] = 'nonattendee@cedar.example'
+        self.claims['email'] = 'nonattendee@northwind.example'
         result = self.post()
         self.assertEqual(result.status_code,403)
         self.assertNotIn('secret', str(result.json))
@@ -779,6 +886,7 @@ class SharedNotesTests(OrchestrationTests):
     'REEL_FIREBASE_PROJECT': 'acme-reel',
     'REEL_ALLOWED_ORIGINS': 'https://app.acme.example',
     'REEL_NOTES_BASE_URL': 'https://notes.acme.example/reel/',
+    'NOTION_DELIVERY_OWNERS': 'owner@acme.example',
 })
 class OrganizationTests(unittest.TestCase):
     def setUp(self):
@@ -802,7 +910,7 @@ class OrganizationTests(unittest.TestCase):
                 {'email': 'unanswered@acme.example', 'responseStatus': 'needsAction'},
                 {'email': 'external@example.com'},
                 {'email': 'lookalike@acme.example.evil'},
-                {'email': 'old-organization@cedar.example'},
+                {'email': 'old-organization@northwind.example'},
             ],
             'organizer': {'email': 'owner@acme.example'},
         }
@@ -831,12 +939,17 @@ class OrganizationTests(unittest.TestCase):
     def complete(self, payload=None):
         return self.client.post('/delivery/complete', json=payload or self.payload, headers=self.headers)
 
-    def assert_recap(self, recipients, notes_url):
+    def assert_recap(self, recipients, notes_url, *, blind=()):
         self.providers.create_draft.assert_called_once()
         message = self.providers.create_draft.call_args.args[1]
         self.assertEqual(message['To'], ', '.join(recipients))
+        self.assertEqual(message.get('Bcc'), ', '.join(blind) if blind else None)
         for part in message.get_payload():
-            self.assertIn(notes_url, part.get_payload(decode=True).decode())
+            body = part.get_payload(decode=True).decode()
+            self.assertIn(notes_url, body)
+            self.assertIn('Notes', body)
+            self.assertNotIn('Full transcript', body)
+            self.assertNotIn('drive.google.com', body)
         self.assertEqual(self.providers.sends, 1)
 
     def test_calendar_recap_and_shared_note_follow_configured_organization(self):
@@ -846,7 +959,9 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(result.json['recipients'], recipients)
         notes_url = result.json['notes_url']
         self.assertTrue(notes_url.startswith('https://notes.acme.example/reel#meetings/reel_'))
-        self.assert_recap(recipients, notes_url)
+        self.assert_recap(['owner@acme.example'], notes_url, blind=[
+            'declined@acme.example', 'external@example.com', 'lookalike@acme.example.evil',
+            'old-organization@northwind.example', 'unanswered@acme.example'])
 
         listing_path = '/delivery/meetings'
         detail_path = listing_path + '/' + notes_url.rsplit('/', 1)[1]
@@ -861,7 +976,7 @@ class OrganizationTests(unittest.TestCase):
             ('forged@acme.example', 404),
             ('external@example.com', 401),
             ('lookalike@acme.example.evil', 401),
-            ('old-organization@cedar.example', 401),
+            ('old-organization@northwind.example', 401),
         ]:
             with self.subTest(email=email):
                 self.claims['email'] = email
@@ -891,7 +1006,7 @@ class OrganizationTests(unittest.TestCase):
     def test_cors_only_advertises_configured_origins(self):
         allowed = 'https://app.acme.example'
         for origin in [allowed, 'https://notes.acme.example', 'https://app.acme.example.evil',
-                       'https://notes.cedar.example']:
+                       'https://library.northwind.example']:
             response = self.client.options('/delivery/complete', headers={'Origin': origin})
             self.assertEqual(response.headers.get('Access-Control-Allow-Origin'), allowed if origin == allowed else None)
 
@@ -1052,9 +1167,9 @@ class CanonicalOneOnOneTests(unittest.TestCase):
             requests=SimpleNamespace(post=Mock(return_value=response)), NOTION_API_BASE='https://api.notion.com/v1',
             NOTION_MOVE_API_VERSION='2026-03-11', NOTION_REQUEST_TIMEOUT_SECONDS=30,
             _notion_headers=lambda version: {'Notion-Version': version},
-            _get_active_team_members=Mock(return_value=[{'name': 'Ana'}]),
-            _detect_1on1_member=Mock(return_value={'name': 'Ana'}),
-            _resolve_one_on_one_db=Mock(return_value=('db', 'ana-source')))
+            _get_active_team_members=Mock(return_value=[{'name': 'Avery'}]),
+            _detect_1on1_member=Mock(return_value={'name': 'Avery'}),
+            _resolve_one_on_one_db=Mock(return_value=('db', 'avery-source')))
         return adapter
 
     @staticmethod
@@ -1063,25 +1178,25 @@ class CanonicalOneOnOneTests(unittest.TestCase):
 
     def test_route_uses_the_teammates_recorded_database(self):
         adapter = self.adapter()
-        self.assertEqual(adapter.one_on_one_route('Morgan / Ana', ['a', 'b']),
-                         {'kind': 'one_on_one', 'data_source_id': 'ana-source'})
+        self.assertEqual(adapter.one_on_one_route('Jordan / Avery', ['a', 'b']),
+                         {'kind': 'one_on_one', 'data_source_id': 'avery-source'})
         adapter.canonical._resolve_one_on_one_db.side_effect = RuntimeError('no database')
-        self.assertIsNone(adapter.one_on_one_route('Morgan / Ana', ['a', 'b']))
+        self.assertIsNone(adapter.one_on_one_route('Jordan / Avery', ['a', 'b']))
         adapter.canonical._detect_1on1_member.return_value = None
-        self.assertIsNone(adapter.one_on_one_route('Morgan / Ana', ['a', 'b']))
+        self.assertIsNone(adapter.one_on_one_route('Jordan / Avery', ['a', 'b']))
 
     def test_unreadable_team_list_waits_instead_of_guessing(self):
         adapter = self.adapter()
         adapter.canonical._get_active_team_members.return_value = []
         with self.assertRaises(ProviderPending):
-            adapter.one_on_one_route('Morgan / Ana', ['a', 'b'])
+            adapter.one_on_one_route('Jordan / Avery', ['a', 'b'])
 
     def test_existing_page_with_the_same_title_counts_as_filed(self):
-        route = {'kind': 'one_on_one', 'data_source_id': 'ana-source'}
-        adapter = self.adapter([self.page('Other call'), self.page(' morgan /  Ana ')])
-        self.assertTrue(adapter.one_on_one_filed(route, 'Morgan / Ana', '2026-11-19T15:30:00Z'))
+        route = {'kind': 'one_on_one', 'data_source_id': 'avery-source'}
+        adapter = self.adapter([self.page('Other call'), self.page(' jordan /  Avery ')])
+        self.assertTrue(adapter.one_on_one_filed(route, 'Jordan / Avery', '2026-11-19T15:30:00Z'))
         url = adapter.canonical.requests.post.call_args.args[0]
-        self.assertTrue(url.endswith('/data_sources/ana-source/query'))
-        self.assertFalse(self.adapter([self.page('Other call')]).one_on_one_filed(route, 'Morgan / Ana', '2026-11-19T15:30:00Z'))
+        self.assertTrue(url.endswith('/data_sources/avery-source/query'))
+        self.assertFalse(self.adapter([self.page('Other call')]).one_on_one_filed(route, 'Jordan / Avery', '2026-11-19T15:30:00Z'))
         with self.assertRaises(ProviderPending):
-            self.adapter(status=500).one_on_one_filed(route, 'Morgan / Ana', '2026-11-19T15:30:00Z')
+            self.adapter(status=500).one_on_one_filed(route, 'Jordan / Avery', '2026-11-19T15:30:00Z')

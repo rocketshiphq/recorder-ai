@@ -157,6 +157,31 @@ test('clicking a reminder scrolls to its meeting and does not join it', async ()
   assert.equal(actionCount, 0);
 });
 
+test('a current signed denial stays explicitly recoverable after the transient notice expires',async()=>{
+  const elements=new Map();const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  const eventID='a'.repeat(64),meeting={id:'meeting-1',title:'Design review',start:new Date(Date.now()-20*60_000).toISOString(),
+    end:new Date(Date.now()+20*60_000).toISOString(),platform:'google_meet'};
+  const snapshot={configured:true,profile:{userID:'owner-a',email:'a@example.com',calendarConnected:true},
+    settings:{participantConsent:true,systemAudioConsent:true,selection:{useAll:true,ids:[]}},meetings:[meeting],recoveryFailures:[],
+    resumeCandidates:[{eventID,meetingID:meeting.id,failureCategory:'lobby_denied',failedAt:new Date(Date.now()-20*60_000).toISOString()}],
+    status:{phase:'idle'},recordings:[]};
+  let onClick;const calls=[];
+  const api={onState:()=>{},state:async()=>snapshot,action:async(name,payload)=>{calls.push([name,payload]);return snapshot;}};
+  const document={getElementById:getElement,createElement:tag=>new Element(tag),querySelectorAll:()=>[],querySelector:()=>null,
+    addEventListener:(name,fn)=>{if(name==='click')onClick=fn;}};
+  vm.runInNewContext(await readFile(new URL('../ui/setup.mjs',import.meta.url),'utf8'),
+    {window:{reelDesktop:api},document,setTimeout,clearTimeout,Intl,Date,Number,String,Array,Set,Boolean,Math,Promise});
+  await new Promise(resolve=>setImmediate(resolve));
+  const row=getElement('meetingsList').children[0],actions=row.children[1],proceed=actions.children.find(item=>item.dataset.action==='continueCloudFailure');
+  assert.ok(proceed,'Persistent recovery is present although the 3-minute prompt is gone.');
+  proceed.closest=selector=>selector==='.meeting-row'?{querySelector:()=>({checked:true})}:null;
+  const eventTarget={dataset:proceed.dataset,closest:selector=>selector==='[data-action]'?proceed:null};
+  onClick({target:eventTarget});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)).map(([name])=>name),['listCaptureWindows']);
+  assert.equal(getElement('manualWindowTitle').textContent,'Continue recording locally');
+});
+
 test('action failure remains visible when the next service pulse rerenders setup', async () => {
   const elements = new Map();
   const getElement = id => { if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id); };
@@ -303,7 +328,8 @@ test('local extractive notes render as plain text without replacing the calendar
   assert.equal(details.children[2].textContent,'<b>Literal transcript words</b>');
   assert.equal(details.children[2].innerHTML,undefined);
   assert.deepEqual(details.children[3].children.map(child=>child.textContent),['0:00 Opening']);
-  assert.match(source,/deterministic extractive notes.*not with an AI model.*leaves the meeting title unchanged/u);
+  assert.match(source,/Keep the recording and notes on this computer/);
+  assert.match(source,/deterministic extractive notes from the transcript and preserves the meeting title/);
 });
 
 test('a late transcript response from a previous owner is not displayed', async () => {
@@ -360,6 +386,28 @@ test('a saved meeting is shared only when its explicit button is selected', asyn
   onClick({target:{closest:selector=>selector==='[data-action]'?transcriptButton:null}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))),['shareRecording',{id:'meeting-id',expectedOwnerUserID:'owner-a',includeTranscript:true,expiry:'week'}]);
+});
+
+test('multi-take notes expose labeled per-take exports and block single-video sharing', async () => {
+  const elements=new Map();const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  const snapshot={configured:true,profile:{userID:'owner-a',email:'a@example.com',calendarConnected:true},
+    settings:{participantConsent:true,systemAudioConsent:true,autoJoin:false,selection:{useAll:true,ids:[]}},meetings:[],status:{phase:'idle'},
+    recordings:[{id:'note-id',title:'Weekly meeting',createdAt:'2026-11-06T12:00:00Z',durationSeconds:9,
+      takes:[{id:'take-one',durationSeconds:9},{id:'take-two',durationSeconds:4}],processing:{phase:'completed',transcriptReady:true}}]};
+  const api={onState:()=>{},state:async()=>snapshot,action:async()=>snapshot};
+  const document={getElementById:getElement,createElement:tag=>new Element(tag),querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){}};
+  vm.runInNewContext(await readFile(new URL('../ui/setup.mjs',import.meta.url),'utf8'),
+    {window:{reelDesktop:api},document,setTimeout,clearTimeout,Intl,Date,Number,String,Array,Set,Boolean,Math,Promise});
+  await new Promise(resolve=>setImmediate(resolve));
+  const controls=getElement('recordingsList').children[0].children[0].children;
+  const trimControls=controls.filter(child=>child.className==='trim-export-controls');
+  const exports=trimControls.map(control=>control.children.at(-1));
+  assert.deepEqual(exports.map(button=>button.textContent),['Trim & export Take 1…','Trim & export Take 2…']);
+  const share=controls.find(child=>child.dataset.action==='shareRecording');
+  assert.equal(share.textContent,'Export each take to share');assert.equal(share.disabled,true);
+  assert.ok(controls.some(child=>child.tagName==='div'&&typeof child.textContent==='string'&&child.textContent.includes('Existing share links still contain only the earlier upload')));
+  assert.equal(controls.some(child=>child.dataset.includeTranscript==='true'),false);
+  assert.equal(controls.some(child=>child.dataset.action==='updateMeetingShareAccess'),false);
 });
 
 test('saved recordings expose rename and clearly local-only deletion controls', async () => {

@@ -14,18 +14,32 @@ render = runpy.run_path(str(ROOT / "scripts/configure-organization.py"))["render
 
 
 class OrganizationConfigurationTests(unittest.TestCase):
-    def test_public_source_contains_both_apps_and_notetaker_services(self):
-        web = ROOT / "web"
-        for page, manifest_name in (("record", "reel"), ("notetaker", "notetaker")):
-            self.assertTrue((web / f"{page}.html").is_file())
-            manifest = json.loads((web / f"{manifest_name}.webmanifest").read_text())
-            self.assertEqual(manifest["start_url"], f"/{page}")
-            for icon in manifest["icons"]:
-                self.assertTrue((web / icon["src"].lstrip("/")).is_file())
-        for path in ("meeting-bot/browser_captions.py", "meeting-bot/captions.py",
-                     "meeting-service/speaker_alignment.py", "delivery-service/slack_recaps.py"):
-            with self.subTest(path=path):
-                self.assertTrue((ROOT / path).is_file())
+    def test_download_pages_default_to_public_releases_and_follow_the_configuration(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = json.loads((ROOT / "organization.example.json").read_text())
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            redirects = [r for h in json.loads((root / "firebase.local.json").read_text())["hosting"]
+                         for r in h.get("redirects", []) if r["source"] in ("/download", "/download.html")]
+            self.assertEqual({r["destination"] for r in redirects},
+                             {"https://github.com/rocketshiphq/recorder-ai/releases/latest"})
+            self.assertNotIn("recorderDownloadURL", json.loads((root / "web/organization.json").read_text()))
+            config.update(recorderDownloadURL="https://downloads.northwind.example/recorder/",
+                          notetakerDownloadURL="https://downloads.northwind.example/notetaker")
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            client = json.loads((root / "web/organization.json").read_text())
+            self.assertEqual(client["recorderDownloadURL"], "https://downloads.northwind.example/recorder")
+            self.assertEqual(client["notetakerDownloadURL"], "https://downloads.northwind.example/notetaker")
+            redirects = [r for h in json.loads((root / "firebase.local.json").read_text())["hosting"]
+                         for r in h.get("redirects", []) if r["source"] in ("/download", "/download.html")]
+            self.assertEqual({r["destination"] for r in redirects}, {"https://downloads.northwind.example/recorder"})
+            config.update(recorderDownloadURL="http://downloads.northwind.example/recorder")
+            source.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                render(source, root=root)
 
     def test_second_organization_clients_rules_and_backend_match(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -142,6 +156,18 @@ class OrganizationConfigurationTests(unittest.TestCase):
                 with self.subTest(hosts=hosts), self.assertRaisesRegex(ValueError, "legacyViewerHosts"):
                     source.write_text(json.dumps(config | {"legacyViewerHosts": hosts}))
                     render(source, root=root)
+
+    def test_branded_team_workspace_receives_the_meeting_relay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = json.loads((ROOT / "organization.example.json").read_text())
+            config["notesBaseURL"] = "https://team.example/reel"
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            manifest = json.loads((root / ".reel/browser-extension/manifest.json").read_text())
+            self.assertIn("https://team.example/notetaker*", manifest["content_scripts"][-1]["matches"])
+            self.assertNotIn("https://team.example/*", manifest["host_permissions"])
 
     def test_extension_manifest_targets_the_configured_web_host(self):
         extension = ROOT / "browser-extension"

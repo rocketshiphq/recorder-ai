@@ -1,0 +1,183 @@
+"""Serial GCE consumer for metadata-only Meet dispatch markers."""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from google.api_core.exceptions import NotFound, PreconditionFailed
+from google.cloud import storage
+
+MARKER_NAME = re.compile(r'ready/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.json')
+OWNER_HASH = re.compile(r'[0-9a-f]{64}')
+
+STOPPING = False
+
+
+def stop(_signal, _frame):
+    global STOPPING
+    STOPPING = True
+
+
+def run_worker(uri, *, expired=False):
+    with subprocess.Popen([sys.executable, str(Path(__file__).with_name('worker.py'))],
+                          env={**os.environ, 'BOT_GCE_PILOT_WORKER': '1',
+                               'BOT_PAYLOAD_GCS_URI': uri,
+                               'BOT_GCE_REPORT_EXPIRY': '1' if expired else '0'}) as worker:
+        while not STOPPING:
+            try:
+                return worker.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                continue
+        if worker.poll() is None:
+            worker.terminate()
+        worker.wait()
+
+
+def read_marker(marker, owner_hashes):
+    match = MARKER_NAME.fullmatch(marker.name)
+    if not match:
+        return
+    try:
+        if not marker.size or marker.size > 1024:
+            raise ValueError
+        data = json.loads(marker.download_as_bytes(if_generation_match=marker.generation, timeout=8))
+        execution = match[1]
+        owner = data['owner_hash']
+        deadline = datetime.fromisoformat(data['entry_deadline'])
+        if (execution != data['execution_id'] or not OWNER_HASH.fullmatch(owner)
+                or (owner_hashes is not None and owner not in owner_hashes)
+                or deadline.tzinfo is None):
+            raise ValueError
+    except (NotFound, PreconditionFailed):
+        return
+    except (ValueError, KeyError, TypeError):
+        remove(marker)
+        print('Rejected invalid Meet queue marker', flush=True)
+        return
+    return deadline, owner, execution
+
+
+def consume(marker, metadata, output):
+    deadline, owner, execution = metadata
+    prefix = f'reel-meetings/bot/{owner}/{execution}/'
+    claim = output.blob(prefix + 'execution.lock')
+    if claim.exists(timeout=8):
+        remove(marker)
+        return False
+    if STOPPING:
+        return False
+    expired = datetime.now(timezone.utc) >= deadline
+    result = run_worker(f'gs://{output.name}/{prefix}payload.json', expired=expired)
+    # A previous worker may have died after its immutable claim. Its room
+    # cannot be requested again. Unclaimed expiry reports stay queued until
+    # the service acknowledges them, including after a worker restart.
+    if result == 0 or claim.exists(timeout=8):
+        remove(marker)
+        return not expired
+    return False
+
+
+def remove(marker):
+    try:
+        marker.delete(if_generation_match=marker.generation, timeout=8)
+    except (NotFound, PreconditionFailed):
+        pass
+
+
+def poll_queue(client, queue, output, owner_hashes):
+    pending = []
+    seen = False
+    for marker in client.list_blobs(queue, prefix='ready/', timeout=8):
+        if not MARKER_NAME.fullmatch(marker.name):
+            continue
+        seen = True
+        if STOPPING:
+            return False
+        try:
+            if metadata := read_marker(marker, owner_hashes):
+                pending.append((metadata, marker))
+        except Exception:
+            print('Meet queue marker could not be read; retaining it for retry', flush=True)
+    now = datetime.now(timezone.utc)
+    # Prioritize the nearest live deadline. Refresh the queue after any job
+    # so work arriving during a meeting takes part in the next selection.
+    pending.sort(key=lambda item: (item[0][0] <= now, item[0][0], item[0][2]))
+    for metadata, marker in pending:
+        if STOPPING:
+            break
+        try:
+            if consume(marker, metadata, output):
+                break
+        except Exception:
+            print('Meet queue marker could not be processed; retaining it for retry', flush=True)
+    return not seen
+
+
+def poweroff_idle_host():
+    try:
+        subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/systemctl', 'poweroff', '--no-block'],
+                       check=True, timeout=5)
+        print('Meet worker idle poweroff requested', flush=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        print('Meet worker idle poweroff failed; polling will resume', flush=True)
+        return False
+
+
+def main():
+    team = os.environ.get('BOT_GCE_TEAM_ENABLED') == '1'
+    owner_hashes = None if team else set(os.environ.get('BOT_GCE_PILOT_OWNER_HASHES', '').split(','))
+    host_lock = Path(os.environ['BOT_GCE_PILOT_HOST_LOCK'])
+    idle_seconds = int(os.environ.get('BOT_GCE_IDLE_SECONDS', '0'))
+    if (not host_lock.is_absolute() or (owner_hashes is not None
+            and not all(OWNER_HASH.fullmatch(owner) for owner in owner_hashes)) or idle_seconds < 0
+            or not Path(os.environ['BOT_GOOGLE_CHROME_PROFILE_DIR']).is_absolute()
+            or not os.environ.get('BOT_GOOGLE_ACCOUNT_EMAIL')
+            or os.environ.get('BOT_GOOGLE_AUTH_STATE_URI')
+            or os.environ['BOT_GCE_PILOT_BUCKET'] == os.environ['BOT_BUCKET']):
+        raise SystemExit('Invalid Meet pilot worker configuration')
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    client = storage.Client()
+    queue = client.bucket(os.environ['BOT_GCE_PILOT_BUCKET'])
+    output = client.bucket(os.environ['BOT_BUCKET'])
+    idle_since = None
+    # Interactive Chrome setup must use this same lock. Keep it separate
+    # from the profile's own directory lock held by the worker.
+    with host_lock.open('a') as lock:
+        while not STOPPING:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                idle_since = None
+                time.sleep(3)
+                continue
+            try:
+                empty = poll_queue(client, queue, output, owner_hashes)
+                if idle_seconds and empty and not STOPPING:
+                    now = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now
+                    elif now - idle_since >= idle_seconds:
+                        if poweroff_idle_host():
+                            return
+                        idle_since = None
+                else:
+                    idle_since = None
+            except Exception:
+                idle_since = None
+                print('Meet queue access failed; polling will resume', flush=True)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            if not STOPPING:
+                time.sleep(3)
+
+
+if __name__ == '__main__':
+    main()

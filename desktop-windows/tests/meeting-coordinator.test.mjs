@@ -14,7 +14,7 @@ function fixture(overrides = {}) {
   let time = start;
   let profile = { userID: 'firebase-owner', email, calendarConnected: true };
   let settings = { ownerUserID: 'firebase-owner', autoJoin: true, participantConsent: true,
-    systemAudioConsent: true, selection: { useAll: true, ids: [] } };
+    systemAudioConsent: true, automaticMicrophone: false, selection: { useAll: true, ids: [] } };
   let meetings = [meeting()];
   const authListeners = new Set();
   const auth = { getProfile: () => profile, onStateChange: listener => { authListeners.add(listener); return () => authListeners.delete(listener); } };
@@ -60,6 +60,33 @@ test('scheduled join starts exact owned window capture only after native joined 
   assert.equal(f.calls.complete.length, 0);
   assert.equal(JSON.stringify(f.coordinator.getState()).includes('abc-defg-hij'), false);
   assert.equal(JSON.stringify(f.coordinator.getState()).includes('12345'), false);
+});
+
+test('scheduled local capture waits for an audio choice and includes the microphone when granted', async () => {
+  const f = fixture();
+  f.setSettings({ automaticMicrophone: undefined });
+  await f.coordinator.refresh(); await f.coordinator.tick();
+  assert.equal(f.calls.join.length, 0);
+  f.setSettings({ automaticMicrophone: true });
+  await f.coordinator.refresh(); await f.coordinator.tick();
+  assert.equal(f.calls.join.length, 1);
+  assert.equal(f.calls.start[0].microphone, true);
+  assert.equal(f.calls.start[0].systemAudio, true);
+});
+
+test('attended microphone denial releases the route and reports the cause', async () => {
+  const denied=Object.assign(Error('Microphone permissions denied'), {code:'microphone_unavailable'});
+  const f=fixture({start:async args=>{
+    assert.equal(args.microphone,true);
+    assert.equal(args.systemAudio,true);
+    throw denied;
+  }});
+  const call={state:'attended_call',hwnd:'412',pid:42,processStart:'1234',room:meeting().joinURL};
+  f.native.discoverAttended=async()=>call;
+  let releases=0;
+  await assert.rejects(f.coordinator.startAttended(call,{meeting:meeting(),begin:async()=>{},release:async()=>{releases++;}},()=>true,true),denied);
+  assert.equal(releases,1);
+  assert.equal(f.coordinator.getState().reason,'microphone_unavailable');
 });
 
 test('stopping at event deadline saves before completion and persists owner-scoped dedup', async () => {
@@ -477,4 +504,62 @@ test('each manual join chooses its own microphone and a denied mic never silentl
   assert.equal(f.coordinator.getState().phase, 'capturing');
   assert.deepEqual(inputs.map(input => input.microphone), [true, false]);
   await f.coordinator.cancel();
+});
+
+test('attended capture borrows verified window, saves on source loss and never closes the attendee’s browser',async()=>{
+  const f=fixture(),call={state:'attended_call',hwnd:'412',pid:42,processStart:'1234',room:meeting().joinURL};
+  let source=call;
+  f.native.discoverAttended=async()=>source;
+  const reports=[];
+  const route={meeting:meeting(),begin:async()=>reports.push('begin'),started:async()=>reports.push('recording'),
+    release:async()=>reports.push('release'),end:async({recording,stopReason})=>reports.push([recording?.playable,stopReason])};
+  await f.coordinator.startAttended(call,route,()=>true);
+  assert.deepEqual(reports,['begin','recording']);
+  assert.equal(f.coordinator.getState().phase,'capturing');assert.equal(f.calls.join.length,0);
+  assert.equal(f.calls.start[0].hwnd,'412');assert.equal(await f.calls.start[0].confirmSource(),true);
+  source={...call,room:'https://meet.google.com/zzz-yyyy-xxx'};
+  await f.coordinator.checkAttended();
+  assert.equal(f.calls.close.length,0);assert.equal(f.calls.stop.length,1);
+  assert.deepEqual(reports.at(-1),[true,'source_lost']);
+});
+test('a different active room after acquiring the lease releases it without capturing',async()=>{
+  const f=fixture(),call={state:'attended_call',hwnd:'412',pid:42,processStart:'1234',room:meeting().joinURL};
+  let source=call,released=0;
+  f.native.discoverAttended=async()=>source;
+  await assert.rejects(f.coordinator.startAttended(call,{meeting:meeting(),begin:async()=>{source={state:'ambiguous_window'};},
+    release:async()=>released++},()=>true));
+  assert.equal(released,1);assert.equal(f.calls.start.length,0);assert.equal(f.calls.close.length,0);
+});
+test('attended source monitoring stops capture while the recording report is still pending',async()=>{
+  const f=fixture(),call={state:'attended_call',hwnd:'412',pid:42,processStart:'1234',room:meeting().joinURL};
+  const report=deferred(), source=deferred();
+  let discoveries=0, ended=0;
+  f.native.discoverAttended=async()=> ++discoveries>2 ? source.promise : call;
+  const route={meeting:meeting(),begin:async()=>{},started:async()=>report.promise,end:async()=>{ended++;}};
+  const startRecording=f.coordinator.startAttended(call,route,()=>true);
+  await tickLoop();
+  assert.equal(f.coordinator.getState().phase,'capturing');
+  const checks=Promise.all([f.coordinator.checkAttended(),f.coordinator.checkAttended()]);
+  assert.equal(discoveries,3);
+  source.resolve({state:'no_attended_call'});
+  await tickLoop();
+  assert.equal(f.calls.stop.length,1);
+  assert.equal(ended,0);
+  report.resolve();
+  await Promise.all([startRecording,checks]);
+  assert.equal(ended,1);
+});
+test('attended source monitoring stops capture if native verification stalls',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture(),call={state:'attended_call',hwnd:'412',pid:42,processStart:'1234',room:meeting().joinURL};
+  f.native.discoverAttended=async()=>call;
+  await f.coordinator.startAttended(call,{meeting:meeting(),begin:async()=>{},started:async()=>{},end:async()=>{}},()=>true);
+  f.native.discoverAttended=()=>new Promise(()=>{});
+  const check=f.coordinator.checkAttended();
+  t.mock.timers.tick(2_999);
+  assert.equal(f.calls.stop.length,0);
+  t.mock.timers.tick(1);
+  await check;
+  assert.equal(f.calls.stop.length,1);
+  assert.equal(f.coordinator.getState().reason,'meeting_uncertain');
 });

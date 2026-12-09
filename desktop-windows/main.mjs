@@ -1,4 +1,4 @@
-import {app,BrowserWindow,clipboard,desktopCapturer,dialog,ipcMain,Menu,Notification,safeStorage,shell} from 'electron';
+import {app,BrowserWindow,clipboard,desktopCapturer,dialog,ipcMain,Menu,Notification,powerMonitor,safeStorage,shell} from 'electron';
 import {execFile,spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync,mkdirSync,readdirSync,readFileSync} from 'node:fs';
@@ -9,14 +9,17 @@ import {organizationConfig} from '../web/reel/organization.js';
 import {createWindowsAuth} from './src/auth.mjs';
 import {discoverOutlookMeetings} from './src/outlook-calendar.mjs';
 import {discoverGoogleMeetings} from './src/google-calendar.mjs';
+import {createAttendedPrompt} from './src/attended-prompt.mjs';
+import {createAttendedRouting} from './src/attended-routing.mjs';
 import {createMeetingCoordinator} from './src/meeting-coordinator.mjs';
 import {createNativeBridge} from './src/native-bridge.mjs';
 import {createLocalRecordingStore} from './src/local-recordings.mjs';
 import {createWindowsRecorder} from './src/recorder.mjs';
 import {createManualWindowCapture} from './src/manual-window-capture.mjs';
 import {createDrawingOverlay} from './src/drawing-overlay.mjs';
-import {createCompanionStartup,createDesktopService,desktopBrowserAppArguments,desktopLaunchAction,desktopProductURL} from './src/desktop-service.mjs';
+import {createCompanionStartup,createDesktopService,desktopBrowserAppArguments,desktopLaunchAction,desktopLocalCaptureRequest,desktopProductURL} from './src/desktop-service.mjs';
 import {createMeetingProcessor} from './src/meeting-processing.mjs';
+import {createAttendeeCopyDelivery} from './src/attendee-copy.mjs';
 import {createLocalWhisper} from './src/local-whisper.mjs';
 import {createMeetingShare} from './src/meeting-share.mjs';
 import {createMeetingReminders,meetingReminderIDFromActivation} from './src/meeting-reminders.mjs';
@@ -31,7 +34,7 @@ try {
 
 const TOAST_APP_ID='RocketShipHQ.Reel.Companion';
 const TOAST_ACTIVATOR_CLSID='{A4E2C27A-6732-45DA-B357-C33516B7901B}';
-let window,service,bridge,assets,localWhisper,poll,reminderPoll,quitting=false,shutdown=null,queuedReminderMeetingID=null;
+let window,service,bridge,assets,localWhisper,poll,attendedPoll,reminderPoll,quitting=false,shutdown=null,queuedReminderMeetingID=null,queuedLocalCaptureRequest;
 let auth,store,reminders,reminderTasks,reminderTriggerOnly=false,pendingReminderTokens=[];
 function reminderTriggerFromArgs(args=[]) {
   const found=args.filter(arg=>typeof arg==='string'&&arg.startsWith('--meeting-reminder-trigger='))
@@ -83,11 +86,21 @@ function focusMeetingReminder(meetingID) {
   queuedReminderMeetingID=null;window.show();window.focus();
   window.webContents.send('reel-desktop:meeting-reminder',meetingID);
 }
+function focusLocalCaptureRequest(request=null) {
+  if(!window || window.isDestroyed() || !assets || window.webContents.getURL()!==assets.origin+'/') {
+    queuedLocalCaptureRequest=request??{eventID:null,mode:'record'};return;
+  }
+  queuedLocalCaptureRequest=undefined;window.show();window.focus();
+  window.webContents.send('reel-desktop:open-local-capture',request??{eventID:null,mode:'record'});
+}
 // Electron uses this internal name for the existing userData directory.
 app.setName('Reel');
 if(process.platform==='win32') {
   if(process.windowsStore!==true) app.setAppUserModelId(TOAST_APP_ID);
   app.setToastActivatorCLSID(TOAST_ACTIVATOR_CLSID);
+  // MSIX registers this scheme in its manifest. Portable installs register the
+  // same scoped fallback route in the current user's protocol handlers.
+  if(process.windowsStore!==true && app.isPackaged) app.setAsDefaultProtocolClient('reel-notetaker');
 }
 // Chromium and Reel must share the deployment scope before the instance lock and app readiness.
 const organizationKey=org ? createHash('sha256').update(`${org.projectID}\n${org.allowedEmailDomain}`).digest('hex') : 'local';
@@ -100,6 +113,8 @@ app.commandLine.appendSwitch('autoplay-policy','no-user-gesture-required');
 if(!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance',(_event,commandLine)=>{
+    const localCaptureRequest=desktopLocalCaptureRequest(commandLine);
+    if(localCaptureRequest) { focusLocalCaptureRequest(localCaptureRequest); return; }
     const reminderToken=reminderTriggerFromArgs(commandLine);
     if(reminderToken) {
       pendingReminderTokens.push(reminderToken);
@@ -119,7 +134,7 @@ else {
     if(quitting) return;
     event.preventDefault();
     if(shutdown) return;
-    clearInterval(poll);
+    clearInterval(poll);clearInterval(attendedPoll);
     clearInterval(reminderPoll);
     shutdown=(async()=>{
       try {
@@ -135,11 +150,13 @@ else {
   });
   // Top-level await app.whenReady() deadlocks Electron's ESM startup on the tested Windows runtime.
   app.whenReady().then(async()=>{
+    const openLocalCapture=desktopLocalCaptureRequest(process.argv);
     const action=desktopLaunchAction(process.argv);
     if(action && await openProductEntry(action)) { app.quit(); return; }
     const triggerToken=reminderTriggerFromArgs(process.argv),openReminderID=reminderOpenFromArgs(process.argv);
     if(openReminderID) queuedReminderMeetingID=openReminderID;
     await run({triggerOnly:Boolean(triggerToken||hasReminderTriggerMarker()),triggerToken});
+    if(openLocalCapture) focusLocalCaptureRequest(openLocalCapture);
   }).catch(async()=>{
     await dialog.showMessageBox({type:'error',title:'Notetaker AI Companion could not start',message:'Notetaker AI Companion could not load its local desktop components. Reopen it or use the browser apps.'});
     quitting=true;app.quit();
@@ -270,6 +287,9 @@ async function run({triggerOnly=false,triggerToken=null}={}) {
   localWhisper=auth&&typeof ipcMain.on==='function' ? createLocalWhisper({BrowserWindow,ipcMain,origin:assets.localAIOrigin,ownerID:()=>auth?.getProfile()?.userID??null}) : null;
   const processor=auth ? createMeetingProcessor({auth,store,speechURL:org.speechServiceURL,deliveryURL:org.deliveryServiceURL,allowedEmailDomain:org.allowedEmailDomain,
     localTranscribe:localWhisper?.transcribe,modeForOwner:ownerUserID=>store.getSettings(ownerUserID)?.localTranscription?'local':'cloud'}) : null;
+  const attendeeCopies=auth ? createAttendeeCopyDelivery({auth,store,serviceURL:org.meetingServiceURL,onState:()=>{
+    if(window && !window.isDestroyed() && service) window.webContents.send('reel-desktop:state',service.state());
+  }}) : null;
   const meetingShare=auth && org ? createMeetingShare({auth,store,org,copy:value=>clipboard.writeText(value)}) : null;
   const recorder=createWindowsRecorder({BrowserWindow,desktopCapturer,ipcMain,store,origin,
     defaultRenderEndpoint: bridge?.defaultRenderEndpoint,
@@ -277,16 +297,32 @@ async function run({triggerOnly=false,triggerToken=null}={}) {
     openDrawingOverlay: bridge ? options=>createDrawingOverlay({BrowserWindow,origin,getDrawingTarget:bridge.getDrawingTarget},options) : null,
     onCompleted:({ownerUserID,recording})=>{ const processing=store.getProcessing({ownerUserID,id:recording.id});
       if (!shutdown && auth?.getProfile()?.userID===ownerUserID && processing?.meeting?.manual!==true && processing?.phase==='pending') void processor.process({ownerUserID,id:recording.id}).catch(()=>{}); },
-    onFailure:()=>{void service?.action('stopRecording').catch(()=>{});},
-    onSourceEnded:()=>service?.action('stopRecording')});
+    onFailure:(_error,{ownerUserID,manual})=>{void service?.action(manual?'stopWindowRecording':'stopRecording',
+      {expectedOwnerUserID:ownerUserID,stopReason:'capture_failed'}).catch(()=>{});},
+    onSourceEnded:({ownerUserID,manual})=>service?.action(manual?'stopWindowRecording':'stopRecording',
+      {expectedOwnerUserID:ownerUserID,stopReason:'source_lost'})});
   const manualCapture=auth ? createManualWindowCapture({desktopCapturer,recorder,
     getProfile:()=>auth.getProfile(),
+    verifyMeetingWindow:bridge?.verifyMeetingWindow,
     getExcludedWindowHandles:()=>BrowserWindow.getAllWindows().flatMap(item=>{
       try { const nativeHandle=item.getNativeWindowHandle();return nativeHandle.length>=8?[nativeHandle.readBigUInt64LE().toString()]:[]; }
       catch { return []; }
     }),
-    onState:()=>{if(window && !window.isDestroyed() && service) window.webContents.send('reel-desktop:state',service.state());}}) : null;
-  service=createDesktopService({auth,org,store,processor,localSummarize:localWhisper?.summarize,shareMeeting:meetingShare,reminderScheduler:reminders,manualCapture,discover:discoverGoogleMeetings,discoverOutlook:discoverOutlookMeetings,
+    onState:()=>{if(window && !window.isDestroyed() && service) window.webContents.send('reel-desktop:state',service.state());},
+    onFinished:info=>service?.finishContinuation(info)}) : null;
+  let locked=false, sleeping=false;
+  const attended=auth && bridge?.discoverAttended ? {
+    discover:bridge.discoverAttended,createRouting:createAttendedRouting,
+    suspended:()=>locked || sleeping || powerMonitor.getSystemIdleState(1)==='locked',
+    prompt:createAttendedPrompt({BrowserWindow,ipcMain,origin})
+  } : null;
+  if (attended) {
+    powerMonitor.on('lock-screen',()=>{locked=true;service?.resetAttended();});
+    powerMonitor.on('unlock-screen',()=>{locked=false;});
+    powerMonitor.on('suspend',()=>{sleeping=true;service?.resetAttended();});
+    powerMonitor.on('resume',()=>{sleeping=false;});
+  }
+  service=createDesktopService({auth,org,store,processor,attendeeCopies,attended,localSummarize:localWhisper?.summarize,shareMeeting:meetingShare,reminderScheduler:reminders,manualCapture,discover:discoverGoogleMeetings,discoverOutlook:discoverOutlookMeetings,
     createCoordinator:auth ? options=>createMeetingCoordinator({...options,native:bridge,recorder}) : null,
     openExternal:value=>shell.openExternal(value),openProduct:openProductEntry,
     openRecording:async file=>{ const error=await shell.openPath(file); if(error) throw Error('Could not open the recording.'); },
@@ -349,6 +385,8 @@ async function run({triggerOnly=false,triggerToken=null}={}) {
   ]));
   await window.loadURL(origin+'/');window.show();
   if(queuedReminderMeetingID) focusMeetingReminder(queuedReminderMeetingID);
+  if(queuedLocalCaptureRequest!==undefined) { const request=queuedLocalCaptureRequest;queuedLocalCaptureRequest=undefined;focusLocalCaptureRequest(request||null); }
+  if (attended) attendedPoll=setInterval(()=>void service.pollAttended().catch(()=>{}),1000);
   poll=setInterval(()=>void service.pulse().catch(()=>{}),20_000);
   reminderPoll=setInterval(processPendingReminderTriggers,500);
   void service.pulse().catch(()=>{});

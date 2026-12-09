@@ -19,8 +19,8 @@ class FolderPromptMcpTests(WorkspaceTests):
         status, data = self.call('owner', 'POST', 'shared-folders', {'create': 'Peak account'})
         folder = data['created']
         self.assertEqual(self.call('lena', 'GET', 'meetings/' + MEETING)[0], 404)
-        status, data = self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'Lena@cedar.example', 'role': 'viewer'})
-        self.assertEqual(data['invitations']['emailed'], ['lena@cedar.example'])
+        status, data = self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'Lena@northwind.example', 'role': 'viewer'})
+        self.assertEqual(data['invitations']['emailed'], ['lena@northwind.example'])
         self.assertEqual(self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_meeting': MEETING})[0], 200)
         status, data = self.call('lena', 'GET', 'meetings/' + MEETING)
         view = data['meeting']['workspace']
@@ -30,11 +30,11 @@ class FolderPromptMcpTests(WorkspaceTests):
         self.assertEqual([f['name'] for f in self.folders('lena')], ['Peak account'])
         # Members cannot reshare or rename; editors can.
         self.assertEqual(self.call('lena', 'POST', 'shared-folders', {'id': folder, 'rename': 'Mine'})[0], 403)
-        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'lena@cedar.example', 'role': 'editor'})
+        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'lena@northwind.example', 'role': 'editor'})
         self.assertTrue(self.workspace('lena')['can_edit'])
         self.assertEqual(self.providers.sends, 1)
         # A member can leave; the meeting disappears from their list.
-        self.call('lena', 'POST', 'shared-folders', {'id': folder, 'remove_member': 'lena@cedar.example'})
+        self.call('lena', 'POST', 'shared-folders', {'id': folder, 'remove_member': 'lena@northwind.example'})
         self.assertEqual(self.call('lena', 'GET', 'meetings/' + MEETING)[0], 404)
         self.assertEqual(self.call('lena', 'GET', 'meetings')[1]['meetings'], [])
         self.assertEqual(self.folders('lena'), [])
@@ -42,19 +42,19 @@ class FolderPromptMcpTests(WorkspaceTests):
     def test_only_someone_from_the_meeting_can_put_it_in_a_shared_folder(self):
         folder = self.call('owner', 'POST', 'shared-folders', {'create': 'Clients'})[1]['created']
         self.assertEqual(self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_meeting': OTHER})[0], 403)
-        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'ana@cedar.example', 'role': 'editor'})
-        self.assertEqual(self.call('ana', 'POST', 'shared-folders', {'id': folder, 'add_meeting': OTHER})[0], 200)
+        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'avery@northwind.example', 'role': 'editor'})
+        self.assertEqual(self.call('avery', 'POST', 'shared-folders', {'id': folder, 'add_meeting': OTHER})[0], 200)
         # An editor who isn't the folder's owner can't bring more people in.
-        self.assertEqual(self.call('ana', 'POST', 'shared-folders', {'id': folder, 'add_member': 'zed@cedar.example'})[0], 403)
+        self.assertEqual(self.call('avery', 'POST', 'shared-folders', {'id': folder, 'add_member': 'zed@northwind.example'})[0], 403)
         self.assertEqual(self.call('owner', 'GET', 'meetings/' + OTHER)[0], 200)
         self.assertEqual(self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'x@example.com'})[0], 400)
 
     def test_deleting_a_shared_folder_removes_access_but_not_direct_shares(self):
         folder = self.call('owner', 'POST', 'shared-folders', {'create': 'Temp'})[1]['created']
-        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'lena@cedar.example'})
-        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'zed@cedar.example'})
+        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'lena@northwind.example'})
+        self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_member': 'zed@northwind.example'})
         self.call('owner', 'POST', 'shared-folders', {'id': folder, 'add_meeting': MEETING})
-        self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['zed@cedar.example']})
+        self.call('owner', 'POST', f'meetings/{MEETING}/share', {'add': ['zed@northwind.example']})
         self.assertEqual(self.call('lena', 'POST', 'shared-folders', {'id': folder, 'delete': True})[0], 403)
         self.call('owner', 'POST', 'shared-folders', {'id': folder, 'delete': True})
         self.assertEqual(self.call('lena', 'GET', 'meetings/' + MEETING)[0], 404)
@@ -66,13 +66,13 @@ class FolderPromptMcpTests(WorkspaceTests):
         self.call('owner', 'POST', 'prompts', {'save': {'title': 'Weekly wins', 'text': 'List wins this week', 'scope': 'all', 'team': True}})
         mine = self.call('owner', 'GET', 'prompts')[1]
         self.assertEqual([p['title'] for p in mine['mine']], ['Follow-up'])
-        ana = self.call('ana', 'GET', 'prompts')[1]
-        self.assertEqual((ana['mine'], [(p['title'], p['mine']) for p in ana['team']]), ([], [('Weekly wins', False)]))
-        team_id = ana['team'][0]['id']
-        self.call('ana', 'POST', 'prompts', {'delete': team_id})
-        self.assertEqual(len(self.call('ana', 'GET', 'prompts')[1]['team']), 1)
+        avery = self.call('avery', 'GET', 'prompts')[1]
+        self.assertEqual((avery['mine'], [(p['title'], p['mine']) for p in avery['team']]), ([], [('Weekly wins', False)]))
+        team_id = avery['team'][0]['id']
+        self.call('avery', 'POST', 'prompts', {'delete': team_id})
+        self.assertEqual(len(self.call('avery', 'GET', 'prompts')[1]['team']), 1)
         self.call('owner', 'POST', 'prompts', {'delete': team_id})
-        self.assertEqual(self.call('ana', 'GET', 'prompts')[1]['team'], [])
+        self.assertEqual(self.call('avery', 'GET', 'prompts')[1]['team'], [])
         self.assertEqual(self.call('owner', 'POST', 'prompts', {'save': {'title': '', 'text': 'x', 'scope': 'all'}})[0], 400)
 
     def mcp(self, token, method, params=None, id=1):
@@ -101,7 +101,7 @@ class FolderPromptMcpTests(WorkspaceTests):
         listed = json.loads(self.mcp(token, 'tools/call', {'name': 'list_meetings', 'arguments': {}})[1]['result']['content'][0]['text'])
         self.assertEqual([m['meeting_id'] for m in listed], [MEETING])
         meeting = json.loads(self.mcp(token, 'tools/call', {'name': 'get_meeting', 'arguments': {'meeting_id': MEETING}})[1]['result']['content'][0]['text'])
-        self.assertEqual((meeting['transcript'], meeting['title']), ('Ana: Hello', 'Weekly call'))
+        self.assertEqual((meeting['transcript'], meeting['title']), ('Avery: Hello', 'Weekly call'))
         self.assertEqual(self.mcp(token, 'tools/call', {'name': 'get_meeting', 'arguments': {'meeting_id': OTHER}})[1]['error']['code'], -32601)
         items = json.loads(self.mcp(token, 'tools/call', {'name': 'list_action_items', 'arguments': {}})[1]['result']['content'][0]['text'])
         self.assertEqual([i['task'] for i in items], ['Send the report.'])
@@ -114,21 +114,21 @@ class FolderPromptMcpTests(WorkspaceTests):
 
 def test_invite_recipients_keep_declined_people_but_not_rooms():
     from app import internal_recipients
-    event = {'organizer': {'email': 'morgan@cedar.example'}, 'attendees': [
-        {'email': 'ana@cedar.example', 'responseStatus': 'declined'},
-        {'email': 'bo@cedar.example', 'responseStatus': 'accepted'},
+    event = {'organizer': {'email': 'jordan@northwind.example'}, 'attendees': [
+        {'email': 'avery@northwind.example', 'responseStatus': 'declined'},
+        {'email': 'bo@northwind.example', 'responseStatus': 'accepted'},
         {'email': 'room-1@resource.calendar.google.com', 'resource': True},
         {'email': 'client@example.com'}]}
     import os
-    os.environ.setdefault('REEL_ORGANIZATION_DOMAIN', 'cedar.example')
-    assert internal_recipients(event) == ['ana@cedar.example', 'bo@cedar.example', 'morgan@cedar.example']
+    os.environ.setdefault('REEL_ORGANIZATION_DOMAIN', 'northwind.example')
+    assert internal_recipients(event) == ['avery@northwind.example', 'bo@northwind.example', 'jordan@northwind.example']
 
 
 def test_notion_filing_is_limited_to_listed_owners(monkeypatch):
     from app import notion_filing_allowed
     monkeypatch.delenv('NOTION_DELIVERY_OWNERS', raising=False)
-    assert notion_filing_allowed('ana@cedar.example')
-    monkeypatch.setenv('NOTION_DELIVERY_OWNERS', 'morgan@cedar.example')
-    assert notion_filing_allowed('Morgan@cedar.example') and not notion_filing_allowed('ana@cedar.example')
-    # Ana's bot recorded a call Morgan was invited to: it is filed as before.
-    assert notion_filing_allowed('ana@cedar.example', ['ana@cedar.example', 'morgan@cedar.example'])
+    assert not notion_filing_allowed('avery@northwind.example')
+    monkeypatch.setenv('NOTION_DELIVERY_OWNERS', 'jordan@northwind.example')
+    assert notion_filing_allowed('Jordan@northwind.example') and not notion_filing_allowed('avery@northwind.example')
+    # A listed invitee is enough to authorize filing.
+    assert notion_filing_allowed('avery@northwind.example', ['avery@northwind.example', 'jordan@northwind.example'])

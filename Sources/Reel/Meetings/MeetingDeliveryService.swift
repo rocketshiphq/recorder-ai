@@ -17,7 +17,7 @@ enum MeetingDeliveryService {
         }
     }
     private struct Response: Decodable {
-        let verified: Bool; let email_status: String
+        let verified: Bool; let email_status: String; let notes_url: String?
     }
     private struct Rejection: Decodable { let code: String }
 
@@ -71,9 +71,12 @@ enum MeetingDeliveryService {
         let data = try await request(path: "delivery/complete", method: "POST", body: body, owner: owner, stillCurrent: stillCurrent)
         let response = try JSONDecoder().decode(Response.self, from: data)
         let receipt = try JSONDecoder().decode(MeetingDeliveryReceipt.self, from: data)
-        guard response.verified, response.email_status == "confirmed", !receipt.pageID.isEmpty,
-              let url = URL(string: receipt.url), url.scheme == "https",
-              ["www.notion.so", "notion.so", "app.notion.com"].contains(url.host ?? ""),
+        let url = URL(string: receipt.url)
+        let notionPage = !receipt.pageID.isEmpty && url?.scheme == "https"
+            && ["www.notion.so", "notion.so", "app.notion.com"].contains(url?.host ?? "")
+        let privateNote = receipt.route == "reel" && receipt.pageID.isEmpty && receipt.url.isEmpty
+            && response.notes_url?.range(of: #"^https://[^\s#]+#meetings/reel_[a-f0-9]{64}$"#, options: .regularExpression) != nil
+        guard response.verified, response.email_status == "confirmed", notionPage || privateNote,
               receipt.recipients.allSatisfy(CloudConfig.default.permits(email:)) else { throw CloudError.message("Meeting delivery did not return a verified receipt.") }
         return receipt
     }

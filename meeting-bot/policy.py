@@ -58,7 +58,7 @@ def validate_payload(p, callback_origin):
             raise ValueError('invalid_' + key)
     # scheduled_end lets the worker tell an overrunning meeting from an empty
     # room; join_not_before lets it start up early without entering early.
-    for key in ('capture_deadline', 'scheduled_end', 'join_not_before'):
+    for key in ('capture_deadline', 'scheduled_end', 'join_not_before', 'entry_deadline'):
         if key not in p:
             continue
         value = p[key]
@@ -71,6 +71,9 @@ def validate_payload(p, callback_origin):
                 raise ValueError
         except ValueError:
             raise ValueError('invalid_' + key) from None
+    if 'gce_pilot' in p and (p['gce_pilot'] is not True or p['provider'] != 'meet'
+            or 'entry_deadline' not in p or cb.path != '/internal/bot/status' or cb.query):
+        raise ValueError('invalid_pilot_payload')
     p['meeting_url'] = meeting_url(p['provider'], p['meeting_url'])
     return p
 

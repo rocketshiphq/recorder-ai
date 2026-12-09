@@ -23,4 +23,28 @@ final class MeetingAudioWriterTests: XCTestCase {
             XCTAssertTrue(videoTracks.isEmpty)
         }
     }
+
+    func testContinuationAppendsBothTakesWithoutChangingTheOriginal() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func writeTake(_ name: String, sample: Float) async throws -> URL {
+            let segments = folder.appendingPathComponent(name)
+            let writer = try SegmentedWriter(directory: segments, size: PixelSize(width: 0, height: 0), fps: 15, audio: true, video: false)
+            try writer.start()
+            writer.appendAudio(samples: Array(repeating: sample, count: 48_000 * 2), startFrame: 0)
+            let log = try await writer.finish(endTime: 1)
+            let media = folder.appendingPathComponent(name + ".m4a")
+            try await PostProcessor.assemble(segments: segments, log: log, output: media)
+            return media
+        }
+        let original = try await writeTake("original", sample: 0.08)
+        let continuation = try await writeTake("continuation", sample: 0.16)
+        let canonical = folder.appendingPathComponent("meeting.m4a")
+        try FileManager.default.linkItem(at: original, to: canonical)
+        let originalBytes = try Data(contentsOf: original)
+        let duration = try await PostProcessor.appendMeetingAudio(original: original, continuation: continuation, output: canonical)
+        XCTAssertEqual(duration, 2, accuracy: 0.15)
+        XCTAssertEqual(try Data(contentsOf: original), originalBytes)
+        XCTAssertNotEqual(try Data(contentsOf: canonical), originalBytes)
+    }
 }

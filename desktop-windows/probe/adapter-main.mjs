@@ -154,6 +154,10 @@ async function run() {
       drawingStage('starting manual capture');
       await start();
       activeCapture = true;
+      if (verifyDrawing) {
+        await manualController.restart(ownerUserID);
+        if (completedRecording || store.list(ownerUserID).length) throw Error('Discarded take appeared in the library');
+      }
     } else {
       activeCapture = await recorder.start(argumentsForCapture);
     }

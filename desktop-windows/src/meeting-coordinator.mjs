@@ -1,8 +1,10 @@
+import { sameAttendedCall } from './attended-monitor.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { meetingRoomIdentity, parseMeetingURL } from './google-calendar.mjs';
 
 const MAX_LATENESS_MS = 5 * 60_000;
 const PASTED_LINK_LIMIT_MS = 3 * 60 * 60_000;
+const ATTENDED_SOURCE_TIMEOUT_MS = 3_000;
 const RETRY_DELAY_MS = 30_000;
 const MAX_ATTEMPTS = 3;
 const RETRYABLE = new Set(['busy', 'timed_out', 'chrome_unavailable', 'dedicated_window_unavailable']);
@@ -15,6 +17,13 @@ const HWND = /^[1-9][0-9]*$/;
 const publicState = state => ({ ...state });
 const timeOf = value => Date.parse(value);
 const entryKey = (ownerUserID, occurrenceKey) => `${Buffer.byteLength(ownerUserID)}:${ownerUserID}${occurrenceKey}`;
+
+export function meetingOccurrenceKey(meeting) {
+  const link=parseMeetingURL(meeting?.joinURL),start=Date.parse(meeting?.start);
+  if(!link||!Number.isFinite(start)) return null;
+  const url=new URL(link.url);
+  return createHash('sha256').update(`${url.hostname}${url.pathname}:${start/1000}`).digest('hex');
+}
 
 /**
  * Main-process-only, caller-driven coordinator. Call refresh() when calendar
@@ -29,7 +38,7 @@ const entryKey = (ownerUserID, occurrenceKey) => `${Buffer.byteLength(ownerUserI
  *   -> opaque handle; stop(handle) -> {path,playable:true}. The adapter must
  *   release tracks immediately on abort even if start has not resolved.
  * - getSettings() -> {ownerUserID,autoJoin,participantConsent,
- *   systemAudioConsent,selection:{useAll:boolean,ids:string[]}}
+ *   systemAudioConsent,automaticMicrophone?:boolean,selection:{useAll:boolean,ids:string[]}}
  * - hasCompleted({ownerUserID,occurrenceKey}) and
  *   markCompleted({ownerUserID,occurrenceKey,recording}) persistence callbacks.
  *
@@ -39,7 +48,7 @@ const entryKey = (ownerUserID, occurrenceKey) => `${Buffer.byteLength(ownerUserI
  * `completed` follows persistence of the saved recording.
  */
 export function createMeetingCoordinator({ auth, calendar, native, recorder, getSettings,
-  hasCompleted, markCompleted, now = () => new Date() } = {}) {
+  hasCompleted, markCompleted, blocksScheduled = () => false, reportDesktopState = async () => {}, now = () => new Date() } = {}) {
   if (typeof auth?.getProfile !== 'function' || typeof auth?.onStateChange !== 'function'
     || typeof calendar?.discover !== 'function' || typeof native?.join !== 'function'
     || typeof native?.inspect !== 'function' || typeof native?.close !== 'function'
@@ -55,6 +64,8 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
   let stopPromise = null;
   let tickPromise = null;
   let manualJoinPromise = null;
+  let attendedStart = null;
+  let attendedCheck = null;
   let pastedMeeting = null;
   let generation = 0;
   let refreshSequence = 0;
@@ -62,6 +73,21 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
   const entries = new Map();
   const unresolvedSessions = new Set();
   const listeners = new Set();
+  function recordDesktopState(capture, stateName, stopReason, recording) {
+    if (capture.attendedRoute) {
+      const previous = capture.desktopStateTail ?? Promise.resolve();
+      capture.desktopStateTail = previous.then(() => stateName === 'recording'
+        ? capture.attendedRoute.started()
+        : capture.attendedRoute.end({recording,stopReason})).catch(()=>{});
+      return capture.desktopStateTail;
+    }
+    if(capture.pasted || capture.meeting?.calendar?.event_id===undefined) return Promise.resolve();
+    const operation=(capture.desktopStateTail??Promise.resolve()).then(()=>reportDesktopState({
+      ownerUserID:capture.ownerUserID,meeting:capture.meeting,state:stateName,...(stopReason?{stopReason}:{})
+    })).catch(()=>{});
+    capture.desktopStateTail=operation;
+    return operation;
+  }
   const emit = next => {
     if (unresolvedSessions.size && next.phase !== 'close_required')
       next = { ...next, phase: 'close_required', reason: 'owned_window_close_required' };
@@ -83,6 +109,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
       || selection.ids.some(id => typeof id !== 'string')) return null;
     return JSON.stringify({ ownerUserID: settings.ownerUserID, calendarSource:settings.calendarSource, autoJoin: settings.autoJoin,
       participantConsent: settings.participantConsent, systemAudioConsent: settings.systemAudioConsent,
+      automaticMicrophone: settings.automaticMicrophone,
       selection: { useAll: selection.useAll, ids: [...new Set(selection.ids)].sort() } });
   }
   function eligibility(pasted = false) {
@@ -99,10 +126,9 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
     const start = timeOf(meeting?.start), end = timeOf(meeting?.end);
     if (!link || !Number.isFinite(start) || !Number.isFinite(end) || end <= start
       || typeof meeting?.id !== 'string' || !meeting.id || typeof meeting?.calendarID !== 'string' || !meeting.calendarID) return null;
-    const url = new URL(link.url);
     // Mirrors ReelCore/MeetingJoinCoordinator.swift: duplicate calendar copies
     // of one call share a key; query passcodes remain in the native join URL.
-    const key = createHash('sha256').update(`${url.hostname}${url.pathname}:${start / 1000}`).digest('hex');
+    const key = meetingOccurrenceKey(meeting);
     return { meeting, link, key, start, end };
   }
   function currentOccurrence(key, pasted) {
@@ -158,13 +184,17 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
     stopPromise = (async () => {
       let recording;
       try { recording = await recorder.stop(capture.handle); }
-      catch { failClosed('recording_save_failed'); return; }
+      catch { await recordDesktopState(capture,'failed','capture_failed'); failClosed('recording_save_failed'); return; }
       finally { await closeNative(capture.sessionId); }
       if (!recording || recording.playable !== true || typeof recording.path !== 'string' || !recording.path) {
+        await recordDesktopState(capture,'failed','capture_failed');
         failClosed('recording_save_failed'); return;
       }
       try { await markCompleted({ ownerUserID: capture.ownerUserID, occurrenceKey: capture.key, recording }); }
-      catch { failClosed('completion_save_failed'); return; }
+      catch { await recordDesktopState(capture,'failed','capture_failed'); failClosed('completion_save_failed'); return; }
+      const stateStopReason=reason==='user_stopped'?'user_stopped':reason==='meeting_deadline'?'scheduled_end'
+        :reason==='meeting_left'?'call_ended':reason==='meeting_uncertain'?'source_lost':'unknown';
+      await recordDesktopState(capture,'completed',stateStopReason,recording);
       const entry = entries.get(scopedKey) ?? { attempts: 0 };
       entry.completed = true;
       entries.set(scopedKey, entry);
@@ -180,7 +210,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
   }
 
   async function refresh({ manual = false } = {}) {
-    if (disposed) return;
+    if (disposed || active?.attendedRoute || joinController?.attended) return;
     let eligible = eligibility(Boolean(pastedMeeting));
     if (!eligible) { await invalidate('not_enabled'); return; }
     if (!eligible.settings.autoJoin && !manual && !active && !joinController && !manualJoinPromise) return;
@@ -238,7 +268,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
       meetingId: null, attempts: 0, reason: null });
   }
 
-  async function attempt(item, eligible, { manual = false, microphone = false } = {}) {
+  async function attempt(item, eligible, { manual = false, microphone = eligible.settings.automaticMicrophone === true } = {}) {
     const { meeting, link, key, pasted, end } = item;
     const scopedKey = entryKey(eligible.ownerUserID, key);
     const entry = entries.get(scopedKey) ?? { attempts: 0, retryAfter: 0, terminal: false, completed: false };
@@ -280,7 +310,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
         return;
       }
       const startOperation = Promise.resolve().then(() => recorder.start({ hwnd: String(result.hwnd), pid: result.pid, meeting,
-        ownerUserID: eligible.ownerUserID, systemAudio: true, microphone: manual && microphone, signal: controller.signal }));
+        ownerUserID: eligible.ownerUserID, systemAudio: true, microphone, signal: controller.signal }));
       let abortListener;
       const aborted = new Promise(resolve => {
         abortListener = () => resolve({ cancelled: true });
@@ -326,6 +356,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
         return;
       }
       active = { handle: captureHandle, sessionId: nativeSessionId, ownerUserID: eligible.ownerUserID, key, meeting, end, pasted };
+      void recordDesktopState(active,'recording');
       emit({ phase: 'capturing', reason: null });
     } catch (error) {
       if (captureHandle) { try { await recorder.stop(captureHandle); } catch { /* no completion claim */ } }
@@ -344,6 +375,74 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
     }
   }
 
+  // Capture an already attended window without opening a new tab or taking
+  // ownership of the user's window. Only the main-process observer calls this.
+  async function runAttended(call, route, permitted, microphone) {
+    const ownerUserID = auth.getProfile()?.userID;
+    if (!ownerUserID || !permitted() || disposed || active || joinController || manualJoinPromise || stopPromise || unresolvedSessions.size)
+      throw Error('A different meeting action is in progress.');
+    const instant = clock();
+    const meeting = route.meeting ?? {id:randomUUID(), calendarID:'manual', title:'Meeting',
+      start:new Date(instant).toISOString(), end:new Date(instant+PASTED_LINK_LIMIT_MS).toISOString(),
+      joinURL:call.room, platform:parseMeetingURL(call.room).platform, attendeeEmails:[], calendar:null};
+    const key = meetingOccurrenceKey(meeting);
+    if (!key || hasCompleted({ownerUserID,occurrenceKey:key}) !== false) throw Error('Meeting already handled.');
+    const controller = new AbortController();
+    controller.attended = true;
+    controller.occurrenceKey = key;
+    joinController = controller;
+    const valid = () => !controller.signal.aborted && !disposed && auth.getProfile()?.userID === ownerUserID && permitted();
+    const confirmSource = async () => valid() && sameAttendedCall(call,await native.discoverAttended()) && valid();
+    emit({phase:'joining',ownerUserID,meetingId:meeting.id,attempts:1,reason:'attended_starting'});
+    let handle;
+    try {
+      if (!await confirmSource()) throw Error('Call changed.');
+      await route.begin(valid);
+      if (!await confirmSource()) throw Error('Call changed before recording.');
+      handle = await recorder.start({hwnd:call.hwnd,pid:call.pid,meeting,ownerUserID,systemAudio:true,
+        microphone:microphone===true,signal:controller.signal,confirmSource,
+        attendeeCopyAllowed:route.deliverToAttendees===true});
+      if (!handle || !valid()) throw Error('Attended recording was interrupted.');
+      active = {handle, ownerUserID, key, meeting, end:timeOf(meeting.end), attendedRoute:route, attendedCall:call};
+      void recordDesktopState(active,'recording');
+      emit({phase:'capturing',ownerUserID,meetingId:meeting.id,reason:null});
+    } catch (error) {
+      if (handle) await recorder.stop(handle).catch(()=>{});
+      await route.release().catch(()=>{});
+      const reason=error?.code==='microphone_unavailable' ? error.code : 'join_or_capture_failed';
+      emit({phase:'failed',ownerUserID,reason});
+      throw error;
+    } finally { if (joinController===controller) joinController=null; }
+  }
+
+  function startAttended(call, route, permitted, microphone = false) {
+    if (attendedStart) return Promise.reject(Error('An attended recording is starting.'));
+    const operation=runAttended(call,route,permitted,microphone);
+    attendedStart=operation;
+    return operation.finally(()=>{ if (attendedStart===operation) attendedStart=null; });
+  }
+
+  async function checkAttended() {
+    const capture = active;
+    if (!capture?.attendedCall || stopPromise) return;
+    if (clock()>=capture.end) { await stopActive('meeting_deadline'); return; }
+    if (attendedCheck?.capture === capture) return attendedCheck.operation;
+    const check = {capture, operation: null};
+    attendedCheck = check;
+    check.operation = (async () => {
+      let timeout;
+      try {
+        const deadline = new Promise(resolve => {timeout=setTimeout(resolve,ATTENDED_SOURCE_TIMEOUT_MS,null);});
+        const observed = await Promise.race([native.discoverAttended().catch(()=>null),deadline]);
+        if (active===capture && !sameAttendedCall(capture.attendedCall,observed)) await stopActive('meeting_uncertain');
+      } finally {
+        clearTimeout(timeout);
+        if (attendedCheck===check) attendedCheck=null;
+      }
+    })();
+    return check.operation;
+  }
+
   async function tickImpl() {
     if (stopPromise) { await stopPromise; return; }
     if (unresolvedSessions.size) {
@@ -356,6 +455,8 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
       return;
     }
     if (disposed) return;
+    if (active?.attendedRoute) { await checkAttended(); return; }
+    if (joinController?.attended) return;
     const eligible = eligibility(Boolean(pastedMeeting));
     if (!eligible || (snapshot && (snapshot.ownerUserID !== eligible.ownerUserID
       || snapshot.ownerEmail !== eligible.email || snapshot.settingsKey !== eligible.key))) {
@@ -375,12 +476,16 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
         await stopActive(inspected?.state === 'left' ? 'meeting_left' : 'meeting_uncertain');
       return;
     }
-    if (joinController || manualJoinPromise || !snapshot || !eligible.settings.autoJoin) return;
+    if (joinController || manualJoinPromise || !snapshot || !eligible.settings.autoJoin ||
+      typeof eligible.settings.automaticMicrophone !== 'boolean') return;
     const instant = clock();
+    const tickGeneration = generation;
     const candidates = snapshot.meetings.map(occurrence).filter(Boolean)
       .sort((a, b) => a.start - b.start || a.key.localeCompare(b.key));
     for (const item of candidates) {
       if (instant < item.start || instant > item.start + MAX_LATENESS_MS || instant >= item.end) continue;
+      if (await blocksScheduled(item.meeting.joinURL)) continue;
+      if (active || joinController || manualJoinPromise || disposed || generation !== tickGeneration) return;
       const scopedKey = entryKey(eligible.ownerUserID, item.key);
       const entry = entries.get(scopedKey);
       if (entry?.terminal || entry?.completed || entry?.attempts >= MAX_ATTEMPTS || instant < (entry?.retryAfter ?? 0)) continue;
@@ -455,6 +560,11 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
     await invalidate('cancelled');
     if (tickPromise) await tickPromise;
     if (manualJoinPromise) await manualJoinPromise.catch(() => {});
+    if (attendedStart) await attendedStart.catch(() => {});
+  }
+  async function stop(reason='user_stopped') {
+    if(active) await stopActive(reason);
+    else await cancel();
   }
   async function cancelJoin(ownerUserID) {
     if (state.phase !== 'joining' || state.ownerUserID !== ownerUserID || !joinController) return;
@@ -481,5 +591,7 @@ export function createMeetingCoordinator({ auth, calendar, native, recorder, get
     await cancel();
     if (unresolvedSessions.size) throw new Error('The owned meeting window still needs to be closed.');
   }
-  return { refresh, tick, joinMeeting, cancelJoin, cancel, dispose, getState: () => publicState(state), onStateChange };
+  return { isBusy:()=>!!(active||joinController||manualJoinPromise||stopPromise||unresolvedSessions.size),
+    isAttendedStarting:()=>!!joinController?.attended, isAttendedActive:()=>!!active?.attendedRoute,
+    refresh, tick, startAttended, checkAttended, joinMeeting, cancelJoin, cancel, stop, dispose, getState: () => publicState(state), onStateChange };
 }

@@ -24,8 +24,8 @@ struct SettingsView: View {
                     Toggle("Include my microphone in detected calls", isOn: $model.detectedCallMicrophoneEnabled)
                         .disabled(!model.detectAttendedCalls)
                     Text(model.autoStartAttendedCalls
-                         ? "When you join Google Meet in Chrome, you have 10 seconds to skip. Audio, notes and transcripts stay on this Mac. Other audible Chrome tabs may be included. No video is captured."
-                         : "When you join Google Meet in Chrome, choose Start Notetaker to record on this Mac.")
+                         ? "When you join Google Meet in Safari, Chrome, or Edge, you have 5 seconds to skip. Other audible tabs in the same browser may be included. No video is captured."
+                         : "When you join Google Meet in Safari, Chrome, or Edge, choose Start Notetaker to record on this Mac.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Meeting transcription") {

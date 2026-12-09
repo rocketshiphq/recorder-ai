@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Recorder AI & Notetaker AI",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "description": "Record the current tab or send a detected meeting link to Notetaker AI.",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "alarms", "notifications", "storage", "tabCapture"],

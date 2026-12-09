@@ -44,8 +44,9 @@ public enum ChromeWindowMatching {
 
     private static func normalizedTitle(_ title: String?) -> String? {
         guard var title, !title.isEmpty else { return nil }
-        let chromeSuffix = " - Google Chrome"
-        if title.hasSuffix(chromeSuffix) { title.removeLast(chromeSuffix.count) }
+        if let suffix = [" - Google Chrome", " - Microsoft Edge"].first(where: { title.hasSuffix($0) }) {
+            title.removeLast(suffix.count)
+        }
         return title.isEmpty ? nil : title
     }
 }

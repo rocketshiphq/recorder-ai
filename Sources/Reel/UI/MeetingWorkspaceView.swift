@@ -6,6 +6,7 @@ struct MeetingWorkspaceView: View {
     @State private var detectionAllowed = ActiveMeetingDetector.accessibilityAvailable
     @ObservedObject var model: AppModel
     let recordOpenCall: (CalendarMeeting?) -> Void
+    let recordCloudFailure: (String) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var joining = MeetingJoinCoordinator.shared
     @StateObject private var notes = ParticipantNotesLibrary()
@@ -601,6 +602,12 @@ struct MeetingWorkspaceView: View {
                 upcomingHeading(meeting.title, date: meeting.start, platform: meeting.platform, id: .cloud(meeting.id))
                 Label(cloudStatus(meeting), systemImage: "person.wave.2").font(.headline)
                 Text(cloudJoiningDescription(meeting)).font(.callout).foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    if meeting.permitsLocalFallback(at: context.date), !model.isBusy, !joining.busy {
+                        Button("Take notes on this Mac", systemImage: "record.circle") { recordCloudFailure(meeting.id) }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
                 Button("Review calendar settings") { model.showsWorkspaceCalendarSettings = true }
                 people(meeting.attendeeEmails, title: "CALENDAR INVITEES")
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
@@ -618,13 +625,16 @@ struct MeetingWorkspaceView: View {
     }
 
     private func cloudStatus(_ meeting: CloudCalendarMeeting) -> String {
-        switch meeting.status {
+        if meeting.continuationStatus == "begun" { return "Local recorder in use" }
+        if meeting.continuationStatus == "released" { return "Local session ended" }
+        if let message = meeting.admissionMessage { return message }
+        return switch meeting.status {
         case "scheduled": meeting.start <= Date() ? "Waiting to ask to join" : "Notetaker will ask to join"
         case "recording": "Notetaker is recording"
         case "joined": "Notetaker joined"
         case "awaiting_admission": "Waiting for the host"
         case "awaiting_consent": "Recording approval needed"
-        case "dispatching", "requesting_entry": "Joining the call"
+        case "dispatching", "requesting_entry": "Asking to join"
         case "completed": "Preparing notes…"
         case "failed": "Notetaker couldn’t take notes"
         default: "Scheduled meeting"
@@ -640,6 +650,9 @@ struct MeetingWorkspaceView: View {
         case "joined": "Notetaker is in the call."
         case "recording": "Notes will appear in Recent notes after the call."
         case "completed": "Notes will appear in Recent notes once processing finishes."
+        case "failed" where ["lobby_denied", "lobby_timeout", "denied", "timeout"].contains(meeting.failureCategory ?? ""):
+            "You can take notes locally during this call with the participants’ permission."
+        case "failed" where meeting.failureCategory == "auth": "The cloud Notetaker account needs attention. Contact your workspace operator."
         case "failed": "Notetaker stopped before it could finish recording."
         default: "Review Calendar settings for how Notetaker will join."
         }
@@ -875,6 +888,26 @@ private struct LocalMeetingDetail: View {
         }
     }
 
+    @ViewBuilder private var continuationActions: some View {
+        if let reason = recording.meeting?.captureStopReason {
+            Text(reason.label).font(.callout).foregroundStyle(.secondary)
+        }
+        if let gaps = recording.meeting?.captureGaps {
+            ForEach(Array(gaps.enumerated()), id: \.offset) { _, gap in
+                Text("Recording gap at \(Transcript.timestamp(gap.mediaOffsetSeconds)) · \(Transcript.timestamp(gap.resumedAt.timeIntervalSince(gap.interruptedAt))) not recorded")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if !model.isBusy,
+           let invitation = MeetingJoinCoordinator.shared.visibleMeetings.first(where: { $0.id == recording.meeting?.calendarOccurrenceID }),
+           MeetingJoinCoordinator.shared.recoveryCloudID(for: invitation) != nil,
+           MeetingResumePolicy.candidate(in: model.recordings, for: invitation, owner: model.account?.userID, now: Date())?.id == recording.id {
+            Button("Continue this note", systemImage: "record.circle") {
+                (NSApp.delegate as? AppDelegate)?.continueSavedMeetingRecording(recording)
+            }.buttonStyle(.borderedProminent)
+        }
+    }
+
     private var processingDetail: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -885,6 +918,7 @@ private struct LocalMeetingDetail: View {
                 if recording.meeting?.audioOnly == true {
                     Text("Audio only · On this Mac").font(.callout).foregroundStyle(.secondary)
                 }
+                continuationActions
                 Divider()
                 if let saveError {
                     Text(saveError).foregroundStyle(.secondary)
@@ -913,6 +947,7 @@ private struct LocalMeetingDetail: View {
             VStack(alignment: .leading, spacing: 20) {
                 Label(statusText, systemImage: recording.meeting?.deliveryStatus == .confirmed ? "checkmark.circle" : "clock")
                     .font(.callout).foregroundStyle(.secondary)
+                continuationActions
                 if recording.usesOnDeviceMeetingTranscription && (transcriptSelected || recording.summary == nil) {
                     Text(recording.transcriptStatus == .ready && !transcript.isEmpty
                          ? transcript : LocalMeetingTranscript.text(for: recording, in: model))
@@ -931,6 +966,7 @@ private struct LocalMeetingDetail: View {
                     Text("Notes will appear here after transcription finishes.").foregroundStyle(.secondary)
                 }
                 if !recording.usesOnDeviceMeetingTranscription, model.account != nil, let error = recording.meeting?.deliveryError { Text(error).font(.caption).foregroundStyle(.secondary) }
+                if let copy = recording.meeting?.attendeeCopy { Text(copy.statusText).font(.caption).foregroundStyle(.secondary) }
                 Divider()
                 Button("Show recording files") { NSWorkspace.shared.open(model.library.folder(for: recording)) }
                 if recording.usesOnDeviceMeetingTranscription || model.account == nil {

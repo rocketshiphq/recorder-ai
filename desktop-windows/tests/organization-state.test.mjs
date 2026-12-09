@@ -71,9 +71,9 @@ async function startDesktop(base, org) {
   });
   const entry = new URL(`../main.mjs?organization-state-test=${launches++}`, import.meta.url);
   const bindings = {
-    electron: { app, BrowserWindow, clipboard: { writeText: noop }, desktopCapturer: { getSources: noop }, dialog: {}, shell: {},
+    electron: { app, BrowserWindow, powerMonitor: { on:noop, getSystemIdleState:()=> 'active' }, clipboard: { writeText: noop }, desktopCapturer: { getSources: noop }, dialog: {}, shell: {},
       Notification: class { on() {} show() {} },
-      ipcMain: { handle: (name, handler) => handlers.set(name, handler) }, Menu: { buildFromTemplate: noop, setApplicationMenu: noop },
+      ipcMain: { handle: (name, handler) => handlers.set(name, handler), removeHandler:name=>handlers.delete(name) }, Menu: { buildFromTemplate: noop, setApplicationMenu: noop },
       safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value),
         decryptString(bytes) { decryptions.push(bytes); return bytes.toString(); } } },
     'node:fs': { existsSync: file => path.basename(file) === 'ReelNativeJoin.exe' || existsSync(file), mkdirSync, readdirSync,

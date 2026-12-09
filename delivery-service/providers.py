@@ -1,5 +1,7 @@
 """Reel adapter over the pinned, committed team-operations provider code."""
 import base64
+import hashlib
+import json
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,9 +13,9 @@ import requests
 from reel_organization import is_internal_email
 
 if __package__:
-    from .app import DeliveryError, ProviderPending, ProviderRejected, verify_notion_transcript, verify_notion_page_identity
+    from .app import DeliveryError, ProviderPending, ProviderRejected, validated_notes_url, verify_notion_transcript, verify_notion_page_identity
 else:
-    from app import DeliveryError, ProviderPending, ProviderRejected, verify_notion_transcript, verify_notion_page_identity
+    from app import DeliveryError, ProviderPending, ProviderRejected, validated_notes_url, verify_notion_transcript, verify_notion_page_identity
 
 _guard = ContextVar('delivery_provider_guard', default=None)
 _checking = ContextVar('delivery_checking_guard', default=False)
@@ -293,11 +295,13 @@ class ResendRecaps:
                  for part in message.get_payload()}
         payload = {
             'from': f'Reel Notetaker <{self.sender}>',
-            'to': recipients,
+            'to': [message['To']] if message.get('Bcc') else recipients,
             'subject': message['Subject'],
             'text': parts['plain'],
             'html': parts['html'],
         }
+        if message.get('Bcc'):
+            payload['bcc'] = [address.strip() for address in message['Bcc'].split(',')]
         _check()
         try:
             response = requests.post(
@@ -348,8 +352,165 @@ class CanonicalProviders:
         finally:
             _guard.reset(token)
 
-    def find_notion(self, meeting_id):
+    def find_notion(self, meeting_id, *, database_id=None):
+        if os.getenv('NOTION_PRIVATE_ARCHIVE_ONLY', '').strip().lower() == 'true':
+            return self._find_private_notion(meeting_id, database_id or self.canonical.NOTION_CALLS_DB_ID)
         return self.canonical._find_existing_notion_call(meeting_id)
+
+    def _find_private_notion(self, meeting_id, database_id):
+        """Reconcile only within the selected private archive."""
+        canonical = self.canonical
+        _check()
+        response = canonical.requests.post(
+            f"{canonical.NOTION_API_BASE}/databases/{database_id}/query",
+            headers=canonical._notion_headers(),
+            json={'filter': {'property': 'Meeting ID', 'rich_text': {'equals': meeting_id}}, 'page_size': 2},
+            timeout=canonical.NOTION_REQUEST_TIMEOUT_SECONDS, allow_redirects=False)
+        _check()
+        if response.status_code != 200:
+            raise ProviderPending('Private Calls database could not be read completely')
+        value = response.json()
+        results = value.get('results') if isinstance(value, dict) else None
+        if not isinstance(results, list) or value.get('has_more') is not False:
+            raise ProviderPending('Private Calls database returned an invalid result')
+        live = [page for page in results if isinstance(page, dict)
+                and not page.get('archived') and not page.get('in_trash')]
+        if len(live) > 1:
+            raise ProviderPending('Multiple private Calls pages match this meeting')
+        if not live:
+            return None
+        page = live[0]
+        page_id, url = page.get('id'), page.get('url')
+        if not isinstance(page_id, str) or not page_id or not isinstance(url, str) or not url:
+            raise ProviderPending('Private Calls page identity is incomplete')
+        verify_notion_page_identity(page, page_id, meeting_id)
+        return {'page_id': page_id, 'url': url, 'reused': True}
+
+    def _private_database_fields(self, database_id):
+        canonical = self.canonical
+        _check()
+        response = canonical.requests.get(
+            f"{canonical.NOTION_API_BASE}/databases/{database_id}", headers=canonical._notion_headers(),
+            timeout=canonical.NOTION_REQUEST_TIMEOUT_SECONDS, allow_redirects=False)
+        _check()
+        schema = response.json() if response.status_code == 200 else {}
+        if (schema.get('object') != 'database' or not canonical._same_notion_id(schema.get('id'), database_id)
+                or schema.get('public_url', True) is not None or schema.get('archived') or schema.get('in_trash')):
+            raise ProviderPending('Private 1:1 database is unavailable')
+        return schema.get('properties') or {}
+
+    def prepare_notion(self, meeting_id, payload, attendees, transcript, *, database_id=None):
+        """Create oversized transcripts without writing them to shared Drive."""
+        from functools import partial
+        if os.getenv('NOTION_PRIVATE_ARCHIVE_ONLY', '').strip().lower() != 'true':
+            return partial(self.create_notion, meeting_id, payload, attendees, transcript)
+        canonical = self.canonical
+        chunk_size = int(getattr(canonical, 'NOTION_TRANSCRIPT_CHUNK_SIZE', 1900))
+        max_children = int(getattr(canonical, 'NOTION_MAX_INLINE_CHILDREN', 100))
+        max_request_bytes = 500 * 1024
+        digest = hashlib.sha256(transcript.encode('utf-8')).hexdigest()
+        notes_url = payload.get('notes_url')
+        if not isinstance(notes_url, str):
+            raise ProviderRejected('Private Notetaker transcript link is unavailable')
+        notes_url = validated_notes_url(notes_url, meeting_id)
+
+        def text_part(value, link=None):
+            text = {'content': value}
+            if link:
+                text['link'] = {'url': link}
+            return {'type': 'text', 'text': text}
+
+        def chunks(value, limit=chunk_size):
+            parts, current, units = [], [], 0
+            for char in value:
+                width = len(char.encode('utf-16-le')) // 2
+                if units + width > limit and current:
+                    parts.append(''.join(current))
+                    current, units = [], 0
+                current.append(char)
+                units += width
+            if current:
+                parts.append(''.join(current))
+            return parts
+
+        def paragraphs(value):
+            return [{'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': [text_part(part)]}}
+                    for part in chunks(value)]
+
+        summary_children = []
+        if payload.get('summary'):
+            summary_children.append({'object': 'block', 'type': 'heading_2', 'heading_2': {
+                'rich_text': [text_part('Summary')]}})
+            summary_children.extend(paragraphs(payload['summary']))
+        transcript_heading = {'object': 'block', 'type': 'heading_2', 'heading_2': {
+            'rich_text': [text_part('Transcript')]}}
+        transcript_blocks = paragraphs(transcript)
+
+        def property_text(value):
+            return [text_part(part) for part in chunks(value)]
+        properties = {
+            'Name': {'title': property_text(payload['title'])},
+            'Meeting ID': {'rich_text': property_text(meeting_id)},
+            'Call Date': {'date': {'start': datetime.fromisoformat(payload['started_at'].replace('Z', '+00:00')).strftime('%Y-%m-%d')}},
+            'Generate Ideas?': {'checkbox': False},
+        }
+        if attendees:
+            properties['Attendees'] = {'rich_text': property_text(', '.join(attendees))}
+        if database_id:
+            fields = self._private_database_fields(database_id)
+            if any(fields.get(key, {}).get('type') not in value for key, value in properties.items()):
+                raise ProviderPending('Private 1:1 database schema is incompatible')
+        if any(len(part['text']['content'].encode('utf-16-le')) // 2 > 2000
+               for part in properties['Name']['title']):
+            raise ProviderRejected('Private meeting title exceeds Notion limits')
+
+        def encode(children):
+            if len(children) > max_children:
+                return None
+            body = {'parent': {'database_id': database_id or canonical.NOTION_CALLS_DB_ID}, 'properties': properties, 'children': children}
+            encoded = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            return encoded if len(encoded) <= max_request_bytes else None
+
+        children = summary_children + [transcript_heading] + transcript_blocks
+        encoded = encode(children)
+        if encoded is None:
+            label = f'Full transcript in private Notetaker (SHA256: {digest})'
+            children = summary_children + [transcript_heading, {'object': 'block', 'type': 'paragraph', 'paragraph': {
+                'rich_text': [text_part(label, notes_url)]}}]
+            encoded = encode(children)
+        if encoded is None:
+            raise ProviderRejected('Private meeting summary exceeds Notion page limits')
+        # The receipt is deterministic and later verified against the private Notetaker link.
+        return partial(self._submit_private_page, meeting_id, encoded)
+
+    def _submit_private_page(self, meeting_id, encoded):
+        canonical = self.canonical
+        outcome = {}
+        token = _notion_create_response.set(outcome)
+        try:
+            _check()
+            response = canonical.requests.post(
+                f"{canonical.NOTION_API_BASE}/pages", headers=canonical._notion_headers(),
+                data=encoded, timeout=canonical.NOTION_REQUEST_TIMEOUT_SECONDS, allow_redirects=False)
+            _check()
+        except requests.RequestException as exc:
+            raise ProviderPending('Private Notion page creation is uncertain; retry to reconcile it') from exc
+        finally:
+            _notion_create_response.reset(token)
+        if response.status_code in DEFINITIVE_REJECTIONS:
+            raise ProviderRejected('Notion rejected the private page creation')
+        if response.status_code == 408 or response.status_code >= 500:
+            raise ProviderPending('Private Notion page creation is uncertain; retry to reconcile it')
+        if not 200 <= response.status_code < 300:
+            raise ProviderPending('Private Notion page creation could not be confirmed')
+        try:
+            page = response.json()
+            page_id, url = page.get('id'), page.get('url')
+        except (ValueError, AttributeError):
+            page_id = url = None
+        if not isinstance(page_id, str) or not page_id or not isinstance(url, str) or not url:
+            raise ProviderPending('Private Notion page identity could not be confirmed')
+        return {'page_id': page_id, 'url': url}
 
     def one_on_one_route(self, title, attendees):
         """The teammate's own 1:1 database, using the same rules as the Fireflies flow, or None."""
@@ -428,6 +589,49 @@ class CanonicalProviders:
             raise ProviderPending('Notion transcript archive is ambiguous or missing')
         file_id, file_url = next(iter(candidates))
         canonical._verify_oversized_transcript_drive_readback(meeting_id=meeting_id, transcript_text=transcript, file_id=file_id, file_url=file_url)
+
+    def verify_notion_with_notes_url(self, page, meeting_id, transcript, notes_url, *, database_id=None):
+        if os.getenv('NOTION_PRIVATE_ARCHIVE_ONLY', '').strip().lower() != 'true':
+            return self.verify_notion(page, meeting_id, transcript)
+        canonical = self.canonical
+        page_id = page['page_id']
+        notion_page = canonical.notion_client.get_page(page_id)
+        verify_notion_page_identity(notion_page, page_id, meeting_id)
+        current, parent = canonical._read_page_parent_data_source(page_id)
+        if database_id:
+            self._private_database_fields(database_id)
+            if current.get('public_url', True) is not None:
+                raise ProviderPending('Private 1:1 page is published or its publication status is unknown')
+        expected_parent = canonical._get_database_data_source_id(database_id or canonical.NOTION_CALLS_DB_ID)
+        verify_notion_page_identity(current, page_id, meeting_id)
+        if not canonical._same_notion_id(parent, expected_parent):
+            raise ProviderPending('Notion page is outside the private Calls database')
+        found = False
+        transcript_text, linked = [], []
+        for block in canonical.notion_client.iter_blocks(page_id, max_pages=10):
+            kind = block.get('type', '')
+            rich = block.get(kind, {}).get('rich_text') or []
+            value = ''.join(part.get('plain_text') or part.get('text', {}).get('content', '') for part in rich)
+            if not found:
+                found = kind == 'heading_2' and value == 'Transcript'
+                continue
+            if kind != 'paragraph':
+                raise ProviderPending('Private Notion transcript section is ambiguous')
+            transcript_text.append(value)
+            for part in rich:
+                text = part.get('text') if isinstance(part.get('text'), dict) else {}
+                link = part.get('href') or (text.get('link') or {}).get('url')
+                if link:
+                    linked.append((value, link))
+        if not found:
+            raise ProviderPending('Private Notion transcript section is missing')
+        if not linked and ''.join(transcript_text) == transcript:
+            return
+        expected = f"Full transcript in private Notetaker (SHA256: {hashlib.sha256(transcript.encode('utf-8')).hexdigest()})"
+        if (len(linked) == 1 and linked[0] == (expected, validated_notes_url(notes_url, meeting_id))
+                and transcript_text == [expected]):
+            return notes_url
+        raise ProviderPending('Private Notion transcript failed full readback')
 
     def choose_route(self, title, attendees, manual):
         return choose_route(self.canonical, title, attendees, manual)

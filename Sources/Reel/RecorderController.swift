@@ -27,13 +27,10 @@ final class RecorderController {
     private var openMeetingCapture: OpenMeetingCapture?
     private var openMeetingWatch: Task<Void, Never>?
     private var openMeetingAction: Task<Void, Never>?
+    private var sourceInterruptedAt: Date?
+    private var verifyCalendarCapture: (() -> Bool)?
     var currentRecordingID: String? { pending?.id }
 
-    /// Points the active window recording at a replacement meeting window.
-    func retargetMeeting(window: SCWindow) async -> Bool {
-        guard let session, model.phase == .recording || model.phase == .paused else { return false }
-        return await session.retarget(window: window)
-    }
     private(set) var overlays = OverlayStore()
     /// Set by the CLI verification path to observe completion.
     var onFinished: ((Recording?) -> Void)?
@@ -187,6 +184,9 @@ final class RecorderController {
         let accountID: String?
         let automaticAttendedStart: Bool
         let attendedAuthorization: (() -> Bool)?
+        var resumeRecordingID: String? = nil
+        var continuationClaim: MeetingContinuationClaim? = nil
+        var attendedInvitation: CalendarMeeting? = nil
 
         func usesOnDeviceTranscription(preference: Bool) -> Bool {
             attendedAuthorization != nil || preference
@@ -195,23 +195,56 @@ final class RecorderController {
 
     @discardableResult
     func startOpenMeeting(_ target: ActiveMeeting?, calendar: CalendarMeeting?, title: String, attendees: String,
-                          automaticAttendedStart: Bool = false, attendedAuthorization: (() -> Bool)? = nil) -> Bool {
+                          automaticAttendedStart: Bool = false, attendedAuthorization: (() -> Bool)? = nil,
+                          resumeRecordingID: String? = nil, continuationClaim: MeetingContinuationClaim? = nil,
+                          attendedInvitation: CalendarMeeting? = nil) -> Bool {
+        if resumeRecordingID != nil || continuationClaim != nil {
+            guard target != nil, calendar != nil, continuationClaim != nil else { return false }
+        }
         if let calendar {
             guard target?.matches(calendar) == true, calendar.calendarID != "manual", model.account != nil else { return false }
+        }
+        if let attendedInvitation {
+            guard target?.matches(attendedInvitation) == true, model.account != nil else { return false }
         }
         var settings = MeetingCapturePolicy.settings(from: model.settings)
         let includeMic = attendedAuthorization == nil ? model.meetingMicrophoneEnabled : model.detectedCallMicrophoneEnabled
         if !includeMic { settings.audio = .systemOnly }
         if attendedAuthorization != nil { settings.countdownSeconds = 0 }
-        return start(focusWindowOnStart: attendedAuthorization == nil, openMeeting: OpenMeetingCapture(target: target, calendar: calendar, title: title, attendees: attendees,
-            settings: settings, accountGeneration: model.accountGeneration, accountID: model.account?.userID,
-            automaticAttendedStart: automaticAttendedStart, attendedAuthorization: attendedAuthorization))
+        let authorizeStart: (() async -> Bool)? = continuationClaim.map { claim in
+            return {
+                guard await claim.begin() else {
+                    Toast.show("Couldn’t claim this meeting. No recording was started.", isError: true)
+                    return false
+                }
+                return true
+            }
+        }
+        let setupFinished: ((Bool) -> Void)? = continuationClaim.map { claim in
+            return { started in
+                if !started { Task { await claim.release(reason: .captureFailed) } }
+            }
+        }
+        return start(focusWindowOnStart: attendedAuthorization == nil, authorizeStart: authorizeStart,
+                     captureSetupFinished: setupFinished, attendeeCopy: attendeeCopy(for: attendedInvitation ?? calendar),
+                     openMeeting: OpenMeetingCapture(target: target, calendar: calendar,
+            title: title, attendees: attendees, settings: settings, accountGeneration: model.accountGeneration,
+            accountID: model.account?.userID, automaticAttendedStart: automaticAttendedStart,
+            attendedAuthorization: attendedAuthorization, resumeRecordingID: resumeRecordingID,
+            continuationClaim: continuationClaim, attendedInvitation: attendedInvitation))
+    }
+
+    func attendeeCopy(for invitation: CalendarMeeting?) -> MeetingAttendeeCopy? {
+        guard !model.onDeviceMeetingTranscription, CloudConfig.default.isConfigured, model.account != nil,
+              let invitation, let calendar = invitation.deliveryCalendar else { return nil }
+        return MeetingAttendeeCopy(calendar: calendar, retryAt: invitation.end)
     }
 
     @discardableResult
     func start(window preselected: SCWindow? = nil, area preselectedArea: CGRect? = nil,
                focusWindowOnStart: Bool = true, authorization: (() -> Bool)? = nil,
                authorizeStart: (() async -> Bool)? = nil, captureSetupFinished: ((Bool) -> Void)? = nil,
+               attendeeCopy: MeetingAttendeeCopy? = nil,
                openMeeting: OpenMeetingCapture? = nil) -> Bool {
         guard model.phase == .idle, !startFlowActive else {
             model.meetingCalendarOccurrenceID = nil
@@ -237,7 +270,7 @@ final class RecorderController {
             await self.startFlow(preselected: preselected, requestedArea: requestedArea,
                                  focusWindowOnStart: focusWindowOnStart, authorization: authorization,
                                  authorizeStart: authorizeStart, captureSetupFinished: captureSetupFinished,
-                                 openMeeting: openMeeting, isMeeting: isMeeting)
+                                 attendeeCopy: attendeeCopy, openMeeting: openMeeting, isMeeting: isMeeting)
         }
         return true
     }
@@ -245,19 +278,19 @@ final class RecorderController {
     private func startFlow(preselected: SCWindow?, requestedArea: CGRect?,
                            focusWindowOnStart: Bool, authorization: (() -> Bool)?,
                            authorizeStart: (() async -> Bool)?, captureSetupFinished: ((Bool) -> Void)?,
-                           openMeeting: OpenMeetingCapture?, isMeeting: Bool) async {
+                           attendeeCopy: MeetingAttendeeCopy?, openMeeting: OpenMeetingCapture?, isMeeting: Bool) async {
         var captureStarted = false
         defer { captureSetupFinished?(captureStarted) }
         let s = openMeeting?.settings ?? model.effectiveSettings()
         let captureOwnerUserID = await CloudAuth.shared.current?.userID
         let autoUpload = s.autoUpload && captureOwnerUserID != nil
-        let changedCall = "The open call changed. Return to its Chrome tab and click Record again."
+        let changedCall = "Couldn’t verify the selected call. Return to its browser tab and click Record again."
         let authorizationChanged = "Meeting setup cancelled because authorization changed."
         func authorized() -> Bool {
             guard authorization?() != false else { return false }
             guard let openMeeting else { return true }
             return openMeeting.attendedAuthorization?() != false && model.accountGeneration == openMeeting.accountGeneration &&
-                (openMeeting.calendar == nil || captureOwnerUserID == openMeeting.accountID)
+                ((openMeeting.calendar == nil && openMeeting.attendedInvitation == nil) || captureOwnerUserID == openMeeting.accountID)
         }
         func bail(_ message: String?) {
             updateWindowOutline(nil)
@@ -267,25 +300,41 @@ final class RecorderController {
         }
         if openMeeting != nil, !authorized() { return bail(authorizationChanged) }
         var meeting: MeetingDetails?
-        let requestedTitle = openMeeting.map { $0.calendar?.title ?? $0.title } ?? model.meetingTitle
+        var continuation: Recording?
+        let requestedTitle = openMeeting.map { ($0.calendar ?? $0.attendedInvitation)?.title ?? $0.title } ?? model.meetingTitle
         if isMeeting {
             let onDevice = openMeeting?.usesOnDeviceTranscription(preference: model.onDeviceMeetingTranscription)
                 ?? model.onDeviceMeetingTranscription
             do {
                 if let openMeeting {
-                    var occurrenceID = openMeeting.calendar?.id
-                    var reference = openMeeting.calendar?.deliveryCalendar
-                    let attendees = openMeeting.calendar.map { calendar in
+                    let attendedInvite = model.onDeviceMeetingTranscription ? nil : openMeeting.attendedInvitation
+                    let invitation = openMeeting.calendar ?? attendedInvite
+                    var occurrenceID = invitation?.id
+                    var reference = invitation?.deliveryCalendar
+                    let attendees = invitation.map { calendar in
                         Set(calendar.attendeeEmails + [calendar.organizer].compactMap { $0 }).sorted().joined(separator: ", ")
                     } ?? openMeeting.attendees
                     meeting = try MeetingCapturePolicy.takeMeeting(attendeeText: attendees, ownerUserID: captureOwnerUserID,
-                        occurrenceID: &occurrenceID, calendar: &reference, onDeviceTranscription: onDevice)
+                        occurrenceID: &occurrenceID, calendar: &reference, onDeviceTranscription: onDevice && attendedInvite == nil)
+                    if attendedInvite != nil { meeting?.localSpeechForCalendarRecap = true }
                 } else {
                     meeting = try MeetingCapturePolicy.takeMeeting(attendeeText: model.meetingAttendees, ownerUserID: captureOwnerUserID,
                         occurrenceID: &model.meetingCalendarOccurrenceID, calendar: &model.meetingCalendarReference, onDeviceTranscription: onDevice)
                 }
             } catch { return bail(error.localizedDescription) }
-            if let existing = model.existingMeeting(forOccurrence: meeting?.calendarOccurrenceID) {
+            if let captureOwnerUserID, model.account?.userID == captureOwnerUserID, !model.onDeviceMeetingTranscription {
+                meeting?.attendeeCopy = attendeeCopy
+            }
+            if let resumeID = openMeeting?.resumeRecordingID {
+                guard let invitation = openMeeting?.calendar,
+                      let candidate = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
+                                                                   owner: captureOwnerUserID, now: Date()),
+                      candidate.id == resumeID else {
+                    return bail("No single saved note can be continued for this meeting.")
+                }
+                continuation = candidate
+                meeting = candidate.meeting
+            } else if let existing = model.existingMeeting(forOccurrence: meeting?.calendarOccurrenceID) {
                 model.phase = .idle
                 Toast.show("This calendar meeting is already in your Library.")
                 onFinished?(existing)
@@ -338,7 +387,7 @@ final class RecorderController {
         if let target = openMeeting?.target {
             guard let match = content?.windows.first(where: { window in
                 window.windowID == target.windowID && window.owningApplication?.processID == target.browserPID &&
-                    window.owningApplication?.bundleIdentifier == "com.google.Chrome"
+                    window.owningApplication?.bundleIdentifier == target.browser.rawValue
             }) else { return bail(changedCall) }
             window = match
         }
@@ -402,27 +451,49 @@ final class RecorderController {
 
         // Library entry + session. The manifest is written now (captureState .recording) so an
         // interrupted recording is found and rebuilt on the next launch.
-        let now = Date()
-        let shareID = ShareLinks.newShareID()
-        var recording = Recording(shareID: shareID, title: Recording.defaultTitle(for: now), createdAt: now, durationSeconds: 0,
-                                  width: 0, height: 0, mode: s.mode, folderName: Recording.folderName(for: now, shareID: shareID),
-                                  upload: autoUpload ? .pending : .localOnly, recordingNonce: ShareLinks.newRecordingNonce())
-        if let captureOwnerUserID { recording.bindToPublisher(captureOwnerUserID) }
-        recording.meeting = meeting
-        if meeting != nil {
-            let title = Recording.cleanTitle(requestedTitle) ?? openMeeting.flatMap {
-                Recording.cleanTitle($0.target?.title ?? window?.title ?? "")
+        var recording: Recording
+        if let continuation {
+            guard await Publisher.shared.prepareForMeetingContinuation(continuation.id), authorized(),
+                  let invitation = openMeeting?.calendar, let owner = captureOwnerUserID,
+                  let lease = model.library.beginCapture(continuation.id) else {
+                return bail("This note is still being saved or delivered. Try again shortly.")
             }
-            recording.title = title ?? MeetingDetails.defaultTitle(for: now)
-            recording.titleIsCustom = title != nil
+            guard let current = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation, owner: owner, now: Date()),
+                  current.id == continuation.id else { return bail("This meeting can no longer be continued.") }
+            let mediaDuration = await PostProcessor.duration(of: model.library.videoURL(for: current))
+            guard authorized(), mediaDuration.isFinite, mediaDuration > 0 else {
+                return bail("Couldn’t open the original audio for continuation.")
+            }
+            do {
+                recording = try MeetingContinuation.prepare(current, model: model)
+                captureLeases[current.id] = lease
+            } catch {
+                return bail("Couldn’t open the original audio for continuation.")
+            }
+        } else {
+            let now = Date()
+            let shareID = ShareLinks.newShareID()
+            recording = Recording(shareID: shareID, title: Recording.defaultTitle(for: now), createdAt: now, durationSeconds: 0,
+                                      width: 0, height: 0, mode: s.mode, folderName: Recording.folderName(for: now, shareID: shareID),
+                                      upload: autoUpload ? .pending : .localOnly, recordingNonce: ShareLinks.newRecordingNonce())
+            if let captureOwnerUserID { recording.bindToPublisher(captureOwnerUserID) }
+            recording.meeting = meeting
+            if meeting != nil {
+                let title = Recording.cleanTitle(requestedTitle) ?? openMeeting.flatMap {
+                    Recording.cleanTitle($0.target?.title ?? window?.title ?? "")
+                }
+                recording.title = title ?? MeetingDetails.defaultTitle(for: now)
+                recording.titleIsCustom = title != nil
+            }
+            recording.captureState = .recording
+            do {
+                try model.insertRecording(recording)
+            } catch {
+                return bail("Cannot create the recording: \(error.localizedDescription)")
+            }
+            captureLeases[recording.id] = model.library.beginCapture(recording.id)
         }
-        recording.captureState = .recording
-        do {
-            try model.insertRecording(recording)
-        } catch {
-            return bail("Cannot create the recording: \(error.localizedDescription)")
-        }
-        captureLeases[recording.id] = model.library.beginCapture(recording.id)
+        openMeeting?.continuationClaim?.bind(recordingID: recording.id)
         let folder = model.library.folder(for: recording)
         overlays = OverlayStore()
         model.drawing = DrawingState()
@@ -430,13 +501,19 @@ final class RecorderController {
                                        camera: wantsCamera ? camera : nil, microphone: mic, audio: s.audio,
                                        quality: s.quality, fps: s.fps, showsCursor: s.showCursor, showClicks: s.highlightClicks,
                                        requiresFreshWindowContent: openMeeting?.target != nil, audioOnly: isMeeting)
-        let session = RecordingSession(request: request, segmentsDirectory: folder.appendingPathComponent(SegmentLog.directoryName, isDirectory: true), overlays: overlays)
+        let segmentsDirectory = recording.meeting?.resumeTake.map {
+            MeetingContinuation.segments(for: $0, recording: recording, in: model.library)
+        } ?? folder.appendingPathComponent(SegmentLog.directoryName, isDirectory: true)
+        let session = RecordingSession(request: request, segmentsDirectory: segmentsDirectory, overlays: overlays)
         session.onFatalError = { [weak self, weak session] error in
             Task { @MainActor in
                 guard let self, let session, self.session === session,
                       self.model.phase == .recording || self.model.phase == .paused else { return }
                 Toast.show("Recording stopped: \(error.localizedDescription)", isError: true)
-                self.stop()
+                let failure = error as NSError
+                let permissionRevoked = failure.domain == SCStreamErrorDomain &&
+                    failure.code == SCStreamError.Code.userDeclined.rawValue
+                self.stop(meetingReason: permissionRevoked ? .permissionRevoked : .captureFailed)
             }
         }
         self.session = session
@@ -458,7 +535,8 @@ final class RecorderController {
                 cd.show(number: n, on: screen)
                 try? await Task.sleep(for: .seconds(1))
                 if model.phase == .idle { break }
-                if let target = openMeeting?.target, !(await ActiveMeetingDetector.stillShowsCall(target)) {
+                if let target = openMeeting?.target,
+                   await ActiveMeetingDetector.observe(target, checkActivity: false) == .tabChanged {
                     callChangedDuringCountdown = true
                     break
                 }
@@ -492,10 +570,24 @@ final class RecorderController {
             return bail(!authorized() ? authorizationChanged : nil)
         }
         recording = model.recording(id: recording.id) ?? recording
-        recording.width = session.outputSize.width
-        recording.height = session.outputSize.height
-        recording.captureState = .recording
-        model.update(recording)
+        if let take = recording.meeting?.resumeTake {
+            guard let invitation = openMeeting?.calendar, Date() < invitation.end else {
+                await abandonPreparation(session, recording: recording)
+                return bail("This calendar occurrence has ended.")
+            }
+            do {
+                recording = try model.library.markMeetingResumeStarted(recording, takeID: take.id, at: Date())
+                model.updateRecordingList(recording)
+            } catch {
+                await abandonPreparation(session, recording: recording)
+                return bail("Couldn’t continue the original note.")
+            }
+        } else {
+            recording.width = session.outputSize.width
+            recording.height = session.outputSize.height
+            recording.captureState = .recording
+            model.update(recording)
+        }
         pending = recording
         if recording.allowsAutomaticCloudDelivery && autoUpload && s.liveUpload {
             let upload = Publisher.shared.beginLive(recording)
@@ -542,7 +634,13 @@ final class RecorderController {
         await session.cancel()
         await camera.stopAndWait()
         self.session = nil
-        removeUnpublished(recording)
+        if recording.meeting?.resumeTake != nil {
+            defer { captureLeases[recording.id] = nil }
+            do { try MeetingContinuation.cancel(recording, model: model) }
+            catch { noteSaveFailure(recording, error: error) }
+        } else {
+            removeUnpublished(recording)
+        }
     }
 
     private func watchOpenMeeting(_ target: ActiveMeeting, recordingID: String) {
@@ -550,44 +648,51 @@ final class RecorderController {
         openMeetingWatch = Task { [weak self] in
             var watchdog = MeetingCallWatchdog()
             var nextActivityCheck = ContinuousClock.now.advanced(by: .seconds(2))
-            var missedActivityChecks = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                 guard let self, self.currentRecordingID == recordingID else { return }
+                if let capture = self.openMeetingCapture {
+                    if !ActiveMeetingDetector.accessibilityAvailable ||
+                        capture.accountGeneration != self.model.accountGeneration {
+                        self.stop(meetingReason: .permissionRevoked)
+                        return
+                    }
+                    if capture.continuationClaim != nil, let end = capture.calendar?.end, Date() >= end {
+                        self.stop(meetingReason: .scheduledEnd)
+                        return
+                    }
+                }
                 let checkActivity = ContinuousClock.now >= nextActivityCheck
                 let observation = await ActiveMeetingDetector.observe(target, checkActivity: checkActivity)
                 guard !Task.isCancelled, self.currentRecordingID == recordingID,
                       self.model.phase == .recording || self.model.phase == .paused else { return }
-                if checkActivity {
-                    nextActivityCheck = .now.advanced(by: .seconds(2))
-                    missedActivityChecks = observation == .activityUnknown ? missedActivityChecks + 1 : 0
-                }
+                if checkActivity { nextActivityCheck = .now.advanced(by: .seconds(2)) }
                 if observation == .samePage { continue }
-
-                let sourceLost = observation == .tabChanged || observation == .unavailable || missedActivityChecks >= 2
-                let ended = observation == .ended
-                let announceEnd = ended && self.model.recordingWindowFocus != .meetingEnded
-                if announceEnd || (self.model.phase == .recording && sourceLost) {
-                    if self.model.phase == .recording {
-                        self.session?.pause()
-                        self.model.phase = .paused
-                        Sound.play(.pause)
-                    }
-                    self.model.recordingWindowFocus = ended ? .meetingEnded : .meetingTabChanged
-                    Toast.show(ended ? "The call ended. Saving your recording shortly."
-                               : "Recording paused. Return to the original call tab, then resume.", isError: true)
-                }
-                if observation == .active, self.model.recordingWindowFocus == .meetingEnded {
-                    self.model.recordingWindowFocus = .meetingTabChanged
-                }
-                let active: Bool? = observation == .active ? true : ended ? false : nil
-                if watchdog.shouldStop(active: active, now: Date()) {
-                    if !ended { Toast.show("Couldn’t confirm the original call. Saving the recording.") }
-                    self.stop()
+                if observation != .active { self.pauseForUnverifiedSource(recordingID: recordingID) }
+                let active: Bool? = observation == .active ? true : observation == .ended ? false : nil
+                if let reason = watchdog.stopReason(active: active, now: Date()) {
+                    Toast.show(reason == .callEnded ? "The call ended. Saving your recording."
+                        : "Couldn’t confirm the original call. Saving the recorded audio.")
+                    self.stop(meetingReason: reason)
                     return
                 }
             }
         }
+    }
+
+    func protectCalendarCapture(recordingID: String, verify: @escaping () -> Bool) {
+        guard currentRecordingID == recordingID else { return }
+        verifyCalendarCapture = verify
+    }
+
+    func pauseForUnverifiedSource(recordingID: String) {
+        guard currentRecordingID == recordingID, model.phase == .recording else { return }
+        sourceInterruptedAt = Date()
+        session?.pause()
+        model.phase = .paused
+        model.recordingWindowFocus = .meetingTabChanged
+        Sound.play(.pause)
+        Toast.show("Recording paused. Return to the original call tab, then resume.", isError: true)
     }
 
     private func withVerifiedOpenMeeting(_ target: ActiveMeeting, failure: String, action: @escaping () -> Void) {
@@ -602,6 +707,22 @@ final class RecorderController {
         }
     }
 
+    private func persistSourceGap(_ session: RecordingSession) -> Bool {
+        guard let interrupted = sourceInterruptedAt, let recording = pending, recording.isMeeting else { return true }
+        let offset = (recording.meeting?.resumeTake == nil ? 0 : recording.durationSeconds) + session.elapsed
+        do {
+            let updated = try model.library.appendMeetingCaptureGap(recording,
+                gap: .init(interruptedAt: interrupted, resumedAt: Date(), mediaOffsetSeconds: offset))
+            model.updateRecordingList(updated)
+            pending = updated
+            sourceInterruptedAt = nil
+            return true
+        } catch {
+            Toast.show("Couldn’t save the recording gap. The audio is still paused.", isError: true)
+            return false
+        }
+    }
+
     func pauseResume() {
         guard let session else { return }
         if model.phase == .recording {
@@ -609,12 +730,18 @@ final class RecorderController {
         } else if model.phase == .paused {
             if let target = openMeetingCapture?.target, let recordingID = currentRecordingID {
                 withVerifiedOpenMeeting(target, failure: "Return to the original call tab before resuming.") {
-                    guard self.model.phase == .paused else { return }
+                    guard self.model.phase == .paused, self.persistSourceGap(session) else { return }
                     self.model.recordingWindowFocus = nil
                     session.resume(); self.model.phase = .recording; Sound.play(.start)
                     self.watchOpenMeeting(target, recordingID: recordingID)
                 }
             } else {
+                if let verifyCalendarCapture, !verifyCalendarCapture() {
+                    Toast.show("Return to the original call tab before resuming.", isError: true)
+                    return
+                }
+                guard persistSourceGap(session) else { return }
+                model.recordingWindowFocus = nil
                 session.resume(); model.phase = .recording; Sound.play(.start)
             }
         }
@@ -622,9 +749,12 @@ final class RecorderController {
 
     var elapsed: Double { session?.elapsed ?? 0 }
 
-    func stop() {
+    func stop(meetingReason: MeetingStopReason = .userStopped) {
         guard let session, let recording = pending, model.phase == .recording || model.phase == .paused else { return }
         let stoppedAt = Date()
+        let audioEndedAt = sourceInterruptedAt ?? stoppedAt
+        let continuationClaim = openMeetingCapture?.continuationClaim
+        let explicitlyRecordedCalendar = continuationClaim == nil ? openMeetingCapture?.calendar : nil
         lastStopAt = stoppedAt
         let share = beginStoppedClipShare(recording, stoppedAt: stoppedAt)
         if case .publishing(_, .copied) = share {
@@ -645,12 +775,22 @@ final class RecorderController {
             let result: RecordingResult
             do {
                 result = try await session.stop()
-                try model.updateCapture(recording, state: .finalizing, duration: result.log.totalDuration)
+                let continuation = recording.meeting?.resumeTake != nil
+                try model.updateCapture(recording, state: .finalizing,
+                                        duration: continuation ? recording.durationSeconds : result.log.totalDuration,
+                                        meetingStop: recording.isMeeting && !continuation ? meetingReason : nil,
+                                        stoppedAt: recording.isMeeting && !continuation ? audioEndedAt : nil)
             } catch {
+                noteSaveFailure(recording, error: error)
                 await releaseCapture(slowStop)
+                captureLeases[recording.id] = nil
+                await continuationClaim?.release(reason: .captureFailed)
+                if let explicitlyRecordedCalendar {
+                    await MeetingJoinCoordinator.shared.reportLocalCaptureEnd(explicitlyRecordedCalendar, owner: recording.meeting?.ownerUserID,
+                                                                              reason: .captureFailed, saved: false)
+                }
                 upload?.cancel()
                 Task { await Publisher.shared.cancelLiveStart(for: recording.id) }
-                noteSaveFailure(recording, error: error)
                 markStopShareFailed(recording.id)
                 finished?(nil)
                 return
@@ -660,13 +800,16 @@ final class RecorderController {
             Log.app.info("Recorder ready \(self.stopToReady[recording.id] ?? 0, format: .fixed(precision: 3)) s after stop")
             await finishRecording(recording, result: result, upload: upload, stoppedAt: stoppedAt,
                                   autoUpload: share.awaitsPlayback, accountGeneration: accountGeneration,
-                                  onPlayable: onPlayable, finished: finished)
+                                  onPlayable: onPlayable, finished: finished, meetingReason: meetingReason, audioEndedAt: audioEndedAt,
+                                  explicitlyRecordedCalendar: explicitlyRecordedCalendar, continuationClaim: continuationClaim)
         }
     }
 
     private func finishRecording(_ recording: Recording, result: RecordingResult, upload: Task<SegmentUploader?, Never>?,
                                  stoppedAt: Date, autoUpload: Bool, accountGeneration: UInt64,
-                                 onPlayable: @escaping (Recording) -> Void, finished: ((Recording?) -> Void)?) async {
+                                 onPlayable: @escaping (Recording) -> Void, finished: ((Recording?) -> Void)?,
+                                 meetingReason: MeetingStopReason, audioEndedAt: Date, explicitlyRecordedCalendar: CalendarMeeting?,
+                                 continuationClaim: MeetingContinuationClaim?) async {
         defer { captureLeases[recording.id] = nil }
         let liveReady = Task { () -> Bool in
             if (!autoUpload || model.accountGeneration != accountGeneration), let upload {
@@ -692,17 +835,39 @@ final class RecorderController {
         }
         let saved: Recording
         do {
-            try await finalizeLocal(recording, log: result.log, segments: result.segmentsDirectory)
+            if recording.meeting?.resumeTake != nil {
+                try await MeetingContinuation.finish(recording, log: result.log, stop: meetingReason, stoppedAt: audioEndedAt, model: model)
+            } else {
+                try await finalizeLocal(recording, log: result.log, segments: result.segmentsDirectory)
+            }
             stopToSaved[recording.id] = Date().timeIntervalSince(stoppedAt)
-            guard let current = model.recording(id: recording.id) else { finished?(nil); return }
+            guard let current = model.recording(id: recording.id) else {
+                await continuationClaim?.release(reason: .captureFailed)
+                finished?(nil)
+                return
+            }
             saved = current
         } catch {
             noteSaveFailure(recording, error: error)
+            await continuationClaim?.release(reason: .captureFailed)
+            if let explicitlyRecordedCalendar {
+                await MeetingJoinCoordinator.shared.reportLocalCaptureEnd(explicitlyRecordedCalendar, owner: recording.meeting?.ownerUserID,
+                                                                          reason: .captureFailed, saved: false)
+            }
             finished?(nil)
             if !(await liveReady.value) { markStopShareFailed(recording.id) }
             return
         }
-        if saved.isMeeting { Task { _ = await MeetingPortalIndex.publish(saved) } }
+        captureLeases[recording.id] = nil
+        if let continuationClaim { await continuationClaim.release(reason: meetingReason) }
+        if let explicitlyRecordedCalendar {
+            Task { await MeetingJoinCoordinator.shared.reportLocalCaptureEnd(explicitlyRecordedCalendar, owner: saved.meeting?.ownerUserID,
+                                                                            reason: meetingReason, saved: true) }
+        }
+        if saved.isMeeting {
+            Task { _ = await MeetingPortalIndex.publish(saved) }
+            if let owner = saved.meeting?.ownerUserID { Publisher.shared.deliverAttendeeCopy(saved, owner: owner) }
+        }
         let transcription = Publisher.shared.transcribe(saved)
         if autoUpload {
             let liveIsReady = await liveReady.value
@@ -793,14 +958,29 @@ final class RecorderController {
         if confirm && elapsed > 3 && !headless {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "Discard this recording?"
-            alert.informativeText = "The \(Transcript.timestamp(elapsed)) you've recorded will be deleted."
+            let continuation = recording.meeting?.resumeTake != nil
+            alert.messageText = continuation ? "Discard this continuation?" : "Discard this recording?"
+            alert.informativeText = continuation ? "The original meeting audio is kept."
+                : "The \(Transcript.timestamp(elapsed)) you've recorded will be deleted."
             alert.addButton(withTitle: "Discard")
             alert.addButton(withTitle: "Keep Recording")
             alert.alertStyle = .warning
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        stopDiscarding(session, recording: recording, restart: false)
+        if recording.meeting?.resumeTake != nil {
+            let continuationClaim = openMeetingCapture?.continuationClaim
+            let finishing = beginStoppingUI()
+            Task {
+                await session.cancel()
+                await releaseCapture(finishing)
+                defer { captureLeases[recording.id] = nil }
+                do { try MeetingContinuation.cancel(recording, model: model) }
+                catch { noteSaveFailure(recording, error: error) }
+                await continuationClaim?.release(reason: .userStopped)
+            }
+        } else {
+            stopDiscarding(session, recording: recording, restart: false)
+        }
     }
 
     private func removeUnpublished(_ recording: Recording) {
@@ -812,6 +992,10 @@ final class RecorderController {
 
     func restart() {
         guard let session, let recording = pending, model.phase == .recording || model.phase == .paused else { return }
+        guard openMeetingCapture?.continuationClaim == nil else {
+            Toast.show("Stop or discard this continuation before starting another.", isError: true)
+            return
+        }
         if let attempt = openMeetingCapture {
             guard model.accountGeneration == attempt.accountGeneration else {
                 Toast.show("The account changed. Stop this recording and start again.", isError: true)
@@ -856,7 +1040,10 @@ final class RecorderController {
             let latest = model.recording(id: recording.id) ?? recording
             if latest.upload.mayHaveRemote { await Publisher.shared.delete(latest) }
             else { removeUnpublished(latest) }
-            if !restart { finished?(nil) }
+            if !restart {
+                await openMeeting?.continuationClaim?.release(reason: .userStopped)
+                finished?(nil)
+            }
         }
     }
 
@@ -892,6 +1079,8 @@ final class RecorderController {
         openMeetingAction?.cancel()
         openMeetingAction = nil
         openMeetingCapture = nil
+        sourceInterruptedAt = nil
+        verifyCalendarCapture = nil
         controlBar?.close()
         controlBar = nil
         updateWindowOutline(nil)

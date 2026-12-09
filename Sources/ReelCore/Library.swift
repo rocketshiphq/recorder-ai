@@ -146,7 +146,8 @@ public final class LibraryStore: @unchecked Sendable {
     /// Finalization and publishing may finish in either order. Change only local media fields.
     @discardableResult
     public func updateCapture(_ recording: Recording, state: CaptureState, duration: Double,
-                              hasThumbnail: Bool? = nil) throws -> Recording {
+                              hasThumbnail: Bool? = nil, meetingStop: MeetingStopReason? = nil,
+                              stoppedAt: Date? = nil) throws -> Recording {
         try updateManifest(for: recording) { stored in
             var proposal = recording
             try proposal.preserveIdentity(from: stored)
@@ -155,6 +156,92 @@ public final class LibraryStore: @unchecked Sendable {
             result.captureState = state
             result.durationSeconds = duration
             if let hasThumbnail { result.hasThumbnail = hasThumbnail }
+            if let meetingStop { result.meeting?.captureStopReason = meetingStop }
+            if let stoppedAt { result.meeting?.captureStoppedAt = stoppedAt }
+            return result
+        }
+    }
+
+    public func beginMeetingResume(_ recording: Recording, take: MeetingResumeTake) throws -> Recording {
+        try updateManifest(for: recording) { stored in
+            guard MeetingResumePolicy.canResumeSavedCapture(stored),
+                  stored.meeting?.calendarOccurrenceID == recording.meeting?.calendarOccurrenceID,
+                  stored.meeting?.ownerUserID == recording.meeting?.ownerUserID,
+                  stored.captureState == take.previousState else { throw IdentityError.recordingConflict }
+            var result = stored
+            result.captureState = .recording
+            result.meeting?.resumeTake = take
+            return result
+        }
+    }
+
+    public func markMeetingResumeStarted(_ recording: Recording, takeID: UUID, at date: Date) throws -> Recording {
+        try updateMeetingResume(recording, takeID: takeID) { result, take in
+            var take = take
+            take.resumedAt = date
+            result.meeting?.resumeTake = take
+        }
+    }
+
+    public func appendMeetingCaptureGap(_ recording: Recording, gap: MeetingCaptureGap) throws -> Recording {
+        try updateManifest(for: recording) { stored in
+            guard stored.discardRequested != true, stored.captureState == .recording,
+                  stored.meeting != nil, stored.meeting?.ownerUserID == recording.meeting?.ownerUserID,
+                  stored.meeting?.resumeTake?.id == recording.meeting?.resumeTake?.id else { throw IdentityError.recordingConflict }
+            var result = stored
+            if var take = result.meeting?.resumeTake {
+                take.gaps = (take.gaps ?? []) + [gap]
+                result.meeting?.resumeTake = take
+            } else {
+                let priorGaps = result.meeting?.captureGaps ?? []
+                result.meeting?.captureGaps = priorGaps + [gap]
+            }
+            return result
+        }
+    }
+
+    public func endMeetingResume(_ recording: Recording, takeID: UUID, duration: Double? = nil,
+                                 stop: MeetingStopReason = .unknown, stoppedAt: Date? = nil) throws -> Recording {
+        try updateMeetingResume(recording, takeID: takeID) { result, take in
+            guard let duration, let resumedAt = take.resumedAt else {
+                result.captureState = take.previousState
+                result.meeting?.resumeTake = nil
+                return
+            }
+            guard duration.isFinite, duration > result.durationSeconds else { throw IdentityError.recordingConflict }
+            let priorEnd = result.meeting?.captureStoppedAt ?? result.createdAt.addingTimeInterval(result.durationSeconds)
+            var gaps = result.meeting?.captureGaps ?? []
+            if resumedAt > priorEnd {
+                gaps.append(.init(interruptedAt: priorEnd, resumedAt: resumedAt, mediaOffsetSeconds: result.durationSeconds))
+            }
+            gaps.append(contentsOf: take.gaps ?? [])
+            result.meeting?.captureGaps = gaps.isEmpty ? nil : gaps
+            result.captureState = .complete
+            result.durationSeconds = duration
+            result.transcriptStatus = .pending
+            result.summary = nil
+            result.summaryEngine = nil
+            result.meeting?.resumeTake = nil
+            result.meeting?.captureStopReason = stop
+            result.meeting?.captureStoppedAt = stoppedAt
+            if result.meeting?.deliveryStatus == .noSpeech, result.meeting?.deliveryEnvelope == nil {
+                result.meeting?.deliveryStatus = .pending
+            }
+            if result.meeting?.deliveryReceipt == nil, result.meeting?.deliveryEnvelope != nil {
+                result.meeting?.deliveryStatus = .reviewRequired
+                result.meeting?.reviewedDeliveryEnvelopeHash = nil
+            }
+        }
+    }
+
+    private func updateMeetingResume(_ recording: Recording, takeID: UUID,
+                                     _ update: (inout Recording, MeetingResumeTake) throws -> Void) throws -> Recording {
+        try updateManifest(for: recording) { stored in
+            guard stored.discardRequested != true, let take = stored.meeting?.resumeTake,
+                  take.id == takeID, stored.meeting?.ownerUserID == recording.meeting?.ownerUserID
+            else { throw IdentityError.recordingConflict }
+            var result = stored
+            try update(&result, take)
             return result
         }
     }

@@ -82,6 +82,7 @@ if ($runtimeInfo.electron -ne '45.2.3' -or $runtimeInfo.platform -ne 'win32' -or
 $productFiles = @(
     'desktop-windows/organization.json', 'web/reel/organization.js',
     'desktop-windows/main.mjs', 'desktop-windows/preload.cjs',
+    'desktop-windows/src/attended-prompt.mjs', 'desktop-windows/src/attended-monitor.mjs', 'desktop-windows/src/attended-routing.mjs', 'desktop-windows/src/attendee-copy.mjs',
     'desktop-windows/src/auth.mjs', 'desktop-windows/src/asset-server.mjs',
     'desktop-windows/src/desktop-service.mjs', 'desktop-windows/src/google-calendar.mjs', 'desktop-windows/src/outlook-calendar.mjs', 'desktop-windows/src/meeting-reminders.mjs',
     'desktop-windows/src/windows-reminder-tasks.mjs', 'desktop-windows/src/windows-reminder-tasks.ps1',
@@ -89,6 +90,7 @@ $productFiles = @(
     'desktop-windows/src/native-bridge.mjs', 'desktop-windows/src/recorder.mjs', 'desktop-windows/src/manual-window-capture.mjs', 'desktop-windows/src/capture-window-preview.mjs', 'desktop-windows/src/drawing-overlay.mjs',
     'desktop-windows/src/trim-range.mjs',
     'desktop-windows/ui/index.html', 'desktop-windows/ui/setup.css', 'desktop-windows/ui/setup.mjs',
+    'desktop-windows/ui/attended-prompt.html', 'desktop-windows/ui/attended-prompt.css', 'desktop-windows/ui/attended-prompt.js', 'desktop-windows/ui/attended-prompt-preload.cjs',
     'desktop-windows/local-ai/index.html', 'desktop-windows/local-ai/preload.cjs', 'desktop-windows/local-ai/renderer.mjs', 'desktop-windows/local-ai/worker.mjs', 'desktop-windows/local-ai/model-pinning.mjs', 'desktop-windows/local-ai/ONNX-WASM-LICENSE', 'desktop-windows/local-ai/TRANSFORMERS-LICENSE', 'desktop-windows/local-ai/T5-CNN-SUMMARY-MODEL-NOTICE',
     'desktop-windows/local-ai/build/transformers.bundle.mjs',
     'desktop-windows/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs', 'desktop-windows/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm',

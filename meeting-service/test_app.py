@@ -74,11 +74,29 @@ def test_gcs_load_bounds_generation_retries_and_keeps_existing_sweep_budget(monk
     assert calls == expected_options
 
 
+def test_gcs_cas_returns_its_uploaded_generation_without_unpinned_read():
+    class Blob:
+        generation = None
+
+        def upload_from_string(self, contents, **kwargs):
+            assert json.loads(contents) == {"after": "next"}
+            assert kwargs == {"if_generation_match": 5, "content_type": "application/json",
+                              "timeout": 2, "retry": None}
+            self.generation = "9"
+
+        def reload(self, **kwargs):
+            pytest.fail("A concurrent replacement could cause reload to return a different generation")
+
+    store = object.__new__(GCSStateStore)
+    store._blob = lambda _key: Blob()
+    assert store.cas("calendar-sweep/cursor", {"after": "next"}, 5, timeout=2) == 9
+
+
 @pytest.fixture(autouse=True)
 def organization_config(monkeypatch):
     monkeypatch.setenv("REEL_FIREBASE_PROJECT", "demo-reel")
-    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", "https://demo-recorder.web.app,"
-                       "https://demo-recorder.firebaseapp.com,https://notes.cedar.example")
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", "https://demo-reel-web.web.app,"
+                       "https://demo-reel-web.firebaseapp.com,https://library.northwind.example")
 
 
 class FakeStore:
@@ -241,7 +259,7 @@ def test_second_organization_uses_configured_firebase_project_and_origins(monkey
     preflight = client.options("/meetings", headers={"Origin": origin})
     assert preflight.status_code == 204
     assert preflight.headers["Access-Control-Allow-Origin"] == origin
-    for untrusted in (origin + ".evil", "https://demo-recorder.web.app"):
+    for untrusted in (origin + ".evil", "https://demo-reel-web.web.app"):
         assert client.options("/meetings", headers={"Origin": untrusted}).status_code == 403
 
     claims["aud"] = "demo-reel"
@@ -361,13 +379,13 @@ def test_preflight_failure_does_not_reserve_and_rejected_same_body_can_retry(set
 
 def test_cors_origins_are_exact(setup, monkeypatch):
     client, _, _, _ = setup
-    good = client.options("/notion/preview", headers={"Origin": "https://demo-recorder.web.app"})
+    good = client.options("/notion/preview", headers={"Origin": "https://demo-reel-web.web.app"})
     bad = client.options("/notion/preview", headers={"Origin": "https://evil.example"})
-    assert good.status_code == 204 and good.headers["Access-Control-Allow-Origin"] == "https://demo-recorder.web.app"
+    assert good.status_code == 204 and good.headers["Access-Control-Allow-Origin"] == "https://demo-reel-web.web.app"
     assert bad.status_code == 403
     local = client.options("/notion/preview", headers={"Origin": "http://localhost:3000"})
     assert local.status_code == 403
-    mission_control = client.options("/meetings", headers={"Origin": "https://notes.cedar.example"})
+    mission_control = client.options("/meetings", headers={"Origin": "https://library.northwind.example"})
     assert mission_control.status_code == 204
     monkeypatch.setenv("REEL_ALLOWED_ORIGINS", "http://localhost:3000")
     local = client.options("/notion/preview", headers={"Origin": "http://localhost:3000"})

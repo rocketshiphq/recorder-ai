@@ -1,16 +1,16 @@
 # Recorder AI & Notetaker AI (Chrome and Edge)
 
-This Manifest V3 extension records the current tab when started from the toolbar. It also adds a prompt on supported Google Meet, Zoom web, and Microsoft Teams meeting URLs. Choosing **Allow** in a meeting prompt opens Reel's record page in a new tab and passes the meeting URL in the URL fragment. Reel handles authentication and participant consent before any bot launch.
+This Manifest V3 extension records the current tab when started from the toolbar. It also adds a prompt on supported Google Meet, Zoom web, and Microsoft Teams meeting URLs. Choosing **Ask to join** in a meeting prompt opens Reel's record page in a new tab and passes the meeting URL in the URL fragment. Reel handles authentication and participant consent before any bot launch.
 
-When signed in to Reel in the browser, Notetaker and the manual meeting recorder can relay a bounded list of calendar event metadata to the extension. In **ask before each meeting** mode, the extension schedules a desktop notification for scheduled or awaiting-consent events. Choosing **Allow** opens Reel's participant-consent screen for that event; the notification never approves or launches a bot. **Not now** dismisses the notification. If the browser is asleep at the meeting start, an alert can appear after it wakes while the event is still in progress. The extension does not claim an immediate alert while the computer is asleep. Calendar metadata is held locally for the signed-in account and cleared when the account changes or signs out.
+When signed in to Reel in the browser, Notetaker and the manual meeting recorder can relay a bounded list of calendar event metadata to the extension. In **ask before each meeting** mode, the extension schedules a desktop notification for scheduled or awaiting-consent events. Choosing **Ask to join** opens Reel's participant-consent screen for that event; the notification never approves or launches a bot. **Not now** dismisses the notification. If the browser is asleep at the meeting start, an alert can appear after it wakes while the event is still in progress. The extension does not claim an immediate alert while the computer is asleep. Calendar metadata is held locally for the signed-in account and cleared when the account changes or signs out.
 
 ## Install from a Reel deployment
 
-The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.1.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
+The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.4.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
 
 To install, download and unzip the archive, open `chrome://extensions` or `edge://extensions`, enable Developer mode, choose **Load unpacked**, and select the extracted folder. To update an existing install, replace the extension folder with the new archive and use **Reload** on the browser's extensions page.
 
-The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.1.zip`.
+The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.4.zip`.
 
 ## Record the current tab
 
@@ -36,3 +36,5 @@ Run parser, alert-manager, and mocked browser checks with `npm test` from this d
 With the configured extension loaded, open `chrome://extensions/shortcuts` or `edge://extensions/shortcuts`. Assign keys for opening or stopping Recorder, pausing or resuming, and cancelling. To use a shortcut while working in another app, set its scope to **Global** and leave Chrome or Edge running. If another app already uses a shortcut, assign an unused combination.
 
 Press Start in Recorder to open the browser's capture picker. If several Reel windows are recording at once, use the controls of the recording you want to change.
+
+For a matched ongoing call, a recent verified calendar state suppresses the generic preview prompt. A confirmed denial or lobby timeout can offer local notes once the user is in the call. Choosing local notes opens manual capture. The calendar page must be open and reporting fresh status for in-call recovery notices.

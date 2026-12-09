@@ -69,7 +69,7 @@ async def click_first(page, selectors):
     return False
 
 
-async def click_named_button(page, names):
+async def click_named_button(page, names, *, before_click=None):
     for frame in page.frames:
         for name in names:
             choices = [(frame.get_by_role('button', name=name, exact=True), False),
@@ -86,6 +86,8 @@ async def click_named_button(page, names):
                 if len(matches) > 1:
                     return False
                 if matches:
+                    if before_click:
+                        await before_click()
                     await matches[0].click(timeout=2000)
                     return True
     return False
@@ -189,8 +191,10 @@ async def participant_count(page, provider):
 
 
 async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authenticated_google=False,
-                           join_not_before=None):
+                           join_not_before=None, authorize_entry=None):
     provider = p['provider']
+    if authorize_entry:
+        await authorize_entry()
     await callback('requesting_entry')
     started = time.monotonic()
     try:
@@ -246,6 +250,8 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
             confirmation = await entry_observation()
             verdict = admission_decision(**confirmation, elapsed=time.monotonic()-started, timeout=p['admission_timeout_seconds'])
             if verdict == 'joined':
+                if authorize_entry:
+                    await authorize_entry()
                 await callback('joined')
                 return
         if verdict in {'denied', 'human_action_required', 'admission_timeout'}:
@@ -253,6 +259,8 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
                 verdict = 'admission_unconfirmed' if clicked_join else 'join_not_available'
             raise RuntimeError(verdict)
         if verdict == 'awaiting_admission':
+            if authorize_entry:
+                await authorize_entry()
             if last_status != verdict:
                 await callback(verdict)
                 last_status = verdict
@@ -272,7 +280,7 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
                 await click_first(page, ['button[aria-label*="Turn off microphone"]'])
                 await click_first(page, ['button[aria-label*="Turn off camera"]'])
                 # Meet's warning icons can also become part of the accessible name.
-                clicked_join = await click_named_button(page, ['Ask to join', 'Join now'])
+                clicked_join = await click_named_button(page, ['Ask to join', 'Join now'], before_click=authorize_entry)
             else:
                 await click_first(page, ['button:has-text("Continue without microphone and camera")'])
                 await fill_first(page, ['#input-for-name', '#inputname', 'input[placeholder="Your Name" i]'], p['display_name'])

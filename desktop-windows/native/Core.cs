@@ -94,6 +94,22 @@ namespace ReelNative
             return true;
         }
 
+        // A scheduled overlap check identifies the conference, even when the
+        // browser adds account or routing parameters. Capture revalidation
+        // still compares the observed address using SameAddress.
+        private string RoomPath()
+        {
+            string path = Path.TrimEnd('/');
+            if (Kind == Provider.GoogleMeet && path.StartsWith("/meet/", StringComparison.Ordinal)) return path.Substring(5);
+            if (Kind == Provider.Zoom && path.StartsWith("/wc/", StringComparison.Ordinal)) return "/j/" + path.Split('/')[2];
+            return path;
+        }
+
+        internal bool SameRoom(ProviderUrl other)
+        {
+            return other != null && Kind == other.Kind && Host == other.Host && RoomPath() == other.RoomPath();
+        }
+
         internal bool SameAddress(ProviderUrl other)
         {
             if (other == null || Kind != other.Kind || Host != other.Host) return false;

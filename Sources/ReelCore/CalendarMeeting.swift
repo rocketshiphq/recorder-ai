@@ -83,16 +83,19 @@ public struct MeetingCallWatchdog {
     private var endedSince: Date?
     public static let unknownTolerance: TimeInterval = 120
     public init() {}
-    public mutating func shouldStop(active: Bool?, now: Date) -> Bool {
-        if active == true { absentSince = nil; endedSince = nil; return false }
+    public mutating func stopReason(active: Bool?, now: Date) -> MeetingStopReason? {
+        if active == true { absentSince = nil; endedSince = nil; return nil }
         if absentSince == nil { absentSince = now }
         if active == false {
             if endedSince == nil { endedSince = now }
         } else { endedSince = nil }
-        // "Unknown" usually means Chrome was slow to answer, not that the call ended, and a
-        // truncated recording costs more than a long one. A confirmed end still stops in 8s.
-        return now.timeIntervalSince(absentSince!) >= Self.unknownTolerance ||
-            (endedSince.map { now.timeIntervalSince($0) >= 8 } ?? false)
+        if let endedSince, now.timeIntervalSince(endedSince) >= 8 { return .callEnded }
+        if let absentSince, now.timeIntervalSince(absentSince) >= Self.unknownTolerance { return .sourceLost }
+        return nil
+    }
+
+    public mutating func shouldStop(active: Bool?, now: Date) -> Bool {
+        stopReason(active: active, now: now) != nil
     }
 }
 
@@ -373,6 +376,43 @@ public struct CloudCalendarMeeting: Identifiable {
     public let platform: MeetingPlatform
     public let status: String
     public let attendeeEmails: [String]
+    public let joinURL: URL
+    public let failureCategory: String?
+    public let failedAt: Date?
+
+    public var continuationStatus: String? = nil
+
+    public var admissionMessage: String? {
+        guard status == "failed" else { return nil }
+        switch failureCategory {
+        case "denied", "lobby_denied": return "Notetaker AI was denied entry"
+        case "timeout", "lobby_timeout": return "No response from host"
+        case "auth": return "Notetaker needs to reconnect"
+        case "capture_interrupted": return "Recording interrupted"
+        case "startup": return "Recording could not start"
+        default: return nil
+        }
+    }
+
+    public func permitsLocalFallback(at now: Date) -> Bool {
+        guard status == "failed", continuationStatus != "begun", start <= now, now < end,
+              let failedAt, failedAt <= now else { return false }
+        return ["denied", "timeout", "lobby_denied", "lobby_timeout"].contains(failureCategory ?? "")
+    }
+
+    public func shouldNotifyOfFailure(at now: Date) -> Bool {
+        guard let failedAt, continuationStatus == nil, permitsLocalFallback(at: now) else { return false }
+        return now.timeIntervalSince(failedAt) <= 180
+    }
+
+    public var calendarInvitation: CalendarMeeting {
+        var invitation = CalendarMeeting(externalID: id, calendarID: "reel-cloud", title: title,
+                                         start: start, end: end, joinURL: joinURL, platform: platform)
+        invitation.deliveryCalendar = MeetingCalendarReference(legacyOccurrenceID: id,
+            occurrenceStart: ISO8601DateFormatter().string(from: start))
+        return invitation
+    }
+
 }
 
 /// A fresh owner-scoped desktop feed. Only occurrence and active link identities retain cloud ownership.
@@ -422,7 +462,9 @@ public struct DesktopCalendarRouting {
             if let title = event["title"] as? String, !title.isEmpty,
                let status = event["status"] as? String {
                 cloudMeetings.append(CloudCalendarMeeting(id: id, title: title, start: start, end: end,
-                    platform: link.platform, status: status, attendeeEmails: event["attendees"] as? [String] ?? []))
+                    platform: link.platform, status: status, attendeeEmails: event["attendees"] as? [String] ?? [],
+                    joinURL: link.url, failureCategory: event["failure_category"] as? String,
+                    failedAt: Self.date(event["failed_at"]), continuationStatus: event["continuation_status"] as? String))
             }
         }
     }

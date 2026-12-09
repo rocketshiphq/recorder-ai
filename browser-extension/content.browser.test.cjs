@@ -85,16 +85,16 @@ test('current Google Meet /meet/code prompts and sends only the requested link t
       contentType: 'text/html',
       body: '<!doctype html><html><body><button>Join now</button></body></html>',
     }));
-    await page.goto('https://meet.google.com/meet/abc-wxyz-def?authuser=2');
+    await page.goto('https://meet.google.com/meet/jrf-rewx-zea?authuser=2');
     await page.evaluate(() => { window.open = url => { window.openedRecordURL = url; }; });
     await loadMeetingScripts(page);
     const prompt = page.getByRole('dialog', { name: 'Notetaker AI meeting prompt' });
-    await prompt.getByRole('button', { name: 'Allow' }).click();
+    await prompt.getByRole('button', { name: 'Ask to join' }).click();
     const request = new URL(await page.evaluate(() => window.openedRecordURL));
     assert.equal(request.origin, configuredManifest.homepage_url);
     assert.equal(request.pathname, '/record');
     assert.deepEqual(JSON.parse(new URLSearchParams(request.hash.slice(1)).get('meeting-request')), {
-      provider: 'google-meet', url: 'https://meet.google.com/abc-wxyz-def?authuser=2',
+      provider: 'google-meet', url: 'https://meet.google.com/jrf-rewx-zea?authuser=2',
     });
     await context.close();
   } finally {
@@ -158,4 +158,30 @@ test('manifest permissions cover each parser-supported provider path and no unre
   for (const pathPattern of ['/j/*', '/wc/*', '/l/meetup-join/*', '/meet/*']) {
     assert.ok(manifest.host_permissions.some(pattern => pattern.endsWith(pathPattern)), `missing ${pathPattern}`);
   }
+});
+
+test('admission failure in an attended room offers explicit local capture once and never requests bot entry', async () => {
+  const { chromium } = await import(playwrightEntry);
+  const browser = await chromium.launch({headless:true});
+  try {
+    const page = await browser.newPage();
+    await page.route('https://meet.google.com/**', route => route.fulfill({ contentType:'text/html', body:'<button aria-label="Leave call">Leave</button>' }));
+    await page.goto('https://meet.google.com/abc-defg-hij');
+    await page.evaluate(value => {
+      Object.defineProperty(navigator,'platform',{get:()=> 'Win32'});
+      window.open = () => { throw new Error('An unsolicited window opened'); };
+      window.chrome = {runtime: {getManifest: () => value, sendMessage: async msg => {
+        if (msg.dismissedId) window.dismissed = msg.dismissedId;
+        return {id:'occurrence',failure:'lobby_denied'};
+      }}};
+    }, configuredManifest);
+    for (const script of manifest.content_scripts[0].js) await page.addScriptTag({path:path.join(extensionDir,script)});
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('Notetaker AI was denied entry.').waitFor();
+    assert.equal(await dialog.getByRole('button', {name:/Take notes/}).count(),1);
+    assert.equal(await dialog.getByRole('button', {name:'Ask to join'}).count(),0);
+    await dialog.getByText('Not now').click();
+    assert.equal(await page.evaluate(() => window.dismissed),'occurrence');
+    await dialog.waitFor({state:'detached'});
+  } finally { await browser.close(); }
 });

@@ -125,6 +125,11 @@ try {
           Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
           BackgroundColor="#FFFFFF" />
       <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="reel-notetaker">
+            <uap:DisplayName>Notetaker AI Companion</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
         <desktop:Extension Category="windows.toastNotificationActivation">
           <desktop:ToastNotificationActivation ToastActivatorCLSID="$toastActivatorClsid" />
         </desktop:Extension>

@@ -37,5 +37,12 @@ export function organizationConfig(value) {
     if (notes.username || notes.password || notes.search || notes.hash
         || !(notes.protocol === "https:" || (local && notes.protocol === "http:"))) return null;
   } catch { return null; }
+  for (const field of ["recorderDownloadURL", "notetakerDownloadURL"]) {
+    if (value[field] === undefined) continue;
+    try {
+      const url = new URL(value[field]);
+      if (url.protocol !== "https:" || url.username || url.password) return null;
+    } catch { return null; }
+  }
   return Object.freeze(value);
 }

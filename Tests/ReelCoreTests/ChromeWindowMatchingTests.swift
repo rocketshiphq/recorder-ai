@@ -28,6 +28,14 @@ final class ChromeWindowMatchingTests: XCTestCase {
                                                      windowServer: [window("A team call preview"), window("a team call")]), [:])
     }
 
+    func testEdgeWindowLabelsDisambiguateOverlappingWindowsWithoutMatchingTwoRooms() {
+        let accessibility = [window("Standup - Microsoft Edge"), window("Planning - Microsoft Edge")]
+        XCTAssertEqual(ChromeWindowMatching.matches(accessibility: accessibility,
+                                                    windowServer: [window("Planning"), window("Standup")]), [0: 1, 1: 0])
+        XCTAssertTrue(ChromeWindowMatching.matches(accessibility: accessibility,
+                                                   windowServer: [window("Standup"), window("Standup")]).isEmpty)
+    }
+
     private func window(_ title: String?, offset: CGFloat = 0) -> ChromeWindowMatching.Window {
         ChromeWindowMatching.Window(bounds: sharedBounds.offsetBy(dx: offset, dy: 0), title: title)
     }

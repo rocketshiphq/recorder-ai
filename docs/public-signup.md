@@ -8,6 +8,7 @@ Create a dedicated Firebase project, web origin, Firestore database, recording b
 
 Copy `organization.example.json` to a private deployment file, fill in the new project's values and set `"accountAccess": "public"`. You can omit `allowedEmailDomain`. Leave `googleClientID`, `googleDesktopClientId`, `deliveryServiceURL` and `speechServiceURL` empty or omit them. Set `meetingServiceURL` to the public deployment's meeting API origin and include only your HTTPS web origin in `allowedOrigins`. Render the configuration and deploy the generated Firebase rules with the web client. These rules allow verified Google accounts to create UID-bound recordings and access only their own library.
 
+
 ## Set up the Notetaker backend
 
 Build the [meeting API](../meeting-service/README.md#build-and-configure) and [cloud worker](../meeting-bot/README.md#build-and-deploy) from this repository. Load `.reel/backend.env` on the API. In public mode, each user's Calendar OAuth grant supplies Calendar access. Workspace domain-wide delegation and the standalone delivery service are optional for organization deployments and are unnecessary here. Public mode uses private in-app notes, and the cloud processing job handles transcription.

@@ -136,7 +136,7 @@ class EntryHoldTests(unittest.IsolatedAsyncioTestCase):
         page.wait_for_timeout = AsyncMock(side_effect=wait)
         clicked_at = []
 
-        async def click(*_):
+        async def click(*_, before_click=None):
             clicked_at.append(self.now)
             return True
 
@@ -155,6 +155,20 @@ class EntryHoldTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(clicked_at[0], 90)
         self.assertLess(clicked_at[0], 92)
         self.assertEqual([call.args[0] for call in callback.await_args_list], ['requesting_entry', 'joined'])
+
+
+class PilotEntryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_revocation_at_button_prevents_click(self):
+        page, frame, button = MagicMock(), MagicMock(), MagicMock()
+        page.frames = [frame]
+        frame.get_by_role.return_value.all = AsyncMock(return_value=[button])
+        button.is_visible = AsyncMock(return_value=True)
+        button.is_enabled = AsyncMock(return_value=True)
+        button.click = AsyncMock()
+        authorize_entry = AsyncMock(side_effect=RuntimeError('entry_authorization_failed'))
+        with self.assertRaisesRegex(RuntimeError, 'entry_authorization_failed'):
+            await providers.click_named_button(page, ['Join now'], before_click=authorize_entry)
+        button.click.assert_not_awaited()
 
 
 class AudioActivityTests(unittest.TestCase):

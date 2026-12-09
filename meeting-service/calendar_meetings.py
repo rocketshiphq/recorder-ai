@@ -148,6 +148,11 @@ def cloud_requires_calendar():
     return public_account_access() or os.getenv("MEETING_CAPTURE_PROVIDER") == "desktop" or meeting_domain_enabled()
 
 
+def meeting_platform(canonical_hostname):
+    return {"teams.microsoft.com": "teams", "teams.live.com": "teams",
+            "meet.google.com": "google_meet"}.get(canonical_hostname, "zoom")
+
+
 def cloud_capture_enabled(owner, join_url):
     """Choose a capture route only for a canonical, supported meeting URL."""
     safe = canonical_join_url(join_url)
@@ -156,9 +161,7 @@ def cloud_capture_enabled(owner, join_url):
     if not cloud_requires_calendar():
         return True
     host = urlsplit(safe[0]).hostname
-    provider = {"teams.microsoft.com": "teams", "teams.live.com": "teams",
-                "meet.google.com": "google_meet"}.get(host)
-    return provider is not None and provider in effective_cloud_providers(owner)
+    return meeting_platform(host) in effective_cloud_providers(owner)
 
 
 _URL_RE = re.compile(r"https://[^\s<>\"']+", re.I)
@@ -648,6 +651,20 @@ class CalendarMeetings:
     def _public(event, owner=""):
         public = {k: event[k] for k in ("id", "title", "start", "end", "attendees", "status", "calendar_id") if k in event}
         # The meeting link itself stays on the server: this projection never carries it.
+        if event.get("continuation_claim"):
+            public["continuation_status"] = "begun"
+        elif event.get("continuation_stop_reason"):
+            public["continuation_status"] = "released"
+            public["continuation_stop_reason"] = event.get("continuation_stop_reason", "unknown")
+        if event.get("stop_reason"):
+            public["stop_reason"] = event["stop_reason"]
+        # Match a browser tab to a specific occurrence without relaying the join URL or passcode.
+        link = canonical_join_url(event.get("join_url"))
+        if link:
+            parsed = urlsplit(link[0])
+            public["meeting_platform"] = meeting_platform(parsed.hostname)
+            room = parsed.hostname + parsed.path.rstrip("/")
+            public["room_key"] = hashlib.sha256((event["id"] + "\0" + room).encode()).hexdigest()
         if event.get("response"): public["response"] = event["response"]
         public["capture_provider"] = ("desktop" if event.get("capture_source") == "desktop" else
                                       "cloud" if event.get("execution_id") or event.get("attempted")
@@ -779,8 +796,30 @@ class CalendarMeetings:
             self._dispatch(owner, event)
         return self._current_status(owner, event_id)
 
-    @staticmethod
-    def _reserve_occurrence(state, event, *, awaiting_consent=False):
+    def overlapping_room_events(self, state, event):
+        def room(item):
+            link = canonical_join_url(item.get("join_url"))
+            if link:
+                url = urlsplit(link[0])
+                return url.hostname, url.path.rstrip("/")
+
+        target = room(event)
+        start = _parse_time({"dateTime": event.get("start")})
+        end = _parse_time({"dateTime": event.get("end")})
+        if not (target and start and end):
+            return
+        lower = max(start, _now(self.clock()))
+        for other in state.get("events", {}).values():
+            if other.get("id") == event["id"] or room(other) != target:
+                continue
+            other_end = _parse_time({"dateTime": other.get("end")})
+            other_start = _parse_time({"dateTime": other.get("start")})
+            if other_end and other_start and lower < other_end and other_start < end:
+                yield other
+
+    def _reserve_occurrence(self, state, event, *, awaiting_consent=False):
+        if any(other.get("continuation_claim") for other in self.overlapping_room_events(state, event)):
+            return None
         # Calendar copies have different IDs. Reserve their actual meeting URL
         # and start together in this owner's existing CAS, without sharing any
         # execution receipt or attendee list between copies.

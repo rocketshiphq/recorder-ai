@@ -28,7 +28,7 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         state = {'cookies': [{'name': 'SID', 'value': 'synthetic-test-only', 'domain': '.google.com',
                              'path': '/', 'expires': 2_000_000_000, 'httpOnly': True,
                              'secure': True, 'sameSite': 'None'}], 'origins': []}
-        document = {'schema_version': 1, 'account_email': 'reel-notetaker@cedar.example',
+        document = {'schema_version': 1, 'account_email': 'reel-notetaker@northwind.example',
                     'storage_state': state}
         blob = MagicMock(size=len(json.dumps(document)), generation=7)
         blob.download_as_bytes.return_value = json.dumps(document).encode()
@@ -41,7 +41,7 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         page.goto = AsyncMock()
         page.wait_for_selector = AsyncMock()
         account = MagicMock()
-        account.get_attribute = AsyncMock(return_value='Google Account: Reel Notetaker (reel-notetaker@cedar.example)')
+        account.get_attribute = AsyncMock(return_value='Google Account: Reel Notetaker (reel-notetaker@northwind.example)')
         account.is_visible = AsyncMock(return_value=True)
         page.locator.return_value.all = AsyncMock(return_value=[account])
         context.new_page = AsyncMock(return_value=page)
@@ -62,7 +62,7 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
                                       'meeting_url': 'https://meet.google.com/abc-defg-hij'},
             client=client, artifacts={}, diagnostic=AsyncMock(), callback=AsyncMock())
         config = {'BOT_GOOGLE_AUTH_STATE_URI': 'gs://private-bucket/reel-bot-auth/google/state.json',
-                  'BOT_GOOGLE_ACCOUNT_EMAIL': 'reel-notetaker@cedar.example'}
+                  'BOT_GOOGLE_ACCOUNT_EMAIL': 'reel-notetaker@northwind.example'}
         if local_profile:
             profile = self.enterContext(TemporaryDirectory())
             config.update(BOT_GOOGLE_CHROME_PROFILE_DIR=profile, BOT_GOOGLE_AUTH_STATE_URI='', DISPLAY=':90')

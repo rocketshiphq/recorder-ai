@@ -94,7 +94,7 @@ test('ask mode schedules start alarm; due alert dedupes and opens only the Reel 
   await h.manager.wake({ name: 'reel-meeting:event-1' });
   assert.equal(h.notifications.size, 1, 'one notification per event');
   const noticeId = [...h.notifications.keys()][0];
-  assert.match(h.notifications.get(noticeId).title, /Meeting detected/);
+  assert.match(h.notifications.get(noticeId).title, /Your scheduled meeting is starting/);
   assert.equal(h.openedTabs.length, 0, 'alert alone never opens or approves a meeting');
   await h.manager.notificationAction(noticeId, 0);
   assert.equal(h.openedTabs[0].url, 'https://record.northwind.example/notetaker#calendar-meeting=event-1');
@@ -172,4 +172,55 @@ test('same-origin organization replacement clears cached private meeting titles'
   assert.equal(h.notifications.size, 0);
   assert.equal(h.alarms.size, 0);
   assert.doesNotMatch(JSON.stringify(h.state), /Private planning meeting/);
+});
+
+test('only a fresh, unique, matching room gets a denial fallback and dismissal survives refresh', async () => {
+  const { createHash } = require('node:crypto');
+  const h = harness();
+  const now = Date.parse('2026-10-30T12:00:00Z');
+  const url = 'https://meet.google.com/abc-defg-hij?authuser=1';
+  const failed = id => event(id, now, {
+    status: 'failed', failed_at: new Date(now).toISOString(), failure_category: 'lobby_denied',
+    room_key: createHash('sha256').update(id + '\0meet.google.com/abc-defg-hij').digest('hex'),
+  });
+  const a = failed('first');
+  await h.manager.publish(schedule('owner', [a], 'approved'));
+  assert.equal(h.notifications.size, 0);
+  assert.deepEqual(await h.manager.roomState(url, 3, undefined, true), { id: 'first', failure: 'lobby_denied' });
+  assert.deepEqual(await h.manager.roomState(url, 4, undefined, true), {managed:true});
+  assert.equal(await h.manager.roomState('https://meet.google.com/xyz-abcd-efg', 4), null);
+  await h.manager.publish(schedule('owner', [a, failed('second')]));
+  assert.deepEqual(await h.manager.roomState(url, 3, undefined, true), { managed: true });
+  await h.manager.publish(schedule('owner', [a]));
+  await h.manager.roomState(url, 3, a.id, true);
+  await h.manager.publish(schedule('owner', [a]));
+  assert.deepEqual(await h.manager.roomState(url, 4, undefined, true), { managed: true });
+  h.setNow(now + 31000);
+  assert.deepEqual(await h.manager.roomState(url, 4, undefined, true), { managed: true });
+  assert.equal(await h.manager.roomState('https://meet.google.com/xyz-abcd-efg', 4), null);
+  await h.manager.publish(schedule('owner', [a]));
+  h.setNow(now + 182000);
+  await h.manager.publish(schedule('newOwner', [a]));
+  assert.deepEqual(await h.manager.roomState(url, 4, undefined, true), { managed: true });
+});
+
+test('closing the workspace never reoffers a handled occurrence and expires at its end', async () => {
+  const { createHash } = require('node:crypto');
+  const h = harness();
+  const now = Date.parse('2026-10-30T12:00:00Z');
+  const url = 'https://meet.google.com/abc-defg-hij';
+  const id = 'handled';
+  const room_key = createHash('sha256').update(id + '\0meet.google.com/abc-defg-hij').digest('hex');
+  for (const status of ['declined', 'awaiting_admission', 'recording', 'completed', 'failed', 'scheduled']) {
+    h.setNow(now);
+    await h.manager.publish(schedule('owner', [event(id, now, {room_key, status})]));
+    h.setNow(now + 31000);
+    assert.deepEqual(await h.manager.roomState(url, 5, undefined, true), status === 'scheduled' ? null : {managed:true});
+  }
+  h.setNow(now);
+  await h.manager.publish(schedule('owner', [event(id, now, {room_key, status:'failed'})]));
+  h.setNow(now + 46 * 60000);
+  assert.equal(await h.manager.roomState(url, 5, undefined, true), null);
+  await h.manager.publish(schedule(null, []));
+  assert.equal(await h.manager.roomState(url, 5, undefined, true), null);
 });

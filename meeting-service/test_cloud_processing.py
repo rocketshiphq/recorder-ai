@@ -69,7 +69,7 @@ def setup(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setenv('DELIVERY_RECEIPTS_BUCKET', 'receipts')
     monkeypatch.setenv('BOT_BUCKET', 'bucket')
-    execution, owner, event = str(uuid.uuid4()), 'owner@cedar.example', 'a' * 64
+    execution, owner, event = str(uuid.uuid4()), 'owner@northwind.example', 'a' * 64
     record = {'execution_id': execution, 'status': 'completed', 'owner_email': owner, 'owner_id': 'uid',
               'event_id': event, 'started_at': '2026-11-16T10:00:00Z', 'title': 'Meeting', 'attendees': [owner],
               'meeting_id': str(uuid.uuid4()), 'output_bucket': 'bucket', 'output_prefix': 'reel-meetings/bot/' + digest('uid') + '/' + execution + '/',
@@ -141,7 +141,7 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     name = record['output_prefix'] + 'captions.json'
     artifact = {'schema_version': 1, 'execution_id': record['execution_id'], 'provider': 'meet',
                 'status': 'captured', 'turns': [{'start': 0, 'end': .009, 'text': 'A clear decision',
-                'speaker_name': 'Ana', 'source': 'google_meet_caption'}]}
+                'speaker_name': 'Avery', 'source': 'google_meet_caption'}]}
     bucket.objects[name] = (json.dumps(artifact).encode(), 4)
     summary_turns = []
     def summarize(text, *args, **kwargs):
@@ -152,8 +152,8 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     assert run(setup) == 'processing'
     assert run(setup) == 'processing'
     transcript = json.loads(bucket.objects[record['output_prefix'] + 'transcript.json'][0])
-    assert transcript['segments'][0]['speaker_name'] == 'Ana'
-    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\nAna: A clear decision')
+    assert transcript['segments'][0]['speaker_name'] == 'Avery'
+    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\nAvery: A clear decision')
     # Later revisions or a caption upload cannot rewrite an immutable transcript.
     bucket.objects[name] = (b'{}', 5)
     assert run(setup) == 'processing'
@@ -170,7 +170,7 @@ def test_unusable_captions_preserve_audio_and_unnamed_delivery(setup, failure):
     store.cas(key, saved, gen)
     artifact = {'schema_version': 1, 'execution_id': record['execution_id'], 'provider': 'meet',
                 'status': 'captured', 'turns': [{'start': 0, 'end': .009, 'text': 'A clear decision',
-                'speaker_name': 'Ana', 'source': 'google_meet_caption'}]}
+                'speaker_name': 'Avery', 'source': 'google_meet_caption'}]}
     if failure == 'wrong_execution': artifact['execution_id'] = str(uuid.uuid4())
     if failure == 'wrong_provider': artifact['provider'] = 'teams'
     if failure != 'missing':
@@ -631,3 +631,29 @@ def test_recovery_extracts_audio_from_video_without_wav(setup, monkeypatch, tmp_
     monkeypatch.setattr(Blob, 'upload_from_filename', upload_audio, raising=False)
     assert processing.recover_audio(bucket, record) == (processing.RECOVERY_AUDIO, 1)
     assert processing.recover_audio(bucket, record) == (processing.RECOVERY_AUDIO, 1)
+
+
+def test_attendance_reconciliation_runs_when_there_is_no_transcript_and_uses_provider_backoff(setup, monkeypatch):
+    import attendee_copy
+
+    store, _, record, scheduler, _, deliveries = setup
+    execution = record['execution_id']
+    key = 'executions/' + execution
+    row, generation = store.load(key)
+    row.update(processing_status='no_speech', attendee_copy_pending=True, attendee_copy_started_at=100,
+               processing_enqueue_needed=True)
+    store.cas(key, row, generation)
+    requests = []
+    scheduler.schedule_processing = lambda execution_id, **options: requests.append((execution_id, options))
+    results = iter([{'status': 'attendance_unavailable', 'retryable': True, 'retry_after_seconds': 900},
+                    {'status': 'delivered', 'delivered_count': 2, 'unresolved_count': 0}])
+    monkeypatch.setattr(attendee_copy, 'cloud_copy', lambda *args: next(results))
+
+    assert run(setup, now=100) == 'no_speech'
+    current, _ = store.load(key)
+    assert current['attendee_copy_pending'] and current['attendee_copy_not_before'] == 1000
+    assert requests == [(execution, {'delay_seconds': 901})]
+    assert run(setup, now=1000) == 'no_speech'
+    current, _ = store.load(key)
+    assert not current['attendee_copy_pending'] and current['attendee_copy']['delivered_count'] == 2
+    assert not deliveries and len(requests) == 1

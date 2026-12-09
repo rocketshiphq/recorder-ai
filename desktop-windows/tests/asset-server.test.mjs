@@ -100,3 +100,16 @@ test('setup policy permits the selected thumbnail while capture stays restricted
   assert.match(setupPolicy,/img-src[^;]*data:/);
   assert.doesNotMatch(capturePolicy,/img-src[^;]*data:/);
 });
+
+test('attended popup loads its script and stylesheet at the URLs resolved by the browser',async t=>{
+  const server=await startAssetServer();t.after(()=>server.close());
+  const page=await fetch(server.origin+'/attended-prompt/');
+  assert.equal(page.status,200);
+  const html=await page.text();
+  for(const [attribute,type] of [['href','text/css'],['src','javascript']]){
+    const asset=html.match(new RegExp(attribute+'="([^"]+)"'))[1];
+    const response=await fetch(new URL(asset,page.url));
+    assert.equal(response.status,200);
+    assert.ok(response.headers.get('content-type').includes(type));
+  }
+});

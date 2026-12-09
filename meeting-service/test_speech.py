@@ -18,7 +18,7 @@ def provider_notes(**fields):
 @pytest.fixture(autouse=True)
 def organization_config(monkeypatch):
     monkeypatch.setenv('REEL_FIREBASE_PROJECT', 'demo-reel')
-    monkeypatch.setenv('REEL_ORGANIZATION_DOMAIN', 'cedar.example')
+    monkeypatch.setenv('REEL_ORGANIZATION_DOMAIN', 'northwind.example')
     monkeypatch.delenv('REEL_SPEECH_ALLOWED_DOMAIN', raising=False)
 
 
@@ -129,7 +129,7 @@ def test_duration_and_absolute_request_limit(setup):
 
 
 @pytest.mark.parametrize(('domain', 'project'), [
-    ('cedar.example', 'demo-reel'),
+    ('northwind.example', 'demo-reel'),
     ('cedar.example', 'cedar-meetings'),
 ])
 def test_speech_domain_does_not_expand_calendar_or_notion_access(setup, monkeypatch, domain, project):
@@ -155,9 +155,9 @@ def test_speech_domain_does_not_expand_calendar_or_notion_access(setup, monkeypa
 
 
 def test_default_firebase_verifier_applies_domain_only_for_speech(monkeypatch):
-    monkeypatch.setenv('REEL_SPEECH_ALLOWED_DOMAIN', 'cedar.example')
-    monkeypatch.setenv('REEL_ALLOWED_EMAILS', 'beta@cedar.example')
-    claims = {'sub': 'new-user', 'email': 'newmember@cedar.example', 'email_verified': True,
+    monkeypatch.setenv('REEL_SPEECH_ALLOWED_DOMAIN', 'northwind.example')
+    monkeypatch.setenv('REEL_ALLOWED_EMAILS', 'beta@northwind.example')
+    claims = {'sub': 'new-user', 'email': 'newmember@northwind.example', 'email_verified': True,
               'iss': 'https://securetoken.google.com/demo-reel', 'aud': 'demo-reel'}
     monkeypatch.setattr('google.oauth2.id_token.verify_firebase_token', lambda *a, **k: claims)
     assert verify_firebase('token', speech=True) == claims
@@ -249,17 +249,17 @@ def test_short_decisions_remain_deliverable(monkeypatch, text):
 
 
 @pytest.mark.parametrize(('owner', 'evidence'), [
-    ('Ellis', 'Thank you, Ellis. I will share the build tomorrow.'),
-    ('Drew', 'Thank you, Ellis. I will share the build tomorrow.'),
-    ('Drew', 'Drew will share the build tomorrow.'),
+    ('Vaibhav', 'Thank you, Vaibhav. I will share the build tomorrow.'),
+    ('Wahid', 'Thank you, Vaibhav. I will share the build tomorrow.'),
+    ('Wahid', 'Wahid will share the build tomorrow.'),
 ])
 def test_misheard_or_unsupported_owner_remains_unconfirmed(monkeypatch, owner, evidence):
     monkeypatch.setenv('OPENAI_API_KEY', 'secret-test')
     notes = provider_notes(action_items=[{'owner': owner, 'task': 'Share the build', 'due': 'Tomorrow', 'evidence': evidence}])
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json={'status': 'completed', 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(notes)}]}]}))
-    result = summarize_text('Thank you, Ellis. I will share the build tomorrow.', attendees=['drew@example.com'], transport=transport)
+    result = summarize_text('Thank you, Vaibhav. I will share the build tomorrow.', attendees=['wahid@example.com'], transport=transport)
     assert result['action_items'] == [{'owner': '', 'task': 'Share the build', 'due': 'Tomorrow'}]
-    assert 'Ellis' not in result['summary']
+    assert 'Vaibhav' not in result['summary']
     assert 'Owner unconfirmed: Share the build' in result['summary']
 
 
@@ -270,33 +270,33 @@ def test_roster_names_and_compact_sections_preserve_decisions_and_uncertainty(mo
     notes = provider_notes(summary='Release approved; attribution still needs checking.',
         key_points=[{'topic': 'Revenue', 'detail': 'SDK and server reporting may overlap.'}],
         decisions=['Do not scale until reporting is verified.'], open_questions=['India or Philippines remains undecided.'],
-        action_items=[{'owner': 'Drew', 'task': 'Share the build', 'due': 'Tomorrow', 'evidence': 'Drew, share the build tomorrow.'}])
+        action_items=[{'owner': 'Wahid', 'task': 'Share the build', 'due': 'Tomorrow', 'evidence': 'Wahid, share the build tomorrow.'}])
     def handler(req):
         requests.append(req)
         return httpx.Response(200, json={'status': 'completed', 'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(notes)}]}]})
-    names = {'drew@example.com': 'Drew Lane'}
-    result = summarize_text('Drew, share the build tomorrow.', attendees=['drew@example.com'], attendee_names=names, transport=httpx.MockTransport(handler))
-    assert result['action_items'][0]['owner'] == 'Drew Lane'
+    names = {'wahid@example.com': 'Wahid Khan'}
+    result = summarize_text('Wahid, share the build tomorrow.', attendees=['wahid@example.com'], attendee_names=names, transport=httpx.MockTransport(handler))
+    assert result['action_items'][0]['owner'] == 'Wahid Khan'
     assert result['summary'] == ('Outcome\nRelease approved; attribution still needs checking.'
         '\n\nKey points\n• Revenue: SDK and server reporting may overlap.'
         '\n\nDecisions\n• Do not scale until reporting is verified.'
-        '\n\nAction items\n• Drew Lane: Share the build (due: Tomorrow)'
+        '\n\nAction items\n• Wahid Khan: Share the build (due: Tomorrow)'
         '\n\nOpen questions\n• India or Philippines remains undecided.')
     context = json.loads(json.loads(requests[0].content)['input'])
-    assert context['attendee_context'] == [{'email': 'drew@example.com', 'name_hint': 'Drew Lane'}]
+    assert context['attendee_context'] == [{'email': 'wahid@example.com', 'name_hint': 'Wahid Khan'}]
     assert context['speaker_attribution'] == 'unavailable'
-    assert attendee_keywords(['drew@example.com', 'ana.smith@example.com'], names) == ['Drew Lane', 'drew', 'ana smith']
+    assert attendee_keywords(['wahid@example.com', 'avery.smith@example.com'], names) == ['Wahid Khan', 'wahid', 'avery smith']
 
 
 @pytest.mark.parametrize('evidence', [
-    'Thanks, Drew. I will share the build tomorrow.',
-    'I spoke to Drew. I will share the build tomorrow.',
-    'Drew will not share the build tomorrow.',
+    'Thanks, Wahid. I will share the build tomorrow.',
+    'I spoke to Wahid. I will share the build tomorrow.',
+    'Wahid will not share the build tomorrow.',
 ])
 def test_an_attendee_mention_alone_does_not_assign_an_action(evidence):
     from speech import _grounded_owner, attendee_context
-    context = attendee_context(['drew@example.com'])
-    assert _grounded_owner('Drew', evidence, evidence, context, 'Share the build') == ''
+    context = attendee_context(['wahid@example.com'])
+    assert _grounded_owner('Wahid', evidence, evidence, context, 'Share the build') == ''
 
 
 def test_owner_excerpt_must_name_one_person_and_match_whole_words():
@@ -337,8 +337,8 @@ def speaker_turn(text, speaker=None, start=0, **fields):
 def speaker_notes(monkeypatch):
     monkeypatch.setenv('OPENAI_API_KEY', 'secret-test')
 
-    def summarize(text, turns, *, owner='Ana', task='Send the build', evidence='', names=None):
-        names = {'ana@example.com': 'Ana Vale', 'bo@example.com': 'Bo Booth'} if names is None else names
+    def summarize(text, turns, *, owner='Avery', task='Send the build', evidence='', names=None):
+        names = {'avery@example.com': 'Avery Stone', 'bo@example.com': 'Bo Novak'} if names is None else names
         notes = provider_notes(action_items=[{'owner': owner, 'task': task, 'due': '', 'evidence': evidence}])
         requests = []
 
@@ -356,14 +356,14 @@ def speaker_notes(monkeypatch):
 
 def test_matched_speaker_dialogue_is_sent_to_provider(speaker_notes):
     commitment = 'I will send the build tomorrow.'
-    turns = [speaker_turn('Agreed. ', 'Bo Booth', speaker_source='teams_caption', speaker_id='platform-private-id'),
-             speaker_turn(commitment, 'Ana Vale', 10), speaker_turn('Thanks.', start=20)]
+    turns = [speaker_turn('Agreed. ', 'Bo Novak', speaker_source='teams_caption', speaker_id='platform-private-id'),
+             speaker_turn(commitment, 'Avery Stone', 10), speaker_turn('Thanks.', start=20)]
     owner, context, instructions = speaker_notes('Agreed. ' + commitment + '\nThanks.', turns, evidence=commitment)
-    assert owner == 'Ana Vale'
+    assert owner == 'Avery Stone'
     assert context['speaker_attribution'] == 'caption_text_match'
     assert context['dialogue'] == [
-        {'text': 'Agreed. ', 'speaker_name': 'Bo Booth', 'speaker_source': 'teams_caption', 'speaker_match': 'caption_text_match'},
-        {'text': commitment, 'speaker_name': 'Ana Vale', 'speaker_source': 'google_meet_caption', 'speaker_match': 'caption_text_match'},
+        {'text': 'Agreed. ', 'speaker_name': 'Bo Novak', 'speaker_source': 'teams_caption', 'speaker_match': 'caption_text_match'},
+        {'text': commitment, 'speaker_name': 'Avery Stone', 'speaker_source': 'google_meet_caption', 'speaker_match': 'caption_text_match'},
         {'text': 'Thanks.', 'speaker_name': None},
     ]
     assert 'caption_text_match' in instructions and 'roster order' in instructions
@@ -372,11 +372,11 @@ def test_matched_speaker_dialogue_is_sent_to_provider(speaker_notes):
 
 @pytest.mark.parametrize('unsafe_metadata', [
     {'speaker_source': 'calendar_roster'}, {'speaker_source': {}}, {'speaker_match': 'speaker_guess'},
-    {'speaker_name': 'Ana\nVale'}, {'speaker_name': 'Ana\u200fVale'}, {'speaker_name': 'A' * 121},
+    {'speaker_name': 'Avery\nStone'}, {'speaker_name': 'Avery\u200fStone'}, {'speaker_name': 'A' * 121},
 ])
 def test_invalid_speaker_labels_are_unknown(speaker_notes, unsafe_metadata):
     commitment = 'I can send the build.'
-    turns = [speaker_turn('Approved.', 'Bo Booth'), speaker_turn(commitment, 'Ana Vale', 10, **unsafe_metadata)]
+    turns = [speaker_turn('Approved.', 'Bo Novak'), speaker_turn(commitment, 'Avery Stone', 10, **unsafe_metadata)]
     owner, context, _ = speaker_notes('Approved.\n' + commitment, turns, evidence=commitment)
     assert owner == ''
     assert context['dialogue'][1] == {'text': commitment, 'speaker_name': None}
@@ -384,11 +384,11 @@ def test_invalid_speaker_labels_are_unknown(speaker_notes, unsafe_metadata):
 
 @pytest.mark.parametrize('turns', [
     None, {}, [None], [speaker_turn('I will send the build.', start=0)],
-    [speaker_turn('Changed transcript.', 'Ana Vale')],
-    [speaker_turn('I will send', 'Ana Vale')],
-    [speaker_turn('the build.', 'Ana Vale'), speaker_turn('I will send', 'Ana Vale', 10)],
-    [speaker_turn('I will send', 'Ana Vale'), speaker_turn('the build.', 'Ana Vale', 5)],
-    [speaker_turn('I will send the build.', 'Ana Vale', end=float('inf'))],
+    [speaker_turn('Changed transcript.', 'Avery Stone')],
+    [speaker_turn('I will send', 'Avery Stone')],
+    [speaker_turn('the build.', 'Avery Stone'), speaker_turn('I will send', 'Avery Stone', 10)],
+    [speaker_turn('I will send', 'Avery Stone'), speaker_turn('the build.', 'Avery Stone', 5)],
+    [speaker_turn('I will send the build.', 'Avery Stone', end=float('inf'))],
     [None] * 5001,
 ])
 def test_incomplete_or_invalid_dialogue_uses_the_legacy_summary_input(speaker_notes, turns):
@@ -400,34 +400,34 @@ def test_incomplete_or_invalid_dialogue_uses_the_legacy_summary_input(speaker_no
 
 
 @pytest.mark.parametrize(('text', 'evidence', 'task', 'expected'), [
-    ('I can send the build.', 'I can send the build.', 'Send the build', 'Ana Vale'),
-    ('I’ll send the build tomorrow.', 'I’ll send the build', 'Send the build', 'Ana Vale'),
+    ('I can send the build.', 'I can send the build.', 'Send the build', 'Avery Stone'),
+    ('I’ll send the build tomorrow.', 'I’ll send the build', 'Send the build', 'Avery Stone'),
     ('I will not send the build.', 'I will not send the build.', 'Send the build', ''),
     ('If approved, I will send the build.', 'I will send the build', 'Send the build', ''),
     ('I will send the build if approved.', 'I will send the build', 'Send the build', ''),
     ('I will send the build?', 'I will send the build', 'Send the build', ''),
     ('Bo said I will send the build.', 'I will send the build', 'Send the build', ''),
-    ('I will send the build.', 'I will send the build.', 'Send the build and invite Bo', 'Ana Vale'),
-    ('I will send the new build.', 'I will send the new build.', 'Send the build', 'Ana Vale'),
+    ('I will send the build.', 'I will send the build.', 'Send the build and invite Bo', 'Avery Stone'),
+    ('I will send the new build.', 'I will send the new build.', 'Send the build', 'Avery Stone'),
 ])
 def test_first_person_ownership_requires_a_whole_unconditional_commitment(speaker_notes, text, evidence, task, expected):
-    owner, _, _ = speaker_notes(text, [speaker_turn(text, 'Ana Vale')], evidence=evidence, task=task)
+    owner, _, _ = speaker_notes(text, [speaker_turn(text, 'Avery Stone')], evidence=evidence, task=task)
     assert owner == expected
 
 
 @pytest.mark.parametrize(('turns', 'evidence', 'names'), [
-    ([speaker_turn('I will send the build.', 'Bo Booth')], 'I will send the build.', None),
-    ([speaker_turn('I will send the build.', 'Ana Vale')], 'I will send the build.',
-     {'ana@example.com': 'Ana Vale', 'another@example.com': 'Ana Vale'}),
-    ([speaker_turn('I will send the build.', 'Ana Vale'), speaker_turn('Thanks.', 'Ana', 10)], 'I will send the build.',
-     {'ana@example.com': 'Ana Vale', 'ana.smith@example.com': 'Ana Smith'}),
-    ([speaker_turn('Ana, can you check the release?', 'Bo Booth'), speaker_turn('I will send the build.', start=10)],
+    ([speaker_turn('I will send the build.', 'Bo Novak')], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery Stone')], 'I will send the build.',
+     {'avery@example.com': 'Avery Stone', 'another@example.com': 'Avery Stone'}),
+    ([speaker_turn('I will send the build.', 'Avery Stone'), speaker_turn('Thanks.', 'Avery', 10)], 'I will send the build.',
+     {'avery@example.com': 'Avery Stone', 'avery.smith@example.com': 'Avery Smith'}),
+    ([speaker_turn('Avery, can you check the release?', 'Bo Novak'), speaker_turn('I will send the build.', start=10)],
      'I will send the build.', None),
-    ([speaker_turn('I will send', 'Ana Vale'), speaker_turn('the build.', 'Bo Booth', 10)], 'I will send the build.', None),
-    ([speaker_turn('I will send the build.', 'Ana Vale'), speaker_turn('I will send the build.', 'Bo Booth', 10)],
+    ([speaker_turn('I will send', 'Avery Stone'), speaker_turn('the build.', 'Bo Novak', 10)], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery Stone'), speaker_turn('I will send the build.', 'Bo Novak', 10)],
      'I will send the build.', None),
-    ([speaker_turn('I will send the build.', 'Ana Vale', speaker_id='first'),
-      speaker_turn('Thanks.', 'Ana Vale', 10, speaker_id='second')], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery Stone', speaker_id='first'),
+      speaker_turn('Thanks.', 'Avery Stone', 10, speaker_id='second')], 'I will send the build.', None),
 ])
 def test_first_person_ownership_requires_a_unique_speaker_and_roster_match(speaker_notes, turns, evidence, names):
     owner, context, _ = speaker_notes(' '.join(turn['text'] for turn in turns), turns, evidence=evidence, names=names)
@@ -436,32 +436,32 @@ def test_first_person_ownership_requires_a_unique_speaker_and_roster_match(speak
 
 def test_public_summary_endpoint_rejects_supplied_speaker_context(setup):
     client, _, requests = setup
-    result = client.post('/summary', json={'text': 'Approved.', 'speaker_turns': [speaker_turn('Approved.', 'Ana Vale')]},
+    result = client.post('/summary', json={'text': 'Approved.', 'speaker_turns': [speaker_turn('Approved.', 'Avery Stone')]},
                          headers={'Authorization': 'Bearer token'})
     assert result.status_code == 400 and not requests
 
 
 @pytest.mark.parametrize(('text', 'expected'), [
-    ("I will look into this as soon as the lab opens.", 'Ana Vale'),
-    ("I'm going to check the telescope mount.", 'Ana Vale'),
+    ("Okay, I will do that in the next couple hours. Um, I'll look into this.", 'Avery Stone'),
+    ("I'm going to check the tracking setup.", 'Avery Stone'),
     ("Maybe I will look into this.", ''),
     ("I won't look into this.", ''),
     ("Will I look into this?", ''),
 ])
 def test_the_speaker_owns_a_commitment_in_their_own_words(text, expected):
-    context = attendee_context(['ana@cedar.example', 'bo@cedar.example'], {'ana@cedar.example': 'Ana Vale'})
-    dialogue = _dialogue(text, [speaker_turn(text, 'Ana Vale')])
-    assert _grounded_owner('Ana Vale', text, text, context, 'Look into the telescope mount issue', dialogue) == expected
+    context = attendee_context(['avery@northwind.example', 'bo@northwind.example'], {'avery@northwind.example': 'Avery Stone'})
+    dialogue = _dialogue(text, [speaker_turn(text, 'Avery Stone')])
+    assert _grounded_owner('Avery Stone', text, text, context, 'Look into the YouTube access blocker', dialogue) == expected
 
 
 def test_every_action_item_gets_an_owner_when_asked(monkeypatch):
     from speech import _likely_owner
-    context = attendee_context(['ana@cedar.example', 'bo@cedar.example'], {'ana@cedar.example': 'Ana Vale'})
-    text = 'We should probably revise the telescope guide next week.'
-    dialogue = _dialogue(text, [speaker_turn(text, 'Bo Booth')])
+    context = attendee_context(['avery@northwind.example', 'bo@northwind.example'], {'avery@northwind.example': 'Avery Stone'})
+    text = 'We should probably refresh the creatives next week.'
+    dialogue = _dialogue(text, [speaker_turn(text, 'Bo Novak')])
     # The invited person the model named wins; then the speaker of the quote; then the name given; then the meeting owner.
-    assert _likely_owner('Ana', 'revise the telescope guide', text, context, dialogue, 'Morgan') == 'Ana Vale'
-    assert _likely_owner('', 'revise the telescope guide', text, context, dialogue, 'Morgan') == 'Bo Booth'
-    assert _likely_owner('The client', '', text, context, [], 'Morgan') == 'The client'
-    assert _likely_owner('', '', text, context, [], 'Morgan') == 'Morgan'
+    assert _likely_owner('Avery', 'refresh the creatives', text, context, dialogue, 'Jordan') == 'Avery Stone'
+    assert _likely_owner('', 'refresh the creatives', text, context, dialogue, 'Jordan') == 'Bo Novak'
+    assert _likely_owner('The client', '', text, context, [], 'Jordan') == 'The client'
+    assert _likely_owner('', '', text, context, [], 'Jordan') == 'Jordan'
     assert _likely_owner('<b>x</b>', '', text, context, [], '') == 'Meeting owner'

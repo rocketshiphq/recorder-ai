@@ -112,6 +112,7 @@ class Notion:
 def runtime(monkeypatch):
     for key, value in {'REEL_ORGANIZATION_DOMAIN': 'north.example', 'REEL_RECAP_SENDER': SENDER,
                        'NOTION_TOKEN': 'test-notion', 'REEL_NOTION_DATA_SOURCE_ID': SOURCE,
+                       'NOTION_DELIVERY_OWNERS': OWNER,
                        'GOOGLE_CALENDAR_CREDENTIALS': 'test-delegation.json',
                        'REEL_NOTES_BASE_URL': 'https://notes.north.example/reel'}.items():
         monkeypatch.setenv(key, value)
@@ -481,3 +482,21 @@ def test_gmail_wire_mutation_reconciles_once(runtime, monkeypatch, adapter, muta
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_calendar_summary_goes_to_external_invitee_via_standalone_gmail(runtime):
+    from test_delivery import Service
+
+    provider, _, gmail, store = runtime
+    started_at = PAYLOAD['started_at']
+    event = {'id': 'calendar-event', 'iCalUID': 'calendar-uid', 'summary': PAYLOAD['title'],
+             'start': {'dateTime': started_at}, 'organizer': {'email': OWNER},
+             'attendees': [{'email': 'missed@outside.example', 'responseStatus': 'declined'}]}
+    payload = {**PAYLOAD, 'calendar': {'event_id': event['id'], 'ical_uid': event['iCalUID'], 'occurrence_start': started_at}}
+    receipt = deliver(payload, OWNER, store, provider, lambda _: Service([event]), lambda: 1000,
+                      calendar_selection=lambda: ('primary',))
+    assert receipt['recipients'] == [OWNER]
+    headers = {h['name']: h['value'] for h in gmail.records['sent-message-1']['payload']['headers']}
+    assert headers['To'] == OWNER
+    assert headers['Bcc'] == 'missed@outside.example'
+    assert (gmail.creates, gmail.sends) == (1, 1)

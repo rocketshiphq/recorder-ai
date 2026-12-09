@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -12,6 +13,9 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from flask import jsonify, redirect, request
+from google.api_core.exceptions import PreconditionFailed, ServerError, TooManyRequests
+from google.auth.exceptions import TransportError
+from requests.exceptions import ConnectionError, Timeout
 
 from calendar_meetings import (same_account, org_placeholder_uid, _kept_uid, DISPATCH_LEAD_SECONDS, ENTRY_LEAD_SECONDS, LOCAL_FIRST_GRACE_SECONDS, CalendarMeetingError, CalendarMeetings,
                                CalendarProviderError, CalendarSelectionChanged, DesktopEntryDenied, DesktopEntryInProgress, GoogleCalendarFactory,
@@ -22,13 +26,21 @@ from reel_organization import is_internal_email, meeting_domain_enabled, organiz
 
 PROCESSING_TERMINAL_STATES = {"delivered", "private_notes_ready", "no_speech", "transcript_too_long", "review_required",
                               "calendar_selection_required", "recovered", "audio_unavailable"}
+DESKTOP_STOP_REASONS = {"user_stopped", "source_lost", "call_ended", "scheduled_end", "permission_revoked", "capture_failed", "unknown"}
+CLOUD_STOP_REASONS = {"meeting_ended", "duration_limit", "room_empty", "meeting_silent"}
 RECOVERY_ASSETS = {"system-audio.wav", "recording.mp4"}
 DESKTOP_RESERVATION_SECONDS = 180
 DESKTOP_READY_SECONDS = 60
+CLOUD_QUEUE_EXPIRED = "meet_worker_queue_expired"
+CLOUD_QUEUE_EXPIRED_DETAIL = "Notetaker could not start before the Google Meet entry window closed."
+CLOUD_QUEUE_PENDING_DETAIL = "Waiting for the Google Meet worker to become available."
+GCE_OVERFLOW_GRACE = timedelta(seconds=60)
+GCE_ACTIVE_KEY = "gce-team-queue/active"
+GCE_INSTANCE_PATH = r"projects/[a-z][a-z0-9-]+/zones/[a-z0-9-]+/instances/[a-z][a-z0-9-]+"
 CLOUD_FAILURE_CODES = {
-    "startup": {"media_start_failed", "media_start_timeout", "display_unavailable", "browser_launch_failed",
+    "startup": {"entry_authorization_failed", "media_start_failed", "media_start_timeout", "display_unavailable", "browser_launch_failed",
                 "browser_launch_timeout", "context_create_failed", "context_create_timeout",
-                "driver_start_failed", "driver_start_timeout", "capture_deadline_expired"},
+                "driver_start_failed", "driver_start_timeout", "capture_deadline_expired", CLOUD_QUEUE_EXPIRED},
     "lobby_timeout": {"admission_timeout", "admission_unconfirmed"},
     "lobby_denied": {"denied"},
     "auth": {"google_auth_profile_invalid", "google_auth_profile_unavailable", "google_auth_account_mismatch",
@@ -42,8 +54,35 @@ CLOUD_FAILURE_CODES = {
 OVERRUN_ALLOWANCE = timedelta(hours=2)
 
 
+def notes_location():
+    """Where people find meeting notes, as named in invitation status messages."""
+    return os.getenv("REEL_NOTES_LOCATION_NAME", "").strip() or "the meeting library"
+
+
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def cloud_error_status(error):
+    response = getattr(error, "response", None)
+    code = getattr(response, "status_code", None) or getattr(error, "code", None)
+    return type(error).__name__, code if isinstance(code, int) else "unavailable"
+
+
+def advance_calendar_cursor(store, key, generation, after):
+    checkpoint = {"after": after, "write_id": uuid.uuid4().hex}
+    try:
+        return store.cas(key, checkpoint, generation, timeout=2)
+    except (TooManyRequests, ServerError, ConnectionError, Timeout, TransportError):
+        # Retry against the same generation. The original write may have succeeded.
+        time.sleep(1)
+    try:
+        return store.cas(key, checkpoint, generation, timeout=2)
+    except PreconditionFailed:
+        current, current_generation = store.load_fresh(key, timeout=2)
+        if current == checkpoint:
+            return current_generation
+        raise
 
 
 def organization_desktop(email):
@@ -74,6 +113,252 @@ def owner_occurrence(owner, event):
 def desktop_entry_key(owner, event):
     shared = None if public_account_access() else shared_cloud_capture_key(event)
     return shared or "desktopentry/" + owner_occurrence(owner, event)
+
+
+def gce_pilot_target(owner, provider, event_id):
+    owners = os.getenv("BOT_GCE_PILOT_OWNER_EMAILS", "").lower().split(",")
+    if provider != "meet" or owner not in {email.strip() for email in owners if email.strip()}:
+        return None
+    allowed_events = {item.strip() for item in os.getenv("BOT_GCE_PILOT_EVENT_IDS", "").split(",") if item.strip()}
+    if allowed_events and event_id not in allowed_events:
+        return None
+    return gce_meet_target()
+
+
+def gce_team_enabled():
+    return os.getenv("BOT_GCE_TEAM_ENABLED") == "1" and not public_account_access() and meeting_domain_enabled()
+
+
+def gce_team_target(owner, provider, calendar_backed):
+    if provider != "meet" or not calendar_backed or not gce_team_enabled() or not is_internal_email(owner):
+        return None
+    return gce_meet_target()
+
+
+def gce_meet_target():
+    instance = os.getenv("BOT_GCE_PILOT_INSTANCE", "")
+    bucket = os.getenv("BOT_GCE_PILOT_BUCKET", "")
+    if (not re.fullmatch(GCE_INSTANCE_PATH, instance)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]", bucket) or bucket == os.getenv("BOT_BUCKET")):
+        raise CalendarMeetingError("The Meet host is not configured")
+    return instance, bucket
+
+
+def gce_overflow_instance(primary):
+    overflow = os.getenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", "")
+    if (overflow != primary and re.fullmatch(GCE_INSTANCE_PATH, overflow)
+            and re.fullmatch(GCE_INSTANCE_PATH, primary)
+            and overflow.split("/")[:2] == primary.split("/")[:2]):
+        return overflow
+    return None
+
+
+def gce_start(session, instance, request_id, *, allow_stopping=False):
+    url = "https://compute.googleapis.com/compute/v1/" + instance
+    response = session.get(url, timeout=8)
+    response.raise_for_status()
+    status = response.json()["status"]
+    if status in {"RUNNING", "STAGING", "PROVISIONING"}:
+        return status
+    if status == "STOPPING" and allow_stopping:
+        return
+    if status != "TERMINATED":
+        raise CalendarProviderError("The Meet host is unavailable")
+    try:
+        # Distinguish an uncertain accepted start from a definitive denial.
+        response = session.post(url + "/start", params={"requestId": request_id}, timeout=8)
+    except Exception:
+        return
+    if response.status_code == 409 or response.status_code >= 500:
+        # A concurrent start or lost response can be followed by the same queued work.
+        return
+    response.raise_for_status()
+
+
+def gce_event_fingerprint(event):
+    return digest(json.dumps([event.get(field) for field in
+        ("calendar_id", "join_url", "ical_uid", "organizer_email", "participant_roster", "start", "end")],
+        separators=(",", ":"), sort_keys=True))
+
+
+def current_gce_entry_target(store, record, execution, *, active=False, **load_options):
+    """Revalidate the bound occurrence and current consent for this queued execution."""
+    if record["output_bucket"] != os.getenv("BOT_BUCKET"):
+        return None
+    owner = record["owner_email"]
+    state, _ = store.load_fresh("calendar/" + digest(owner), **load_options)
+    state = state or {}
+    event = state.get("events", {}).get(record["event_id"], {})
+    config = state.get("config") or {}
+    allowed_status = {"dispatching", "requesting_entry", "awaiting_admission"}
+    if active:
+        allowed_status.update({"joined", "recording"})
+    if (event.get("execution_id") != execution or event.get("attempted") is not True
+            or event.get("status") not in allowed_status
+            or gce_event_fingerprint(event) != record["event_fingerprint"]
+            or not cloud_capture_enabled(owner, event["join_url"])):
+        return None
+    calendar_backed = event["calendar_id"] != "browser"
+    if record.get("gce_team") is True:
+        target = gce_team_target(owner, record["provider"], calendar_backed)
+    else:
+        target = gce_pilot_target(owner, record["provider"], record["event_id"])
+    if not target or list(target) != record.get("gce_pilot_target"):
+        return None
+    if not calendar_backed:
+        return None if cloud_requires_calendar() else target
+    if (config.get("enabled") is not True or event["calendar_id"] not in config.get("calendar_ids", [])
+            or record["scope_revision"] != config.get("scope_revision", "legacy")
+            or ("automatic_approval_scope" in event and (config.get("consent_mode") != "approved"
+                or event["automatic_approval_scope"] != config.get("scope_revision", "legacy")))):
+        return None
+    if public_account_access() and (not config.get("grant_id") or event.get("reservation_grant") != config["grant_id"]
+            or public_grant_id(store, owner, record["owner_id"]) != config["grant_id"]):
+        return None
+    return target
+
+
+def track_gce_worker(store, record, execution, *, active):
+    if (record.get("gce_team") is not True or not record.get("gce_capture_deadline")
+            or not gce_overflow_instance(os.getenv("BOT_GCE_PILOT_INSTANCE", ""))):
+        return
+    now = datetime.now(UTC).timestamp()
+    deadline = datetime.fromisoformat(record["gce_capture_deadline"]).timestamp()
+    for _ in range(3):
+        current, generation = store.load_fresh(GCE_ACTIVE_KEY, timeout=1)
+        current = current or {}
+        if (active and current.get(execution) == deadline) or (not active and execution not in current):
+            return
+        slots = {key: expiry for key, expiry in current.items() if expiry > now and key != execution}
+        if active and deadline > now:
+            slots[execution] = deadline
+        try:
+            store.cas(GCE_ACTIVE_KEY, slots, generation, timeout=1)
+            return
+        except Exception:
+            continue
+
+
+def gce_busy_rooms(store):
+    slots, _ = store.load_fresh(GCE_ACTIVE_KEY, timeout=1)
+    now = datetime.now(UTC)
+    rooms = []
+    for execution, deadline in (slots or {}).items():
+        if deadline <= now.timestamp():
+            continue
+        record, _ = store.load_fresh("executions/" + execution, timeout=1)
+        status = (record or {}).get("status")
+        if status == "requesting_entry" and now >= datetime.fromisoformat(record["entry_deadline"]):
+            continue
+        if (record and record.get("gce_team") is True and record.get("gce_room")
+                and status in {"requesting_entry", "awaiting_admission", "joined", "recording"}
+                and current_gce_entry_target(store, record, execution, active=True, timeout=1)):
+            rooms.append(record["gce_room"])
+            if len(rooms) == 2:
+                break
+    return rooms
+
+
+def sync_bot_event_status(store, record, execution, status, **load_options):
+    owner_key = "calendar/" + digest(record["owner_email"])
+    for _ in range(3):
+        state, gen = store.load(owner_key, **load_options)
+        event = (state or {}).get("events", {}).get(record["event_id"])
+        if not event:
+            return
+        pre_entry = {"requesting_entry", "awaiting_admission"}
+        if record.get("gce_pilot") is True and (event.get("execution_id") != execution
+                or event.get("attempted") is not True or event.get("status") == "cancelled"
+                or (status in pre_entry and event.get("status") not in pre_entry | {"dispatching"})
+                or gce_event_fingerprint(event) != record["event_fingerprint"]):
+            # A stale worker callback cannot restore a revoked entry or an edited occurrence.
+            return
+        event["status"] = status
+        event["execution_id"] = execution
+        event.pop("launch_uncertain", None)
+        try:
+            store.cas(owner_key, state, gen, **load_options)
+            return
+        except Exception:
+            continue
+
+
+def reconcile_gce_team_queue(store):
+    if not gce_team_enabled():
+        return
+    from google.cloud import storage
+    instance, queue_name = gce_meet_target()
+    storage_client = storage.Client()
+    queue = storage_client.bucket(queue_name)
+    cursor_key = "gce-team-queue/cursor"
+    cursor, cursor_generation = store.load(cursor_key, timeout=1)
+    after = (cursor or {}).get("after", "")
+    prefix = "ready/"
+    if not isinstance(after, str) or not after.startswith(prefix):
+        after = ""
+    limit = 25
+    markers = list(queue.list_blobs(prefix=prefix, start_offset=after + "\0" if after else prefix,
+                                    max_results=limit + 1, page_size=limit + 1, timeout=2, retry=None))
+    overflow = gce_overflow_instance(instance)
+    busy_rooms = gce_busy_rooms(store) if overflow and markers else []
+    wake = None
+    wake_overflow = None
+    next_after = ""
+    sweep_deadline = time.monotonic() + 6
+    for index, marker in enumerate(markers):
+        if index == limit or time.monotonic() >= sweep_deadline:
+            break
+        next_after = marker.name
+        match = re.fullmatch(r"ready/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.json", marker.name)
+        if not match:
+            continue
+        execution = match[1]
+        key = "executions/" + execution
+        record, generation = store.load_fresh(key, timeout=1)
+        if (not record or record.get("gce_team") is not True or record.get("status") != "requesting_entry"
+                or not current_gce_entry_target(store, record, execution, timeout=1)):
+            continue
+        now = datetime.now(UTC)
+        expired = now >= datetime.fromisoformat(record["entry_deadline"])
+        can_overflow = (len(busy_rooms) == 1 and not wake_overflow and record.get("gce_room")
+                        and record["gce_room"] != busy_rooms[0]
+                        and now - datetime.fromisoformat(record["created_at"]) >= GCE_OVERFLOW_GRACE)
+        if wake and not expired and not can_overflow:
+            continue
+        lock = storage_client.bucket(record["output_bucket"]).blob(record["output_prefix"] + "execution.lock")
+        if lock.exists(timeout=1, retry=None):
+            continue
+        if expired:
+            record.update(status="failed", failure=CLOUD_QUEUE_EXPIRED_DETAIL,
+                          failure_category="startup", failure_code=CLOUD_QUEUE_EXPIRED,
+                          stop_reason="startup", failed_at=now.isoformat())
+            store.cas(key, record, generation, timeout=1)
+            sync_bot_event_status(store, record, execution, "failed", timeout=1)
+        else:
+            wake = wake or execution
+            if can_overflow:
+                wake_overflow = execution
+    else:
+        next_after = ""
+    if wake:
+        pending, _ = store.load_fresh("executions/" + wake, timeout=1)
+        if (pending and pending.get("status") == "requesting_entry"
+                and datetime.now(UTC) < datetime.fromisoformat(pending["entry_deadline"])
+                and current_gce_entry_target(store, pending, wake, timeout=1)):
+            # A previous start request can have succeeded before an idle shutdown.
+            session = cloud_session()
+            status = gce_start(session, instance, str(uuid.uuid4()), allow_stopping=True)
+            if status == "RUNNING" and wake_overflow:
+                pending, _ = store.load_fresh("executions/" + wake_overflow, timeout=1)
+                if (pending and pending.get("status") == "requesting_entry"
+                        and datetime.now(UTC) < datetime.fromisoformat(pending["entry_deadline"])
+                        and current_gce_entry_target(store, pending, wake_overflow, timeout=1)):
+                    busy_rooms = gce_busy_rooms(store)
+                    lock = storage_client.bucket(pending["output_bucket"]).blob(pending["output_prefix"] + "execution.lock")
+                    if len(busy_rooms) == 1 and pending["gce_room"] != busy_rooms[0] and not lock.exists(timeout=1, retry=None):
+                        gce_start(session, overflow, str(uuid.uuid4()), allow_stopping=True)
+    if next_after != after:
+        store.cas(cursor_key, {"after": next_after}, cursor_generation, timeout=1)
 
 
 def desktop_local_first_enabled(owner):
@@ -289,25 +574,34 @@ def processing_allowed(record):
                            or (record.get("status") == "failed" and record.get("recover_partial") is True)))
 
 
-def enqueue_processing(store, execution, scheduler, *, bounded=False):
+def enqueue_processing(store, execution, scheduler, *, bounded=False, now=None):
     key = "executions/" + execution
     options = {"timeout": 1} if bounded else {}
     record, generation = store.load(key, **options)
     slack_retry = bool(record and record.get("processing_status") == "delivered" and record.get("slack_retry_pending"))
+    copy_retry = bool(record and record.get("attendee_copy_pending"))
     if (not processing_allowed(record) or not record.get("processing_enqueue_needed")
-            or (record.get("processing_status") in PROCESSING_TERMINAL_STATES and not slack_retry)):
+            or (record.get("processing_status") in PROCESSING_TERMINAL_STATES and not (slack_retry or copy_retry))):
         return False
     step = record.get("processing_step", 0)
     schedule_options = {"timeout": 1} if bounded else {}
-    if slack_retry:
-        schedule_options["delay_seconds"] = 60
+    if record.get("processing_status") in PROCESSING_TERMINAL_STATES:
+        now = time.time() if now is None else now
+        delays = []
+        if slack_retry:
+            delays.append(60)
+        if copy_retry:
+            delays.append(max(1, int(record.get("attendee_copy_not_before", now) - now + 1)))
+        if delays:
+            schedule_options["delay_seconds"] = min(delays)
     scheduler.schedule_processing(execution, **schedule_options)
     # Do not clear a later stage's outbox when its task ran concurrently.
     current, generation = store.load(key, **options)
     if (current and current.get("processing_enqueue_needed")
             and current.get("processing_step", 0) == step
             and current.get("recovery_audio_name") == record.get("recovery_audio_name")
-            and current.get("slack_retry_attempts", 0) == record.get("slack_retry_attempts", 0)):
+            and current.get("slack_retry_attempts", 0) == record.get("slack_retry_attempts", 0)
+            and current.get("attendee_copy_attempts", 0) == record.get("attendee_copy_attempts", 0)):
         current["processing_enqueue_needed"] = False
         try:
             store.cas(key, current, generation, **options)
@@ -414,10 +708,19 @@ class BotDispatcher:
             if "automatic_approval_scope" in current and (selection.get("consent_mode") != "approved"
                     or selection.get("scope_revision", "legacy") != current["automatic_approval_scope"]):
                 return False
+            if gce_target and (selection.get("scope_revision", "legacy") != config.get("scope_revision", "legacy")
+                    or gce_event_fingerprint(current) != gce_event_fingerprint(saved)):
+                return False
             if calendar_backed:
                 return selection.get("enabled") is True and current.get("calendar_id") in selection.get("calendar_ids", [])
             return not cloud_requires_calendar()
 
+        url = canonical_join_url(event["join_url"])[0]
+        host = urlsplit(url).hostname
+        provider = "meet" if host == "meet.google.com" else "teams" if host in {"teams.microsoft.com", "teams.live.com"} else "zoom"
+        team_mode = os.getenv("BOT_GCE_TEAM_ENABLED") == "1"
+        gce_target = (gce_team_target(owner, provider, calendar_backed) if team_mode
+                      else gce_pilot_target(owner, provider, event["id"]))
         if not entry_allowed(saved, config):
             raise CalendarMeetingError("Cloud capture requires an approved calendar occurrence")
         shared = bool(not public_account_access() and calendar_backed and saved.get("ical_uid")
@@ -439,10 +742,9 @@ class BotDispatcher:
         # its own once the room is empty or quiet.
         capture_deadline = min(end + OVERRUN_ALLOWANCE, now + timedelta(hours=3))
         max_duration = max(60, min(10800, int((end - now + OVERRUN_ALLOWANCE).total_seconds())))
-        url = canonical_join_url(event["join_url"])[0]
-        parsed = urlsplit(url)
-        host = parsed.hostname
-        provider = "meet" if host == "meet.google.com" else "teams" if host in {"teams.microsoft.com", "teams.live.com"} else "zoom"
+        output_bucket = os.environ["BOT_BUCKET"]
+        if gce_target and end <= now:
+            raise CalendarMeetingError("The Meet entry window has expired")
         shared_key, leader = "", True
         recovered_execution = None
         if calendar_backed:
@@ -517,7 +819,7 @@ class BotDispatcher:
         payload = {"execution_id": execution, "owner_id": owner_uid, "provider": provider,
                    "meeting_url": url, "display_name": "Reel Notetaker - recording",
                    "consent": {"confirmed": True}, "callback_url": os.environ["MEETING_SERVICE_URL"] + "/internal/bot/status",
-                   "callback_token": token, "output_bucket": os.environ["BOT_BUCKET"], "output_prefix": prefix,
+                   "callback_token": token, "output_bucket": output_bucket, "output_prefix": prefix,
                    "max_duration_seconds": max_duration, "admission_timeout_seconds": 900,
                    "capture_deadline": capture_deadline.isoformat(), "scheduled_end": end.isoformat(),
                    "join_not_before": (start - timedelta(seconds=ENTRY_LEAD_SECONDS)).isoformat()}
@@ -526,21 +828,50 @@ class BotDispatcher:
                   "provider": provider,
                   "event_id": event["id"], "meeting_id": meeting_id, "title": event["title"],
                   "started_at": event["start"], "attendees": attendees, "status": "requesting_entry",
-                  "callback_hash": digest(token), "output_prefix": prefix, "output_bucket": os.environ["BOT_BUCKET"],
+                  "callback_hash": digest(token), "output_prefix": prefix, "output_bucket": output_bucket,
                   "created_at": now.isoformat(), "notion_status": "pending"}
+        if gce_target:
+            entry_deadline = min(end, capture_deadline, now + timedelta(minutes=20)).isoformat()
+            payload.update(gce_pilot=True, entry_deadline=entry_deadline)
+            record.update(gce_pilot=True, gce_team=team_mode, entry_deadline=entry_deadline,
+                          gce_pilot_target=list(gce_target),
+                          event_fingerprint=gce_event_fingerprint(saved), scope_revision=config.get("scope_revision", "legacy"))
+            if team_mode:
+                record.update(gce_room=digest(urlsplit(url).path.rstrip("/")),
+                              gce_capture_deadline=capture_deadline.isoformat())
         attendee_names = current.get("attendee_names", {})
         if attendee_names:
             attendee_emails = {email.strip().lower() for email in attendees}
             record["attendee_names"] = {email: name for email, name in attendee_names.items() if email in attendee_emails}
         self.store.cas("executions/" + execution, record, 0)
         from google.cloud import storage
-        blob = storage.Client().bucket(os.environ["BOT_BUCKET"]).blob(prefix + "payload.json")
+        storage_client = storage.Client()
+        blob = storage_client.bucket(output_bucket).blob(prefix + "payload.json")
         blob.upload_from_string(json.dumps(payload), content_type="application/json", if_generation_match=0)
         load = getattr(self.store, "load_fresh", self.store.load)
         latest, _ = load("calendar/" + digest(owner))
         latest = latest or {}
         if not entry_allowed(latest.get("events", {}).get(event["id"]), latest.get("config") or {}):
             raise CalendarMeetingError("Meeting approval was revoked")
+        if gce_target:
+            if not team_mode:
+                gce_start(cloud_session(), gce_target[0], execution)
+                latest, _ = load("calendar/" + digest(owner))
+                latest = latest or {}
+                if not entry_allowed(latest.get("events", {}).get(event["id"]), latest.get("config") or {}):
+                    raise CalendarMeetingError("Meeting approval was revoked")
+            marker = {"execution_id": execution, "owner_hash": digest(owner_uid), "entry_deadline": entry_deadline}
+            storage_client.bucket(gce_target[1]).blob("ready/" + execution + ".json").upload_from_string(
+                json.dumps(marker), content_type="application/json", if_generation_match=0, timeout=10)
+            if team_mode:
+                try:
+                    latest, _ = load("calendar/" + digest(owner))
+                    latest = latest or {}
+                    if entry_allowed(latest.get("events", {}).get(event["id"]), latest.get("config") or {}):
+                        gce_start(cloud_session(), gce_target[0], execution, allow_stopping=True)
+                except Exception:
+                    logging.getLogger(__name__).warning("Meet host start is pending; calendar sync will reconcile")
+            return {"status": "requesting_entry"}
         job = os.environ["BOT_JOB_NAME"]
         try:
             response = cloud_session().post("https://run.googleapis.com/v2/" + job + ":run", json={
@@ -804,8 +1135,14 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             if event.get("execution_id"):
                 record, _ = load("executions/" + event["execution_id"])
                 if record and same_account(record.get("owner_id"), claims):
+                    if record.get("gce_team") is True and record.get("status") == "requesting_entry":
+                        public["detail"] = CLOUD_QUEUE_PENDING_DETAIL
+                    if record.get("stop_reason"):
+                        public["stop_reason"] = record["stop_reason"]
                     public["notion_status"] = record.get("notion_status", "pending")
                     public["notion_url"] = "" if public_account_access() else record.get("notion_url", "")
+                    if record.get("attendee_copy"):
+                        public["attendee_copy"] = record["attendee_copy"]
                     public["video_available"] = bool(record.get("artifacts", {}).get("recording.mp4"))
                     public["transcript_available"] = bool(record.get("artifacts", {}).get("transcript.txt"))
                     if public_account_access():
@@ -813,8 +1150,12 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     if record.get("status") == "failed" and record.get("failure_category") in CLOUD_FAILURE_CODES:
                         public["status"] = "failed"
                         public["failure_category"] = record["failure_category"]
+                        if record.get("failed_at"):
+                            public["failed_at"] = record["failed_at"]
                     if record.get("status") == "failed":
                         public["status"] = "failed"
+                        if record.get("failure_code") == CLOUD_QUEUE_EXPIRED:
+                            public["detail"] = CLOUD_QUEUE_EXPIRED_DETAIL
                         if record.get("recover_partial") is True:
                             public["recovery_status"] = record.get("processing_status", "processing")
                             public["recovery_summary_available"] = bool(record.get("artifacts", {}).get("summary.json"))
@@ -841,18 +1182,23 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     if leader_event.get("status") == "failed":
                         public["status"] = "failed"
                 public["detail"] = {
-                    "recording": "Meeting is being recorded for this invitation. Notes appear in Mission Control.",
+                    "recording": f"Meeting is being recorded for this invitation. Notes appear in {notes_location()}.",
                     "joined": "Meeting capture has joined this invitation.",
                     "awaiting_admission": "Meeting capture is awaiting admission for this invitation.",
                     "failed": "Meeting capture could not be completed for this invitation.",
                 }.get(public["status"], "Meeting capture is pending for this invitation.")
+                if record:
+                    if record.get("failure_code") == CLOUD_QUEUE_EXPIRED:
+                        public["detail"] = CLOUD_QUEUE_EXPIRED_DETAIL
+                    elif record.get("gce_team") is True and public["status"] == "requesting_entry":
+                        public["detail"] = CLOUD_QUEUE_PENDING_DETAIL
                 if public["status"] == "completed":
                     public["detail"] = {
                         "no_speech": "No meeting speech was captured for this invitation.",
                         "review_required": "Meeting notes for this invitation require review.",
                         "transcript_too_long": "Meeting transcript for this invitation exceeds the summary limit.",
                         "calendar_selection_required": "Meeting notes are waiting for calendar access.",
-                        "delivered": "Meeting notes for this invitation are available in Mission Control.",
+                        "delivered": f"Meeting notes for this invitation are available in {notes_location()}.",
                     }.get((record or {}).get("processing_status"),
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
             result.append(public)
@@ -991,7 +1337,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         settings = core.settings(claims)
         if request.path.endswith("/meetings"):
             events, cursor = public_events(claims, settings, request.args.get("history_before"))
-            return jsonify(meetings=events, next_history_before=cursor) if public_account_access() else jsonify(meetings=events)
+            return jsonify(meetings=events, next_history_before=cursor) if public_account_access() else jsonify(meetings=events, consent_mode=settings.get("consent_mode", "ask"))
         events, cursor = public_events(claims, settings)
         result = {"config": settings, "events": events, "capabilities": capabilities(claims)}
         if public_account_access():
@@ -1083,9 +1429,18 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                        and datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now + timedelta(seconds=DISPATCH_LEAD_SECONDS + 30)
                        and _parse_join_end(event) + timedelta(minutes=5) > now}
         active_claims = prefetch(active_keys.values())
+        # Only the owning account receives a reason for a cloud failure. Keep shared followers generic.
+        failed_records = prefetch("executions/" + e["execution_id"] for e in visible if e.get("status") == "failed"
+                                  and e.get("execution_id") and e.get("calendar_id") in selected and _parse_join_end(e) > now)
         for event in visible:
             end = _parse_join_end(event)
             item = CalendarMeetings._public(event, owner)
+            failed = failed_records.get("executions/" + event.get("execution_id", "")) if event.get("execution_id") else None
+            if (failed and failed.get("status") == "failed" and same_account(failed.get("owner_id"), claims)
+                    and failed.get("failure_category") in CLOUD_FAILURE_CODES):
+                item["failure_category"] = failed["failure_category"]
+                if failed.get("failed_at"):
+                    item["failed_at"] = failed["failed_at"]
             # Calendar settings stop new joins, but cannot revoke an accepted
             # or uncertain attempt. Preserve its ownership through the worker's
             # bounded end + five-minute deadline, including retained failed URLs.
@@ -1218,6 +1573,37 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
 
         binding = {"owner": digest(claims["sub"]), "event_id": event_id, "claim_id": claim_id}
         end = datetime.fromisoformat(event["end"].replace("Z", "+00:00"))
+        def record_room_claim(result):
+            if action not in {"begin", "release"}:
+                return result
+            core = service()
+            def record(state):
+                core._verify_binding(state, claims)
+                current = state.get("events", {}).get(event_id)
+                if action == "release":
+                    if not current or current.get("desktop_room_claim") != claim_id:
+                        return False, result
+                    current.pop("desktop_room_claim")
+                    return True, result
+                if (not current or current.get("continuation_claim")
+                        or current.get("status") in {"completed", "failed", "cancelled", "declined"}
+                        or gce_event_fingerprint(current) != gce_event_fingerprint(event)
+                        or any(other.get("continuation_claim") for other in core.overlapping_room_events(state, current))):
+                    raise DesktopClaimConflict("This room is unavailable for another recording")
+                if current.get("desktop_room_claim") == claim_id:
+                    return False, result
+                current["desktop_room_claim"] = claim_id
+                return True, result
+            try:
+                return core._mutate(owner, record)
+            except DesktopClaimConflict:
+                if action == "begin":
+                    if hybrid_entry:
+                        update_hybrid_claim(store, owner, event, binding, "release", end)
+                    else:
+                        update_desktop_claim(store, key, binding, "release", end)
+                raise
+
         if hybrid_entry:
             # Missing scope in historical ask-mode leases is equivalent to None.
             binding["scope_revision"] = config.get("scope_revision", "legacy") if local_first else None
@@ -1239,10 +1625,82 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                             event.get("task_generation"), desktop_retry_at=retry_at)
                     except Exception:
                         app.logger.warning("Could not accelerate cloud fallback after a Mac released a meeting")
-            return jsonify(status=result)
+            return jsonify(status=record_room_claim(result))
         key = "desktopcapture/" + digest(json.dumps([organization_domain(), event["ical_uid"],
             event["organizer_email"], event["desktop_occurrence_start"]], separators=(",", ":")))
-        return jsonify(status=update_desktop_claim(store, key, binding, action, end))
+        return jsonify(status=record_room_claim(update_desktop_claim(store, key, binding, action, end)))
+
+    @app.route("/calendar/desktop/<event_id>/continue", methods=["POST", "OPTIONS"])
+    def desktop_continuation(event_id):
+        """Reserve a user-requested local segment without reopening a bot dispatch or rewriting its result."""
+        if request.method == "OPTIONS":
+            return "", 204
+        claims = calendar_claims()
+        owner = claims["email"].lower()
+        body = payload()
+        action, attempt, reason = body.get("action"), body.get("claim_id"), body.get("stop_reason")
+        if (action not in ("begin", "release") or body.get("participant_consent_attested") is not True
+                or not isinstance(attempt, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", attempt)
+                or (reason is not None and (action != "release" or not isinstance(reason, str) or reason not in DESKTOP_STOP_REASONS))):
+            raise CalendarMeetingError("Invalid local recording request")
+        core = service()
+        initial, _ = owner_state(claims)
+        config = initial.get("config") or {}
+        event = initial.get("events", {}).get(event_id)
+        if not event:
+            raise DesktopClaimConflict("Meeting unavailable")
+        now = datetime.now(UTC)
+        if action == "begin":
+            eligible = event.get("status") == "completed" and event.get("capture_source") == "desktop" and not event.get("execution_id")
+            if event.get("execution_id") and event.get("status") == "failed":
+                record, _ = store_for_request().load("executions/" + event["execution_id"])
+                eligible = bool(record and same_account(record.get("owner_id"), claims) and record.get("event_id") == event_id
+                                and record.get("status") == "failed" and record.get("failure_category") in {"lobby_denied", "lobby_timeout"})
+            if (not eligible or event.get("calendar_excluded") or not event.get("attempted")
+                    or not (datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now < _parse_join_end(event))
+                    or not core._event_current(owner, config, event, now)):
+                raise DesktopClaimConflict("This meeting is unavailable for local continuation")
+
+        def mutate(state):
+            core._verify_binding(state, claims)
+            current = state.get("events", {}).get(event_id)
+            if not current:
+                raise DesktopClaimConflict("Meeting unavailable")
+            active = current.get("continuation_claim")
+            finished = current.get("continuation_finished", [])
+            if action == "release":
+                if attempt in finished:
+                    return False, {"status": "released"}
+                if active != attempt:
+                    # A lost begin response can cause release to arrive first. Retire
+                    # that ID without changing another capture or its public receipt.
+                    if len(finished) >= 128:
+                        raise DesktopClaimConflict("This recording request is unavailable")
+                    current["continuation_finished"] = [*finished, attempt]
+                    return True, {"status": "released"}
+                current.pop("continuation_claim")
+                current["continuation_finished"] = [*finished, attempt]
+                current["continuation_stop_reason"] = reason or "unknown"
+                return True, {"status": "released"}
+            latest = state.get("config") or {}
+            if (not latest.get("enabled") or latest.get("scope_revision") != config.get("scope_revision")
+                    or current.get("calendar_id") not in latest.get("calendar_ids", []) or current.get("calendar_excluded")
+                    or gce_event_fingerprint(current) != gce_event_fingerprint(event) or current.get("status") != event.get("status")
+                    or current.get("execution_id") != event.get("execution_id") or _parse_join_end(current) <= datetime.now(UTC)):
+                raise DesktopClaimConflict("Meeting changed before local capture")
+            if active == attempt:
+                return False, {"status": "begun"}
+            if active or attempt in finished or len(finished) >= 128:
+                raise DesktopClaimConflict("This recording request is unavailable")
+            if any(other.get("continuation_claim") or other.get("desktop_room_claim")
+                   or other.get("status") in {"dispatching", "requesting_entry", "awaiting_admission", "joined", "recording"}
+                   for other in core.overlapping_room_events(state, current)):
+                raise DesktopClaimConflict("Another recording is handling this room")
+            current["continuation_claim"] = attempt
+            current.pop("continuation_stop_reason", None)
+            return True, {"status": "begun"}
+
+        return jsonify(core._mutate(owner, mutate))
 
     @app.route("/calendar/desktop/<event_id>/state", methods=["POST", "OPTIONS"])
     def desktop_calendar_state(event_id):
@@ -1257,6 +1715,9 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             raise CalendarMeetingError("Unsupported desktop state")
         core = service()
         owner = claims["email"].lower()
+        reason = data.get("stop_reason")
+        if reason is not None and (status not in {"completed", "failed"} or not isinstance(reason, str) or reason not in DESKTOP_STOP_REASONS):
+            raise CalendarMeetingError("Invalid stop reason")
         entry_id = data.get("entry_id")
         if entry_id is not None and (not isinstance(entry_id, str)
                 or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", entry_id)):
@@ -1265,12 +1726,15 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             event = state.get("events", {}).get(event_id)
             config = state.get("config") or {}
             core._verify_binding(state, claims)
+            finishing_desktop = (event and status in {"completed", "failed"}
+                                 and event.get("capture_source") == "desktop"
+                                 and event.get("status") in {"recording", status})
             if (not event or not config.get("enabled")
                     or event.get("calendar_id") not in config.get("calendar_ids", [])
                     or event.get("status") == "cancelled" or event.get("execution_id")
                     or event.get("calendar_excluded") or not core.grant_active(owner, config)
                     or (event.get("attempted") and event.get("capture_source") != "desktop")
-                    or datetime.fromisoformat(event["end"].replace("Z", "+00:00")) <= datetime.now(UTC)):
+                    or (not finishing_desktop and datetime.fromisoformat(event["end"].replace("Z", "+00:00")) <= datetime.now(UTC))):
                 raise CalendarMeetingError("Calendar occurrence is unavailable for desktop capture")
             if entry_id or event.get("desktop_entry_claimed") or cloud_capture_enabled(owner, event.get("join_url")):
                 if not entry_id:
@@ -1280,9 +1744,46 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                         or binding.get("owner") != digest(claims["sub"]) or binding.get("status") != "begun"):
                     raise DesktopClaimConflict("This occurrence has no active recording from this Mac")
                 event["desktop_entry_claimed"] = True
+            if event.get("capture_source") == "desktop" and event.get("status") in {"completed", "failed"}:
+                if status != event["status"]:
+                    raise DesktopClaimConflict("The original desktop recording has ended")
+                if event.get("stop_reason", "unknown") != "unknown" or not reason:
+                    return False, {"id": event_id, "status": status}
+            if status not in {"completed", "failed"} and any(other.get("continuation_claim")
+                    for other in core.overlapping_room_events(state, event)):
+                raise DesktopClaimConflict("Another recording is handling this room")
+            if status in {"completed", "failed"}:
+                event.pop("desktop_room_claim", None)
+                event["stop_reason"] = reason or event.get("stop_reason") or "unknown"
             event.update(status=status, capture_source="desktop", attempted=True)
             return True, {"id": event_id, "status": status}
         return jsonify(core._mutate(owner, update))
+
+    @app.route("/calendar/attendee-copy", methods=["POST", "OPTIONS"])
+    def desktop_attendee_copy():
+        if request.method == "OPTIONS":
+            return "", 204
+        claims = calendar_claims()
+        data = payload()
+        action = data.get("action")
+        expected = {"action", "recording_id", "calendar"}
+        if action == "prepare":
+            expected |= {"size", "content_type"}
+        from attendee_copy import MAX_MEDIA_BYTES, CopyConflict, local_copy
+        if (action not in ("prepare", "complete") or set(data) != expected
+                or not isinstance(data.get("recording_id"), str)
+                or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", data["recording_id"])
+                or (action == "prepare" and (type(data["size"]) is not int
+                    or not 8 <= data["size"] <= MAX_MEDIA_BYTES
+                    or data["content_type"] not in ("audio/mp4", "video/mp4")))):
+            return jsonify(error="Invalid attendee recording copy request"), 400
+        try:
+            return jsonify(local_copy(raw_store_for_request(), claims["email"].lower(), claims["sub"], data))
+        except (CopyConflict, PreconditionFailed):
+            return jsonify(error="Recording copy is pending. Retry the same recording.", retryable=True), 409
+        except Exception as error:
+            app.logger.warning("Recording copy provider could not be verified (%s, HTTP %s)", *cloud_error_status(error))
+            return jsonify(error="Recording copy delivery is temporarily unavailable", retryable=True), 503
 
     @app.route("/calendar/meetings/<event_id>/<action>", methods=["POST", "OPTIONS"])
     def calendar_action(event_id, action):
@@ -1461,7 +1962,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             if execution != data["execution_id"]:
                 raise ValueError()
             from cloud_processing import process_step
-            return jsonify(status=process_step(store_for_request(), execution, CloudTasks()))
+            return jsonify(status=process_step(raw_store_for_request(), execution, CloudTasks()))
         except ValueError:
             return jsonify(error="Execution is unavailable"), 400
         except Exception:
@@ -1483,6 +1984,11 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             return jsonify(error="Internal identity required"), 403
         store = store_for_request()
         try:
+            reconcile_gce_team_queue(store)
+        except Exception as error:
+            app.logger.warning("Meet host queue reconciliation did not complete; it will retry (%s, HTTP %s)",
+                               *cloud_error_status(error))
+        try:
             enroll_organization(raw_store_for_request(), calendar_factory)
         except Exception:
             app.logger.warning("Organisation enrolment did not complete; it will retry")
@@ -1502,27 +2008,61 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         blobs = list(store.bucket.list_blobs(prefix=prefix, start_offset=start + "\0" if start else prefix,
                                              max_results=limit + 1, page_size=limit + 1, timeout=1, retry=None))
         count, failures = 0, 0
-        for blob in blobs[:limit]:
-            # Checkpoint before slow owner I/O so a terminated worker cannot pin the sweep.
-            try:
-                generation = store.cas(cursor_key, {"after": blob.name}, generation, timeout=1)
-            except Exception:
-                app.logger.warning("Calendar sync cursor update could not be confirmed")
-                return jsonify(error="Calendar sync progress is unavailable; retry pending"), 503
-            try:
-                claims = stored_claims(blob.name.rsplit("/", 1)[-1].removesuffix(".json"))
-                config = service().settings(claims)
-                if config and config.get("enabled"):
-                    service().sync(claims)
-                    count += 1
-            except Exception:
-                failures += 1
-        if len(blobs) <= limit:
-            try:
-                store.cas(cursor_key, {"after": ""}, generation, timeout=1)
-            except Exception:
-                app.logger.warning("Calendar sync cursor wrap could not be confirmed")
+        cursor_step = "update"
+        try:
+            for blob in blobs[:limit]:
+                # Checkpoint before slow owner I/O so a terminated worker cannot pin the sweep.
+                generation = advance_calendar_cursor(store, cursor_key, generation, blob.name)
+                try:
+                    claims = stored_claims(blob.name.rsplit("/", 1)[-1].removesuffix(".json"))
+                    config = service().settings(claims)
+                    if config and config.get("enabled"):
+                        service().sync(claims)
+                        count += 1
+                except Exception:
+                    failures += 1
+            if len(blobs) <= limit:
+                cursor_step = "wrap"
+                advance_calendar_cursor(store, cursor_key, generation, "")
+        except PreconditionFailed as error:
+            # A different sweep advanced the cursor. Leave its position intact.
+            app.logger.info("Calendar sync cursor %s yielded (%s, HTTP %s)", cursor_step, *cloud_error_status(error))
+        except Exception as error:
+            app.logger.warning("Calendar sync cursor %s could not be confirmed (%s, HTTP %s)",
+                               cursor_step, *cloud_error_status(error))
+            return jsonify(error="Calendar sync progress is unavailable; retry pending"), 503
         return jsonify(synced=count, failed=failures, processing_queued=queued, processing_failed=queue_failures)
+
+    @app.post("/internal/bot/authorize-entry")
+    def authorize_bot_entry():
+        data = payload()
+        execution = data.get("execution_id", "")
+        try:
+            if str(uuid.UUID(execution)) != execution:
+                raise ValueError
+        except (ValueError, AttributeError, TypeError):
+            return "", 403
+        store = store_for_request()
+        record, _ = store.load_fresh("executions/" + execution)
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (not record or record.get("gce_pilot") is not True or not token
+                or not hmac.compare_digest(digest(token), record.get("callback_hash", ""))
+                or data.get("owner_id") != record.get("owner_id")
+                or record["status"] not in {"requesting_entry", "awaiting_admission"}
+                or datetime.now(UTC) >= datetime.fromisoformat(record["entry_deadline"])):
+            return "", 403
+
+        try:
+            target = current_gce_entry_target(store, record, execution)
+        except CalendarMeetingError:
+            return "", 403
+        if not target:
+            return "", 403
+        try:
+            track_gce_worker(store, record, execution, active=True)
+        except Exception:
+            app.logger.warning("Meet overflow occupancy could not be recorded")
+        return "", 204
 
     @app.post("/internal/bot/status")
     def bot_status():
@@ -1569,6 +2109,11 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     if isinstance(captions, dict) and captions.get("gcs_uri") == expected_captions else 0)
         if status == "completed" and record.get("processing_status") not in PROCESSING_TERMINAL_STATES:
             record["processing_enqueue_needed"] = True
+            if old != "completed":
+                from attendee_copy import supported_account
+                if supported_account(record.get("owner_email", "")):
+                    record.update(attendee_copy_pending=True, attendee_copy={"status": "pending"},
+                                  attendee_copy_started_at=time.time())
         record["status"] = status
         record["sequence"] = sequence
         if isinstance(data.get("artifacts"), dict):
@@ -1584,22 +2129,24 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 for category, codes in CLOUD_FAILURE_CODES.items():
                     if detail in codes:
                         record["failure_category"] = category
+                        if detail == CLOUD_QUEUE_EXPIRED:
+                            record["failure_code"] = detail
                         break
+        if status == "completed":
+            reason = data.get("detail")
+            record["stop_reason"] = reason if isinstance(reason, str) and reason in CLOUD_STOP_REASONS else record.get("stop_reason", "unknown")
+        if status == "failed":
+            record["stop_reason"] = record.get("failure_category", "unknown")
+            record.setdefault("failed_at", datetime.now(UTC).isoformat())
         store.cas(key, record, generation)
-        owner_key = "calendar/" + digest(record["owner_email"])
-        for _ in range(3):
-            state, gen = store.load(owner_key)
-            event = (state or {}).get("events", {}).get(record["event_id"])
-            if not event:
-                break
-            event["status"] = status
-            event["execution_id"] = execution
-            event.pop("launch_uncertain", None)
+        if status == "failed" and record.get("gce_pilot") is True and record.get("failure_category") == "auth":
+            print(json.dumps({"severity": "ERROR", "status": "failure_detected", "stage": "google_auth", "worker": "gce", "detail": detail}), flush=True)
+        sync_bot_event_status(store, record, execution, status)
+        if status in {"awaiting_admission", "joined", "recording", "completed", "failed"}:
             try:
-                store.cas(owner_key, state, gen)
-                break
+                track_gce_worker(store, record, execution, active=status not in {"completed", "failed"})
             except Exception:
-                continue
+                app.logger.warning("Meet overflow occupancy could not be updated")
         if status == "completed":
             enqueue_processing(store, execution, CloudTasks())
             return jsonify(status=status, notion_status=record.get("notion_status", "pending"))

@@ -38,6 +38,36 @@ enum PostProcessor {
         }
     }
 
+    /// Combines the two audio takes using track time ranges. The gap is kept in the note's provenance.
+    static func appendMeetingAudio(original: URL, continuation: URL, output: URL) async throws -> Double {
+        let composition = AVMutableComposition()
+        guard let combined = composition.addMutableTrack(withMediaType: .audio,
+                                                          preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw err("Could not assemble the continued recording") }
+        var position = CMTime.zero
+        for url in [original, continuation] {
+            let asset = AVURLAsset(url: url)
+            guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+                throw err("A continuation audio track is missing")
+            }
+            let range = try await track.load(.timeRange)
+            guard range.duration.seconds.isFinite, range.duration.seconds > 0 else {
+                throw err("A continuation audio track is empty")
+            }
+            try combined.insertTimeRange(range, of: track, at: position)
+            position = position + range.duration
+        }
+        let staged = output.deletingLastPathComponent().appendingPathComponent(".continuation-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: staged); removeWriterLeftovers(next: staged) }
+        try await export(composition, to: staged, preset: AVAssetExportPresetAppleM4A, range: nil)
+        let duration = await duration(of: staged)
+        guard duration.isFinite, duration > 0, abs(duration - position.seconds) < 0.25 else {
+            throw err("The continued recording could not be verified")
+        }
+        _ = try FileManager.default.replaceItemAt(output, withItemAt: staged)
+        return duration
+    }
+
     /// Re-exports [trim.start, trim.end] exactly (re-encoded, so cuts aren't limited to keyframes).
     static func exportTrimmed(video: URL, trim: TrimRange, to output: URL) async throws {
         try? FileManager.default.removeItem(at: output)

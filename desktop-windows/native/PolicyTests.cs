@@ -52,6 +52,13 @@ internal static class PolicyTests
         GoogleSignInUrl signIn;
         Check(GoogleSignInUrl.TryParse("https://accounts.google.com/o/oauth2/v2/auth?state=abc&scope=openid+email&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Foauthredirect", out signIn), "accept generated Google OAuth endpoint");
         Check(GoogleSignInUrl.TryParse("https://accounts.google.com:443/o/oauth2/v2/auth", out signIn), "accept OAuth HTTPS default port");
+        ProviderUrl canonicalRoom, alternateRoom, otherRoom;
+        if (!ProviderUrl.TryParse("https://meet.google.com/abc-defg-hij", out canonicalRoom) ||
+            !ProviderUrl.TryParse("https://meet.google.com/meet/abc-defg-hij?authuser=1", out alternateRoom) ||
+            !ProviderUrl.TryParse("https://meet.google.com/xyz-defg-hij", out otherRoom) ||
+            !canonicalRoom.SameRoom(alternateRoom) || canonicalRoom.SameRoom(otherRoom))
+            throw new Exception("Scheduled meeting room identity changed.");
+
         RejectGoogleSignIn(null);
         RejectGoogleSignIn("");
         RejectGoogleSignIn("https://accounts.google.com/o/oauth2/v2/auth?x=" + new string('a', 4096));

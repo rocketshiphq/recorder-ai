@@ -61,10 +61,32 @@ def participant_emails(event):
 
 def notion_filing_allowed(owner, recipients=()):
     """Notion databases are readable by everyone with access to them, not just the people on a call,
-    so a meeting is filed there only when a listed person was invited to it (all, when the setting is absent)."""
+    so a meeting is filed there only when an explicitly listed person was invited to it."""
     listed = {e.strip().lower() for e in os.getenv('NOTION_DELIVERY_OWNERS', '').split(',') if e.strip()}
     people = {owner.strip().lower(), *(str(r).strip().lower() for r in recipients)}
-    return not listed or bool(listed & people)
+    return bool(listed & people)
+
+
+def private_archive_only():
+    return os.getenv('NOTION_PRIVATE_ARCHIVE_ONLY', '').strip().lower() == 'true'
+
+
+def private_one_on_one_database(attendees, recipients):
+    """Match only the complete, verified calendar roster to an approved private pair."""
+    people = set(attendees)
+    if len(people) != 2 or people != set(recipients) or not all(is_internal_email(e) for e in people):
+        return None
+    try:
+        routes = json.loads(os.getenv('NOTION_PRIVATE_1ON1_ROUTES', '{}'))
+        for pair, database_id in routes.items():
+            if set(pair.split('|')) == people:
+                if not isinstance(database_id, str) or not re.fullmatch(
+                        r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', database_id):
+                    raise ValueError()
+                return database_id
+    except (AttributeError, ValueError) as exc:
+        raise ProviderPending('Private 1:1 archive configuration is invalid') from exc
+    return None
 
 
 def internal_recipients(event):
@@ -157,7 +179,7 @@ def _calendar_candidates(service, calendar_id, event_id, uid, legacy, wanted):
     return candidates
 
 
-def resolve_occurrence(service, reference, calendar_ids, owner_email=None):
+def resolve_occurrence(service, reference, calendar_ids, owner_email=None, *, with_calendar=False):
     """Resolve only an exact accessible event, never a title/time search."""
     validate_calendar_reference(reference)
     event_id, uid = reference.get('event_id'), reference.get('ical_uid')
@@ -205,14 +227,15 @@ def resolve_occurrence(service, reference, calendar_ids, owner_email=None):
                 continue
             # Different selected calendars can hold copies of the invitation.
             previous = matches.get(identity)
-            if previous and participant_emails(previous) != participant_emails(event):
+            if previous and participant_emails(previous[1]) != participant_emails(event):
                 raise DeliveryError('Calendar copies disagree on invitees')
-            matches.setdefault(identity, event)
+            matches.setdefault(identity, (calendar_id, event))
     if not readable:
         raise CalendarSelectionRequired('Restore access to the meeting calendar before delivering notes')
     if len(matches) != 1:
         raise DeliveryError('Calendar occurrence is unknown or ambiguous')
-    return next(iter(matches.values()))
+    match = next(iter(matches.values()))
+    return match if with_calendar else match[1]
 
 
 def calendar_service(owner_email):
@@ -372,19 +395,30 @@ def _recap_summary(summary):
     return '\n'.join(plain), ''.join(html)
 
 
-def recap_message(recipients, title, summary, notion_url, message_id):
-    """Build the internal recap with escaped supplied text and a stable ID."""
+def recap_email_valid(address):
+    return isinstance(address, str) and len(address) <= 320 and bool(
+        re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", address))
+
+
+def recap_message(recipients, title, summary, notion_url, message_id, *, blind_copy_owner=None):
+    """Build a summary email with escaped supplied text and a stable ID."""
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
-    if not recipients or any(not is_internal_email(address) for address in recipients):
+    if (not recipients or (blind_copy_owner is None and any(not is_internal_email(address) for address in recipients))
+            or (blind_copy_owner is not None and (not is_internal_email(blind_copy_owner)
+                or blind_copy_owner not in recipients or any(not recap_email_valid(address) for address in recipients)))):
         raise DeliveryError('Invalid recap recipients')
-    if len(recipients) <= 3:
+    if blind_copy_owner is not None:
+        greeting = 'Hi all'
+    elif len(recipients) <= 3:
         names = [re.split(r'[._+\-]', address.split('@', 1)[0])[0].capitalize() for address in recipients]
         greeting = 'Hi ' + ' and '.join(names)
     else:
         greeting = 'Hi all'
     message = MIMEMultipart('alternative')
-    message['To'] = ', '.join(recipients)
+    message['To'] = blind_copy_owner or ', '.join(recipients)
+    if blind_copy_owner is not None and len(recipients) > 1:
+        message['Bcc'] = ', '.join(address for address in recipients if address != blind_copy_owner)
     message['Subject'] = 'Meeting recap: ' + title
     message['Message-ID'] = '<' + message_id + '>'
     plain_summary, html_summary = _recap_summary(summary)
@@ -1510,9 +1544,12 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
     recording_id, content_hash = validate_payload(payload)
     deadline = deadline or clock() + 570  # Gunicorn kills the synchronous worker at 600s.
     calendar_context = None
+    roster_complete = False
+    conceal_recap_recipients = False
+    invited_set = None
     if payload['calendar'] is None:
         identity = ('manual', owner, recording_id)
-        attendees, recipients = [owner], [owner]
+        attendees, recipients, recap_recipients = [owner], [owner], [owner]
         title = payload['title']
     else:
         ids = calendar_selection() if calendar_selection else ()
@@ -1522,6 +1559,11 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
         if calendar_selection() != ids:
             raise Conflict('Calendar selection changed before notes could be verified')
         attendees = sorted(participant_emails(event))
+        roster_complete = event.get('guestsCanSeeOtherGuests') is not False and all(
+            isinstance(person, dict) and (person.get('resource') is True or (
+                isinstance(person.get('email'), str) and person['email'].strip()
+                and person.get('additionalGuests', 0) == 0))
+            for person in [event.get('organizer'), *(event.get('attendees') or [])])
         if owner not in attendees:
             raise Forbidden('Only an invited participant or organizer can deliver this meeting')
         ical_uid, original_start = canonical_occurrence(event)
@@ -1529,10 +1571,13 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
         calendar_context = {'event_id': event.get('id') or '', 'series_id': event.get('recurringEventId') or '',
                             'ical_uid': ical_uid, 'original_start': original_start}
         recipients = internal_recipients(event)
+        recap_recipients = sorted(email for email in attendees if recap_email_valid(email))
         if invited is not None:
             # Only people already invited when the recording started; someone added afterwards gets nothing.
             invited_set = {str(e).strip().lower() for e in invited} | {owner}
             recipients = [email for email in recipients if email in invited_set]
+            recap_recipients = [email for email in recap_recipients if email in invited_set]
+        conceal_recap_recipients = event.get('guestsCanSeeOtherGuests') is False or recap_recipients != recipients
         title = str(event.get('summary') or payload['title'])
     occurrence_key = 'occurrence/' + digest_key(*identity)
     recording_key = digest_key(owner, recording_id)
@@ -1596,8 +1641,14 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
             # Recipient/title/route inputs belong to the first authoritative
             # snapshot, not a later invite edit during provider recovery.
             if 'recipients' not in state:
-                state = save(recipients=recipients, attendees=attendees, title=title, calendar_context=calendar_context)
+                if invited_set is not None and set(attendees) != invited_set:
+                    roster_complete = False
+                state = save(recipients=recipients, recap_recipients=recap_recipients,
+                             conceal_recap_recipients=conceal_recap_recipients, attendees=attendees,
+                             title=title, calendar_context=calendar_context, roster_complete=roster_complete)
             recipients, attendees, title = state['recipients'], state['attendees'], state['title']
+            recap_recipients = state.get('recap_recipients', recipients)
+            blind_copy_owner = owner if state.get('conceal_recap_recipients') else None
             calendar_context = state.get('calendar_context')
             delivery_payload = {**payload, 'title':title}
             transcript = format_transcript(payload['segments'])
@@ -1621,12 +1672,16 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                     state = save(notes_url=notes_url)
                 elif state.get('notes_published'):
                     raise ProviderPending('Canonical meeting note is unavailable')
-            if 'notion_filing' not in state:
-                filing = notion_filing_allowed(owner, recipients) or bool(state.get('notion'))
+            # Re-evaluate the allow-list on every attempt. A stale enabled flag or
+            # a persisted page cannot override opt-out, while an explicit false
+            # remains sticky for retries after configuration changes.
+            filing = (state.get('notion_filing') is not False
+                      and notion_filing_allowed(owner, recipients))
+            if state.get('notion_filing') != filing:
                 updates = {}
                 people = [email for email in attendees if not email.endswith('@resource.calendar.google.com')]
                 one_on_one_route = getattr(providers, 'one_on_one_route', None)
-                if (filing and not state.get('notion') and one_on_one_route and len(people) == 2
+                if (filing and not private_archive_only() and not state.get('notion') and one_on_one_route and len(people) == 2
                         and all(is_internal_email(email) for email in people)):
                     # A 1:1 goes straight to that teammate's own 1:1 database. When another
                     # notetaker already filed this 1:1 there, don't add a second page.
@@ -1639,12 +1694,28 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                         fence()
                         updates['route'] = route
                 state = save(notion_filing=filing, **updates)
-            file_in_notion = state['notion_filing'] is not False
-            page = state.get('notion') if file_in_notion else {'page_id': '', 'url': ''}
+            file_in_notion = filing
+            destination = {}
+            if file_in_notion and private_archive_only():
+                database = None
+                if (calendar_context and state.get('roster_complete')
+                        and os.getenv('REEL_DELIVERY_PROVIDER', 'standalone').strip() == 'canonical'):
+                    database = private_one_on_one_database(attendees, recipients)
+                if 'private_archive_database' not in state:
+                    # Older attempts may already have created a page in the private Calls database.
+                    if state.get('notion') or state.get('notion_retry_after'):
+                        database = None
+                    state = save(private_archive_database=database)
+                pinned = state['private_archive_database']
+                if pinned and pinned != database:
+                    raise ProviderPending('Private 1:1 destination is no longer authorized')
+                if pinned:
+                    destination = {'database_id': pinned}
+            page = state.get('notion') if file_in_notion and not private_archive_only() else None if file_in_notion else {'page_id': '', 'url': ''}
             if not page:
                 if state.get('notion_create_uncertain') is False and state.get('notion_retry_after', 0) > clock():
                     raise Conflict('Notion requested a later retry')
-                page = providers.find_notion(meeting_id)
+                page = providers.find_notion(meeting_id, **destination)
                 fence()
                 if not page:
                     if state.get('notion_create_uncertain', bool(state.get('notion_retry_after'))):
@@ -1654,7 +1725,7 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                         state = save(notes_url=notes_url)
                     args = (meeting_id, {**delivery_payload, 'notes_url': notes_url}, attendees, transcript)
                     prepare = getattr(providers, 'prepare_notion', None)
-                    submit = prepare(*args) if prepare else partial(providers.create_notion, *args)
+                    submit = prepare(*args, **destination) if prepare else partial(providers.create_notion, *args, **destination)
                     # Private destination checks and immutable archive preparation
                     # have completed. A lost response from submission is ambiguous.
                     save(notion_retry_after=clock() + 60, notion_create_uncertain=True)
@@ -1675,7 +1746,7 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                     return None
                 verify_link = getattr(providers, 'verify_notion_with_notes_url', None)
                 if verify_link:
-                    return verify_link(page, meeting_id, transcript, notes_url)
+                    return verify_link(page, meeting_id, transcript, notes_url, **destination)
                 providers.verify_notion(page, meeting_id, transcript)
 
             legacy_email = not state.get('notes_published') and any(
@@ -1686,6 +1757,16 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                 notes_url = archived_url or configured_notes_url(meeting_id)
                 state = save(notes_url=notes_url)
             route = state.get('route')
+            if file_in_notion and private_archive_only():
+                # Private archives are created in place. The general route adapter can move pages.
+                route = {'kind':'private'}
+                if state.get('route') != route or state.get('route_verified') is not True:
+                    state = save(route=route, route_verified=True, route_retry_after=0)
+            elif not file_in_notion and route != {'kind':'reel'}:
+                # Do not let a previous client route trigger Notion writes or task
+                # handoffs after automatic filing has been disabled.
+                route = {'kind':'reel'}
+                state = save(route=route, route_verified=True, route_retry_after=0)
             if not file_in_notion and not route:
                 route = {'kind': 'reel'}
                 state = save(route=route, route_verified=True)
@@ -1701,7 +1782,7 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                 if route is None:
                     route = providers.choose_route(title, attendees, payload['calendar'] is None)
                 state = save(route=route)
-            if file_in_notion and not state.get('route_verified'):
+            if file_in_notion and not private_archive_only() and not state.get('route_verified'):
                 if state.get('route_retry_after', 0) > clock():
                     raise Conflict('Notion routing is still settling; retry shortly')
                 save(route_retry_after=clock() + 60)
@@ -1755,8 +1836,9 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                     # timeout before the provider's 24-hour idempotency window expires.
                     if clock() >= state['email_started_at'] + 24 * 60 * 60 - 60:
                         raise ProviderPending('Resend recap requires reconciliation before retry')
-                    message = recap_message(recipients, title, payload['summary'], notes_url, providers.message_id(meeting_id))
-                    email = resend.send(meeting_id, recipients, message)
+                    message = recap_message(recap_recipients, title, payload['summary'], notes_url,
+                                            providers.message_id(meeting_id), blind_copy_owner=blind_copy_owner)
+                    email = resend.send(meeting_id, recap_recipients, message)
                 else:
                     existing = providers.find_email(meeting_id, since=state['email_started_at'])
                     fence()
@@ -1769,7 +1851,8 @@ def deliver(payload, owner, store, providers, calendar_factory, clock, deadline=
                                 raise Conflict('Gmail draft result remains uncertain; retry to reconcile the original draft')
                             save(email_retry_after=clock() + 60, email_create_uncertain=True)
                             attempted.add('email_retry_after')
-                            message = recap_message(recipients, title, payload['summary'], notes_url, providers.message_id(meeting_id))
+                            message = recap_message(recap_recipients, title, payload['summary'], notes_url,
+                                            providers.message_id(meeting_id), blind_copy_owner=blind_copy_owner)
                             try:
                                 draft_id = providers.create_draft(meeting_id, message)
                             except ProviderRejected:

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const GOOGLE_ORIGIN = 'https://www.googleapis.com';
 const API_ROOT = `${GOOGLE_ORIGIN}/calendar/v3`;
 const HORIZON_MS = 7 * 24 * 60 * 60 * 1000;
@@ -6,6 +8,9 @@ const MAX_PAGES = 20;
 const MAX_CALENDARS = 250;
 const MAX_EVENTS = 5_000;
 const MAX_TEXT = 100_000;
+const CLOUD_FAILURE_CATEGORIES = new Set(['lobby_denied', 'lobby_timeout', 'auth', 'capture_interrupted', 'startup']);
+const DESKTOP_STOP_REASONS = new Set(['user_stopped', 'source_lost', 'call_ended', 'scheduled_end', 'permission_revoked', 'capture_failed', 'unknown']);
+const RECOVERY_NOTICE_MS = 3 * 60 * 1000;
 const READ_ROLES = new Set(['reader', 'writer', 'writerWithoutPrivateAccess', 'owner']);
 
 class CalendarError extends Error {
@@ -46,6 +51,21 @@ export function meetingRoomIdentity(link) {
   if (link.platform === 'google_meet') return url.hostname + path.replace(/^\/meet\//, '/');
   if (link.platform === 'zoom') return url.hostname + path.replace(/^\/wc\/([0-9]+)\/join$/, '/j/$1');
   return url.hostname + path;
+}
+
+export function exactFeedMeeting(event,snapshot) {
+  if(!/^[a-f0-9]{64}$/.test(event?.id??'')||!validText(event.calendar_id,1024)||!validText(event.start,128)
+    ||!/^[a-f0-9]{64}$/.test(event.room_key??'')) return null;
+  const start=Date.parse(event.start),end=Date.parse(event.end);
+  if(!Number.isFinite(start)||!Number.isFinite(end)) return null;
+  const matches=snapshot.meetings.filter(meeting=>{
+    if(meeting.calendar?.calendar_id!==event.calendar_id||Date.parse(meeting.start)!==start) return false;
+    const parsed=parseMeetingURL(meeting.joinURL);if(!parsed) return false;
+    const url=new URL(parsed.url),room=url.hostname+url.pathname.replace(/\/$/,'');
+    return createHash('sha256').update(`${event.id}\0${room}`).digest('hex')===event.room_key;
+  });
+  return matches.length===1&&(Date.parse(matches[0].end)===end
+    ||((event.cloud_owns_entry===true||event.capture_provider==='cloud')&&end===Date.parse(matches[0].end)+5*60_000))?matches[0]:null;
 }
 
 // Owner-bound policy is deliberately refreshed independently of cached Google data.
@@ -97,6 +117,9 @@ export async function routeGoogleMeetings({ auth, snapshot, routingURL, fetch: f
       || !Array.isArray(body.cloud_providers) || body.cloud_providers.length > 20
       || body.cloud_providers.some(provider => !validText(provider, 100)))) throw unavailable();
     const owned = new Set();
+    const recoveryFailures = [];
+    const resumeCandidates = [];
+    const terminalOutcomes = [];
     const pastedRoom = pastedLink && meetingRoomIdentity(pastedLink);
     let pastedLinkAllowed = !legacy || (body.desktop_claims !== true
       && body.events.every(event => event && (event.capture_provider === undefined || event.capture_provider === 'desktop')));
@@ -105,14 +128,66 @@ export async function routeGoogleMeetings({ auth, snapshot, routingURL, fetch: f
       const key = routingKey(event?.join_url, event?.start);
       if (!key) throw unavailable();
       owned.add(key);
+      const failedAt = typeof event.failed_at === 'string'
+        && /(?:Z|[+-]\d{2}:\d{2})$/i.test(event.failed_at) ? Date.parse(event.failed_at) : NaN;
+      const matches = validText(event.calendar_id, 1024)
+        ? snapshot.meetings.filter(item => routingKey(item.joinURL, item.start) === key
+          && item.calendar?.calendar_id === event.calendar_id)
+        : [];
+      const meeting = matches.length === 1 ? matches[0] : null;
+      if (/^[a-f0-9]{64}$/.test(event.id ?? '') && event.status === 'failed' && CLOUD_FAILURE_CATEGORIES.has(event.failure_category)
+        && Number.isFinite(failedAt) && failedAt <= now.getTime() + 60_000
+        && now.getTime() - failedAt <= RECOVERY_NOTICE_MS && meeting && Date.parse(meeting.end) > now.getTime()) {
+        recoveryFailures.push({ eventID:event.id, meetingID: meeting.id, candidate: meeting, meeting: { id: meeting.id, title: meeting.title,
+          start: meeting.start, end: meeting.end, platform: meeting.platform },
+          failureCategory: event.failure_category, failedAt: new Date(failedAt).toISOString() });
+      }
+      if(event.status==='failed'&&['lobby_denied','lobby_timeout'].includes(event.failure_category)
+        &&Number.isFinite(failedAt)&&failedAt<=now.getTime()+60_000&&meeting&&Date.parse(meeting.start)<=now.getTime()
+        &&Date.parse(meeting.end)>now.getTime()&&event.continuation_status!=='begun') {
+        const exact=exactFeedMeeting(event,snapshot);
+        if(exact?.id===meeting.id) resumeCandidates.push({eventID:event.id,meetingID:meeting.id,candidate:meeting,
+          failureCategory:event.failure_category,failedAt:new Date(failedAt).toISOString()});
+      }
       if (pastedRoom && meetingRoomIdentity(parseMeetingURL(event.join_url)) === pastedRoom) {
         const start = Date.parse(event.start), end = Date.parse(event.end);
         if (!Number.isFinite(end) || end <= start || (start <= now.getTime() && now.getTime() < end))
           pastedLinkAllowed = false;
       }
     }
+    for (const event of legacy ? [] : body.events) {
+      if(event?.capture_provider==='desktop'&&['completed','failed'].includes(event.status)) {
+        const key=routingKey(event.join_url,event.start);
+        if(key) owned.add(key);
+      }
+      if(event?.status==='completed'&&event.capture_provider==='desktop'
+        &&!['call_ended','scheduled_end'].includes(event.stop_reason)&&event.continuation_status!=='begun'
+        &&Date.parse(event.start)<=now.getTime()&&Date.parse(event.end)>now.getTime()) {
+        const meeting=exactFeedMeeting(event,snapshot);
+        if(meeting) resumeCandidates.push({eventID:event.id,meetingID:meeting.id,candidate:meeting,stopReason:event.stop_reason??'unknown'});
+      }
+      if (!event || !['completed', 'failed'].includes(event.status)) continue;
+      const key = routingKey(event.join_url, event.start);
+      const matches = key && validText(event.calendar_id, 1024)
+        ? snapshot.meetings.filter(item => routingKey(item.joinURL, item.start) === key
+          && item.calendar?.calendar_id === event.calendar_id)
+        : [];
+      const meeting = matches?.length === 1 ? matches[0] : null;
+      const continuationReason=event.continuation_status==='released'&&DESKTOP_STOP_REASONS.has(event.continuation_stop_reason)
+        ? event.continuation_stop_reason : null;
+      const stopReason=DESKTOP_STOP_REASONS.has(event.stop_reason)?event.stop_reason:continuationReason;
+      if (meeting && Date.parse(meeting.end) > now.getTime() && stopReason)
+        terminalOutcomes.push({ meetingID: meeting.id, status: event.status, stopReason });
+    }
     return { ...snapshot, meetings: snapshot.meetings.filter(meeting => !owned.has(routingKey(meeting.joinURL, meeting.start))),
-      routingUnavailable: false, ...(pastedRoom ? { pastedLinkAllowed } : {}) };
+      routingUnavailable: false, recoveryFailures, resumeCandidates, terminalOutcomes,
+      desktopEvents:(legacy?[]:body.events).filter(event=>event&&typeof event==='object').map(({id,calendar_id,status,capture_provider,start,end,stop_reason,room_key,
+        desktop_entry_required,desktop_local_first,desktop_entry_claimed,cloud_owns_entry})=>({
+        id,calendar_id,status,capture_provider,start,end,...(typeof stop_reason==='string'?{stop_reason}:{}),
+        ...(typeof room_key==='string'?{room_key}:{}),...(desktop_entry_required===true?{desktop_entry_required:true}:{}),
+        ...(desktop_local_first===true?{desktop_local_first:true}:{}),...(desktop_entry_claimed===true?{desktop_entry_claimed:true}:{}),
+        ...(cloud_owns_entry===true?{cloud_owns_entry:true}:{})})),
+      ...(pastedRoom ? { pastedLinkAllowed } : {}) };
   } catch {
     guard();
     return { ...snapshot, meetings: snapshot.meetings.filter(meeting => !['google_meet', 'teams'].includes(parseMeetingURL(meeting.joinURL)?.platform)),

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { parseMeetingURL, normalizeGoogleEvent, discoverGoogleMeetings, routeGoogleMeetings } from '../src/google-calendar.mjs';
 
 const ownerEmail = 'owner@northwind.example';
@@ -160,6 +161,39 @@ test('fresh cloud policy excludes exact occurrence across query/calendar copies,
     assert.equal(requests[0].options.method, 'GET');
     assert.ok(requests[0].options.signal instanceof AbortSignal);
   }
+});
+
+test('only fresh owner-matched cloud failures create a local recovery prompt and terminal desktop stop reason', async () => {
+  const at=new Date('2026-11-07T12:01:00Z');
+  const cloudEventID='a'.repeat(64),cloudRoomKey=createHash('sha256').update(`${cloudEventID}\0teams.microsoft.com/meet/123`).digest('hex');
+  const body={...cloudBody(),cloud_events:[{id:cloudEventID,calendar_id:'primary',join_url:teamsURL,start:'2026-11-07T12:00:00Z',end:'2026-11-07T12:35:00Z',
+    status:'failed',failure_category:'lobby_denied',failed_at:'2026-11-07T12:00:30Z',room_key:cloudRoomKey,capture_provider:'cloud',cloud_owns_entry:true}],
+    events:[{calendar_id:'primary',join_url:teamsURL,start:'2026-11-07T12:00:00Z',status:'failed',stop_reason:'permission_revoked'}]};
+  const snapshot=localRoutingSnapshot();
+  snapshot.meetings=snapshot.meetings.map(item=>item.id==='cloud-copy'?{...item,title:'Design review',end:'2026-11-07T12:30:00Z',platform:'teams',
+    calendar:{calendar_id:'primary',event_id:'local-event'}}:item);
+  const result=await routeGoogleMeetings({routingURL,auth:routingAuth(),snapshot,now:at,
+    fetch:async()=>jsonResponse(body)});
+  assert.deepEqual(result.recoveryFailures,[{eventID:'a'.repeat(64),meetingID:'cloud-copy',candidate:snapshot.meetings.find(item=>item.id==='cloud-copy'),
+    meeting:{id:'cloud-copy',title:'Design review',start:'2026-11-07T12:00:00Z',
+    end:'2026-11-07T12:30:00Z',platform:'teams'},failureCategory:'lobby_denied',failedAt:'2026-11-07T12:00:30.000Z'}]);
+  assert.equal(result.resumeCandidates.length,1,'Cloud ownership expiry may extend the feed end by five minutes; the calendar end remains authoritative.');
+  assert.deepEqual(result.terminalOutcomes,[{meetingID:'cloud-copy',status:'failed',stopReason:'permission_revoked'}]);
+  const stale=await routeGoogleMeetings({routingURL,auth:routingAuth(),snapshot,now:at,
+    fetch:async()=>jsonResponse({...body,cloud_events:body.cloud_events.map(event=>({...event,failed_at:'2026-11-07T11:40:00Z'}))})});
+  assert.deepEqual(stale.recoveryFailures,[]);
+});
+
+test('completed ordinary desktop capture is excluded from automatic join but remains eligible for an exact local resume',async()=>{
+  const serviceEventID='d'.repeat(64),snapshot=localRoutingSnapshot();
+  snapshot.meetings=snapshot.meetings.map(item=>item.id==='cloud-copy'?{...item,end:'2026-11-07T12:30:00Z',calendar:{calendar_id:'primary',event_id:'google-native-id'}}:item);
+  const roomKey=createHash('sha256').update(`${serviceEventID}\0teams.microsoft.com/meet/123`).digest('hex');
+  const result=await routeGoogleMeetings({routingURL,auth:routingAuth(),snapshot,now:new Date('2026-11-07T12:01:00Z'),
+    fetch:async()=>jsonResponse({cloud_providers:['teams'],cloud_events:[],events:[{id:serviceEventID,calendar_id:'primary',
+      join_url:teamsURL,start:'2026-11-07T12:00:00Z',end:'2026-11-07T12:30:00Z',status:'completed',capture_provider:'desktop',
+      stop_reason:'user_stopped',room_key:roomKey}]})});
+  assert.equal(result.meetings.some(item=>item.id==='cloud-copy'),false,'A saved local occurrence cannot auto-join again.');
+  assert.equal(result.resumeCandidates[0].eventID,serviceEventID);
 });
 
 test('legacy policy retains Teams; missing, malformed, redirect and unavailable policy suppress Meet and Teams only', async () => {

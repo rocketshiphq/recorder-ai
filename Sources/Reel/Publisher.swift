@@ -13,6 +13,7 @@ final class Publisher {
     private var uploads: [String: Task<Void, Never>] = [:]
     private var transcriptions: [String: Task<Void, Never>] = [:]
     private var deliveries: [String: Task<Void, Never>] = [:]
+    private var attendeeCopies: [String: Task<Void, Never>] = [:]
     private var deleting = Set<String>()
     private var accessUpdates = Set<String>()
     private var titleUpdates: [String: Task<Void, Never>] = [:]
@@ -138,6 +139,7 @@ final class Publisher {
         for r in model.recordings where r.isMeeting {
             transcriptions[r.id]?.cancel()
             deliveries[r.id]?.cancel()
+            attendeeCopies[r.id]?.cancel()
         }
     }
 
@@ -177,6 +179,15 @@ final class Publisher {
         }
     }
 
+    func prepareForMeetingContinuation(_ id: String) async -> Bool {
+        guard !deleting.contains(id), deliveries[id] == nil, attendeeCopies[id] == nil else { return false }
+        if let transcription = transcriptions[id] {
+            transcription.cancel()
+            await transcription.value
+        }
+        return !deleting.contains(id) && deliveries[id] == nil && attendeeCopies[id] == nil
+    }
+
     func transcribe(_ recording: Recording) -> Task<Void, Never> {
         if deleting.contains(recording.id) { return Task {} }
         if let t = transcriptions[recording.id] { return t }
@@ -190,7 +201,8 @@ final class Publisher {
             var transcript: Transcript?
             do {
                 let out: TranscriptionService.Output
-                if let meeting = r.meeting, !r.usesOnDeviceMeetingTranscription {
+                let localSpeech = r.usesOnDeviceMeetingTranscription || r.meeting?.localSpeechForCalendarRecap == true
+                if let meeting = r.meeting, !localSpeech {
                     out = try await CloudMeetingSpeech.transcribe(video: self.library.videoURL(for: r), meeting: meeting,
                                                                   title: r.title, localeIdentifier: self.model.settings.transcriptionLocaleIdentifier)
                 } else {
@@ -204,10 +216,13 @@ final class Publisher {
                 r = current
                 var t = Transcript(id: r.shareID, title: r.title, language: out.locale, engine: out.engine,
                                    createdAt: Date(), durationSeconds: r.durationSeconds, segments: segments)
-                if r.isMeeting && !r.usesOnDeviceMeetingTranscription { t.timingGranularity = "chunk" }
+                if r.isMeeting && !localSpeech { t.timingGranularity = "chunk" }
                 try self.writeTranscript(t, for: r)
                 r.transcriptStatus = segments.isEmpty ? .none : .ready
-                if segments.isEmpty, !r.usesOnDeviceMeetingTranscription, r.meeting?.deliveryStatus != nil { r.meeting?.deliveryStatus = .noSpeech }
+                if segments.isEmpty, !r.usesOnDeviceMeetingTranscription, r.meeting?.deliveryStatus != nil,
+                   r.meeting?.deliveryReceipt == nil, r.meeting?.deliveryEnvelope == nil {
+                    r.meeting?.deliveryStatus = .noSpeech
+                }
                 if r.isMeeting { r.summary = nil; r.summaryEngine = nil; r.meeting?.summaryReviewPassed = nil }
                 transcript = t
                 Log.speech.info("Transcript: \(segments.count) segments via \(out.engine, privacy: .public)")
@@ -252,6 +267,9 @@ final class Publisher {
             transcribe(r)
         }
         guard let owner = model.account?.userID else { return }
+        for r in model.recordings where r.meeting?.attendeeCopy != nil {
+            deliverAttendeeCopy(r, owner: owner)
+        }
         for r in model.recordings where r.canResumeMeetingProcessing(owner: owner) {
             guard transcriptions[r.id] == nil, deliveries[r.id] == nil, !deleting.contains(r.id) else { continue }
             if r.transcriptStatus == .ready {
@@ -262,6 +280,34 @@ final class Publisher {
                 model.update(next)
                 transcribe(next)
             }
+        }
+    }
+
+    func deliverAttendeeCopy(_ recording: Recording, owner: String) {
+        let id = recording.id
+        guard attendeeCopies[id] == nil, !deleting.contains(id), model.account?.userID == owner,
+              recording.meeting?.ownerUserID == owner, recording.discardRequested != true,
+              recording.meeting?.resumeTake == nil, recording.captureState == .complete || recording.captureState == .recovered,
+              var copy = recording.meeting?.attendeeCopy, let retryAt = copy.retryAt, retryAt <= Date() else { return }
+        let generation = model.accountGeneration
+        attendeeCopies[id] = Task { @MainActor in
+            defer { self.attendeeCopies[id] = nil }
+            @MainActor func current() -> Bool {
+                guard !Task.isCancelled, !self.deleting.contains(id), self.model.accountGeneration == generation,
+                      self.model.account?.userID == owner, let saved = self.model.recording(id: id) else { return false }
+                return saved.meeting?.ownerUserID == owner && saved.meeting?.attendeeCopy?.calendar == copy.calendar &&
+                    saved.meeting?.resumeTake == nil && saved.discardRequested != true &&
+                    (saved.captureState == .complete || saved.captureState == .recovered)
+            }
+            do {
+                copy = try await MeetingAttendeeCopyService.send(recording, file: self.library.videoURL(for: recording), stillCurrent: current)
+            } catch {
+                if copy.deliveredCount == nil { copy.status = .failed }
+                copy.retryAt = Date().addingTimeInterval(300)
+            }
+            guard current(), var saved = self.model.recording(id: id) else { return }
+            saved.meeting?.attendeeCopy = copy
+            self.model.update(saved)
         }
     }
 
@@ -313,7 +359,7 @@ final class Publisher {
                 latest.meeting?.deliveryStatus = .confirmed; latest.meeting?.deliveryError = nil
                 latest.meeting?.deliveryRetryAt = nil
                 self.model.update(latest)
-                Toast.show("Notes verified in Notion; recap delivered to \(receipt.recipients.count) internal invitees.")
+                Toast.show("Notes verified in Notion. Summary email sent.")
             } catch {
                 guard current(), var latest = self.model.recording(id: id) else { return }
                 if error is MeetingSummaryReviewError {
@@ -858,6 +904,8 @@ final class Publisher {
         defer { deleting.remove(recording.id) }
         transcriptions[recording.id]?.cancel()
         deliveries[recording.id]?.cancel()
+        let attendeeCopy = attendeeCopies[recording.id]
+        attendeeCopy?.cancel()
         let upload = uploads[recording.id]
         let live = liveFinish[recording.id]
         upload?.cancel()
@@ -865,6 +913,7 @@ final class Publisher {
         await cancelLiveStart(for: recording.id)
         _ = await live?.value
         _ = await upload?.value
+        _ = await attendeeCopy?.value
         await titleUpdates[recording.id]?.value
         liveFinish[recording.id] = nil
         let r = model.recording(id: recording.id) ?? recording

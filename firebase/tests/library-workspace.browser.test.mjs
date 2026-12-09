@@ -28,20 +28,20 @@ const server = createServer(async (req, res) => {
   path = path.replace(/^\/reel\/assets\//, '/');
   if (path === '/organization.json') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ allowedEmailDomain:'cedar.example', bucket:'example.test', authDomain:'example.test', projectID:'example-test', apiKey:'test', viewerPath:'v', firestoreDatabase:'reel', viewerBase:'https://example.test', webBase:'https://example.test', speechServiceURL:'https://speech.example.test', deliveryServiceURL:'https://delivery.example.test', meetingServiceURL:'https://meetings.example.test', notesBaseURL:'https://example.test/library' }));
+    return res.end(JSON.stringify({ allowedEmailDomain:'northwind.example', bucket:'example.test', authDomain:'example.test', projectID:'example-test', apiKey:'test', viewerPath:'v', firestoreDatabase:'reel', viewerBase:'https://example.test', webBase:'https://example.test', speechServiceURL:'https://speech.example.test', deliveryServiceURL:'https://delivery.example.test', meetingServiceURL:'https://meetings.example.test', notesBaseURL:'https://example.test/library' }));
   }
   try { const body = await readFile(join(web, path)); res.writeHead(200, { 'Content-Type': types[extname(path)] || 'application/octet-stream' }); res.end(body); }
   catch { res.writeHead(404); res.end(); }
 });
 
-test('Mission Control calendar stays in the workspace and clears on sign out', async () => {
+test('Library calendar stays in the workspace and clears on sign out', async () => {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const browser = await chromium.launch({ headless:true, executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
   try {
     const page = await browser.newPage();
     await page.route('**/reel/firebase.js*', route => route.fulfill({ contentType:'text/javascript', body:`
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false, googleAccountLabel='a work account';
-      const user={uid:'owner',email:'owner@cedar.example',emailVerified:true,getIdToken:async()=> 'token'};
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; const am={signOut:async()=>{auth.currentUser=null; window.reelAuth(null,null)}, signInWithPopup:async()=>{}};
       export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{window.reelAuth=cb;cb(user,user)};
       export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()}); export const googleSignInProvider=()=>({});
@@ -110,7 +110,7 @@ test('Mission Control calendar stays in the workspace and clears on sign out', a
     await sync.click();
     await page.waitForTimeout(100);
     assert.equal(syncRequests, 1);
-    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.1.zip');
+    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.4.zip');
     await page.locator('#sign-out').click();
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
     assert.match(await page.locator('#status').textContent(), /Sign in/);
@@ -150,7 +150,7 @@ test('a host with one address per product keeps each page on its own address', a
     const page = await browser.newPage();
     await page.route('**/reel/firebase.js*', route => route.fulfill({ contentType:'text/javascript', body:`
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false, googleAccountLabel='a work account';
-      const user={uid:'owner',email:'owner@cedar.example',emailVerified:true,getIdToken:async()=> 'token'};
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; const am={signOut:async()=>{auth.currentUser=null; window.reelAuth(null,null)}, signInWithPopup:async()=>{}};
       export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{window.reelAuth=cb;cb(user,user)};
       export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()}); export const googleSignInProvider=()=>({});
@@ -210,13 +210,13 @@ test('workspace loads against the existing team Hosting auth modules', async () 
   try {
     const page = await browser.newPage();
     await page.route('**/reel/assets/organization.js*', route => route.fulfill({contentType:'text/javascript',body:`
-      export const organization={allowedEmailDomain:'cedar.example',webBase:'https://example.test',viewerBase:'https://example.test',viewerPath:'v',meetingServiceURL:'https://meetings.example.test',deliveryServiceURL:'https://delivery.example.test'};
+      export const organization={allowedEmailDomain:'northwind.example',webBase:'https://example.test',viewerBase:'https://example.test',viewerPath:'v',meetingServiceURL:'https://meetings.example.test',deliveryServiceURL:'https://delivery.example.test'};
       export const organizationStorageKey=key=>'legacy:'+key;
     `}));
     await page.route('**/reel/firebase.js*', route => route.fulfill({contentType:'text/javascript',body:`
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false;
-      export const isOrganizationEmail=e=>e.endsWith('@cedar.example');
-      const user={uid:'owner',email:'owner@cedar.example',emailVerified:true,getIdToken:async()=> 'token'};
+      export const isOrganizationEmail=e=>e.endsWith('@northwind.example');
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; const am={onAuthStateChanged:(_a,cb)=>{window.changeAccount=u=>{auth.currentUser=u;cb(u)};cb(user)}};
       export const loadAuth=async()=>({auth,am}); export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()});
     `}));
@@ -228,11 +228,11 @@ test('workspace loads against the existing team Hosting auth modules', async () 
     await page.route('https://delivery.example.test/**', route => route.fulfill({json:{meetings:[],next_cursor:null}}));
     await page.goto(`http://127.0.0.1:${server.address().port}/reel/notetaker#calendar`);
     await page.locator('#meeting-calendar-panel .mc-card').waitFor();
-    assert.equal(await page.locator('#account').textContent(), 'owner@cedar.example');
+    assert.equal(await page.locator('#account').textContent(), 'owner@northwind.example');
     await page.evaluate(() => window.changeAccount({uid:'other',email:'other@example.com',emailVerified:true}));
     assert.equal(await page.locator('#account').textContent(), '');
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
-    await page.evaluate(() => window.changeAccount({uid:'unverified',email:'owner@cedar.example',emailVerified:false}));
+    await page.evaluate(() => window.changeAccount({uid:'unverified',email:'owner@northwind.example',emailVerified:false}));
     assert.equal(await page.locator('#account').textContent(), '');
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
@@ -245,7 +245,7 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     const page = await browser.newPage();
     await page.route('**/reel/firebase.js*', route => route.fulfill({ contentType:'text/javascript', body:`
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false, googleAccountLabel='a work account';
-      const user={uid:'owner',email:'owner@cedar.example',emailVerified:true,getIdToken:async()=> 'token'};
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; let observe;
       const am={signOut:async()=>{auth.currentUser=null; observe(null,null)}, signInWithPopup:async()=>{}};
       export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{observe=cb;cb(user,user)};
@@ -257,25 +257,50 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     `}));
     const soon = new Date(Date.now() + 5 * 60000), later = new Date(Date.now() + 35 * 60000);
     const eventId = 'e'.repeat(64);
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }));
+    const liveMeeting = { start: new Date(Date.now() - 60000).toISOString(), end: later.toISOString(), attendees: [] };
+    const recoveryFixtures = [
+      { ...liveMeeting, id: 'a'.repeat(64), title: 'Interrupted desktop', status: 'completed', capture_provider: 'desktop', stop_reason: 'source_lost' },
+      { ...liveMeeting, id: 'b'.repeat(64), title: 'Denied room', status: 'failed', failure_category: 'lobby_denied' },
+      { ...liveMeeting, id: 'c'.repeat(64), title: 'Waiting room', status: 'awaiting_admission' },
+    ];
     const joins = [];
     await page.route('https://meetings.example.test/**', route => {
       const url = new URL(route.request().url());
       if (url.pathname === `/calendar/meetings/${eventId}/join`) { joins.push(route.request().headers().authorization); return route.fulfill({json:{url:'https://meet.example.test/abc'}}); }
-      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['ana@cedar.example'],response:'tentative'}],
+      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures],
         events:[],config:{enabled:true,calendar_ids:['primary']},capabilities:{calendar:true}}});
     });
-    const note = {id:'reel_'+'a'.repeat(64),title:'Observatory weekly',started_at:'2026-11-25T10:00:00Z',attendees:['ana@cedar.example'],summary:'Outcome\nBudgets hold.',duration_seconds:1800};
+    const note = {id:'reel_'+'a'.repeat(64),title:'Peak weekly',started_at:'2026-11-25T10:00:00Z',attendees:['avery@northwind.example'],summary:'Outcome\nBudgets hold.',duration_seconds:1800};
     const asked = [];
     await page.route('https://delivery.example.test/**', route => {
       const url = new URL(route.request().url());
-      if (url.pathname === '/delivery/ask') { asked.push(route.request().postDataJSON()); return route.fulfill({json:{answer:'Budgets hold for December.\n- Revisit in January',citations:[{id:note.id,title:'Observatory weekly',started_at:note.started_at}]}}); }
+      if (url.pathname === '/delivery/ask') { asked.push(route.request().postDataJSON()); return route.fulfill({json:{answer:'Budgets hold for December.\n- Revisit in January',citations:[{id:note.id,title:'Peak weekly',started_at:note.started_at}]}}); }
       if (url.pathname === '/delivery/search') return route.fulfill({json:{results:[]}});
       if (url.pathname === '/delivery/folders') return route.fulfill({json:{folders:[]}});
       return route.fulfill({json:{meetings:[note],next_cursor:null}});
     });
     await page.context().route('https://meet.example.test/**', route => route.fulfill({contentType:'text/html', body:'<title>meeting</title>'}));
     await page.goto(`http://127.0.0.1:${server.address().port}/reel/notetaker#meetings`);
-    const join = page.getByRole('button', { name: 'Join' });
+    const resume = page.getByRole('link',{name:'Resume notes'});
+    await resume.waitFor();
+    assert.equal(await resume.getAttribute('href'), 'reel-notetaker://resume-meeting?id=' + 'a'.repeat(64));
+    await page.getByText('Lost the meeting source', {exact:true}).waitFor();
+    const windowsActions = await page.evaluate(async () => {
+      const {recoveryAction} = await import('/meeting-calendar.js');
+      const now = Date.now();
+      const entry = {id:'a'.repeat(64), capture_provider:'desktop', status:'completed',
+                     start:new Date(now-60000).toISOString(), end:new Date(now+60000).toISOString()};
+      return ['google_meet', 'teams', 'zoom', undefined].map(meeting_platform =>
+        recoveryAction({...entry, meeting_platform}, {mac:false, windows:true}, now));
+    });
+    const resumeOnPC = {label:'Resume notes on this PC',url:'reel-notetaker://resume-meeting?id=' + 'a'.repeat(64)};
+    assert.deepEqual(windowsActions,[resumeOnPC,resumeOnPC,null,null]);
+    assert.equal(await page.getByRole('link',{name:'Take notes on this Mac'}).getAttribute('href'), 'reel-notetaker://record-open-call?id=' + 'b'.repeat(64));
+    await page.getByText('Notetaker AI was denied entry',{exact:true}).waitFor();
+    await page.getByText('Waiting for host',{exact:true}).waitFor();
+    await page.getByRole('button', {name:/Show .* more/}).click();
+    const join = page.locator('.nt-upcoming').filter({hasText:'Client sync'}).getByRole('button', { name: 'Join' });
     await join.waitFor();
     assert.equal(await page.locator('.nt-maybe').first().textContent(), 'Maybe');
     const [tab] = await Promise.all([page.context().waitForEvent('page'), join.click()]);
@@ -315,7 +340,7 @@ test('Notetaker creates an AI connection key once and shows how to add it', asyn
     const page = await browser.newPage();
     await page.route('**/reel/firebase.js*', route => route.fulfill({ contentType:'text/javascript', body:`
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false, googleAccountLabel='a work account';
-      const user={uid:'owner',email:'owner@cedar.example',emailVerified:true,getIdToken:async()=> 'token'};
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; const am={signOut:async()=>{}, signInWithPopup:async()=>{}};
       export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{cb(user,user)};
       export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()}); export const googleSignInProvider=()=>({});
