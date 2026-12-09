@@ -9,7 +9,7 @@ import pytest
 
 from app import create_app
 from test_app import FakeStore
-from calendar_runtime import BotDispatcher as RealBotDispatcher
+from calendar_runtime import NOTES_LOCATION, BotDispatcher as RealBotDispatcher
 
 
 def available_calendars():
@@ -1277,7 +1277,7 @@ def test_shared_capture_follower_sees_status_without_leader_private_receipts(set
     response = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"})
     public = response.json["events"][0]
     assert public["status"] == "recording" and public["notion_status"] == "delivered"
-    assert public["detail"] == "Meeting is being recorded for this invitation. Notes appear in the meeting library."
+    assert public["detail"] == f"Meeting is being recorded for this invitation. Notes appear in {NOTES_LOCATION}."
     assert all(field not in public for field in ["notion_url", "video_available", "transcript_available", "shared_claim", "execution_id"])
     path = "/calendar/meetings/" + events[owners[1]]
     assert client.get(path + "/artifacts/video", headers={"Authorization": "Bearer firebase"}).status_code == 400
@@ -1439,7 +1439,7 @@ def test_shared_capture_claim_committed_before_timeout_still_launches_once(setup
     ("completed", "no_speech", "no_speech", "No meeting speech was captured for this invitation."),
     ("completed", "review_required", "review_required", "Meeting notes for this invitation require review."),
     ("completed", "transcript_too_long", "transcript_too_long", "Meeting transcript for this invitation exceeds the summary limit."),
-    ("completed", "delivered", "delivered", "Meeting notes for this invitation are available in the meeting library."),
+    ("completed", "delivered", "delivered", f"Meeting notes for this invitation are available in {NOTES_LOCATION}."),
 ])
 def test_shared_capture_follower_detail_matches_capture_and_notes_state(setup, monkeypatch, status, processing, notion, detail):
     owners, _, select, dispatch, _ = shared_calendar(setup, monkeypatch)
@@ -2058,3 +2058,11 @@ def test_saved_desktop_recording_can_finish_after_calendar_end(setup, monkeypatc
     assert report("completed").status_code == 200
     assert report("recording").status_code == 400
     assert report("failed").status_code != 200
+
+
+def test_notes_location_defaults_by_edition_and_follows_the_deployment_setting(monkeypatch):
+    import calendar_runtime
+    monkeypatch.delenv("REEL_NOTES_LOCATION_NAME", raising=False)
+    assert calendar_runtime.notes_location() == NOTES_LOCATION
+    monkeypatch.setenv("REEL_NOTES_LOCATION_NAME", "Team Notes")
+    assert calendar_runtime.notes_location() == "Team Notes"

@@ -54,9 +54,12 @@ CLOUD_FAILURE_CODES = {
 OVERRUN_ALLOWANCE = timedelta(hours=2)
 
 
+NOTES_LOCATION = "the meeting library"
+
+
 def notes_location():
     """Where people find meeting notes, as named in invitation status messages."""
-    return os.getenv("REEL_NOTES_LOCATION_NAME", "").strip() or "the meeting library"
+    return os.getenv("REEL_NOTES_LOCATION_NAME", "").strip() or NOTES_LOCATION
 
 
 def digest(value):
