@@ -110,6 +110,18 @@ public struct FirestoreRequests: Sendable {
         return request("\(documentsBase)/users/\(uid)/recordings/\(shareID)", method: "DELETE")
     }
 
+    public func getActiveShareRoom(_ shareID: String) -> URLRequest {
+        request("\(documentsBase)/protectedShareRooms/\(shareID)", method: "GET")
+    }
+
+    public func setActiveShareRoom(_ shareID: String, room: String, ownerUID: String, updateTime: String?) -> URLRequest {
+        let condition = updateTime.map {
+            "currentDocument.updateTime=" + ShareLinks.encodedObjectName($0)
+        } ?? "currentDocument.exists=false"
+        return request("\(documentsBase)/protectedShareRooms/\(shareID)?\(condition)", method: "PATCH",
+                       body: Self.body(["room": .string(room), "ownerUid": .string(ownerUID)]))
+    }
+
     public func getRoom(_ room: String) -> URLRequest { request("\(documentsBase)/videos/\(room)", method: "GET") }
 
     public func list(_ room: String, collection: String, pageToken: String? = nil) -> URLRequest {

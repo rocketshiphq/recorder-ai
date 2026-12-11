@@ -72,6 +72,7 @@ class MediaRecoveryTests(unittest.TestCase):
         self.assertTrue(command[-1].endswith('/system-audio.wav'))
         self.assertNotIn('x11grab', command)
         self.assertFalse(any(value.endswith('.mp4') for value in command))
+        self.assertIn('-thread_queue_size', command)
         self.assertEqual(command.count('-i'), 1)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg and ffprobe')
@@ -80,6 +81,13 @@ class MediaRecoveryTests(unittest.TestCase):
             audio = Path(directory) / 'system-audio.wav'
             command = worker.recording_command(Path(directory), input_format='lavfi',
                                                input_name='sine=frequency=440:sample_rate=48000')
+            # Keep the synthetic source at real-time speed. Without this input
+            # option FFmpeg writes over 100 MB in 1.5 seconds on a fast machine.
+            command.insert(command.index('-i'), '-re')
+            # The deployed Ubuntu FFmpeg accepts this input option. Homebrew
+            # FFmpeg 9.1 moved it to the muxer, and lavfi needs no input queue.
+            queue_index = command.index('-thread_queue_size')
+            del command[queue_index:queue_index + 2]
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 time.sleep(1.5)

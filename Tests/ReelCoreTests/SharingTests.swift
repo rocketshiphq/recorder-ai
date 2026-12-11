@@ -37,6 +37,28 @@ final class SharingTests: XCTestCase {
         XCTAssertFalse(AccessKey.isValidKey(String(key.dropLast())))
     }
 
+    func testNativeProtectedTransitionKeepsItsPreviousAccessAfterReload() throws {
+        var recording = Recording(shareID: id, title: "Synthetic clip", createdAt: Date(timeIntervalSince1970: 0),
+                                  durationSeconds: 2, width: 640, height: 480, mode: .area, folderName: "fixture")
+        recording.previousShareAccess = .init(location: .keyed(key), passwordSalt: String(repeating: "1", count: 32))
+        recording.access = .init(location: .keyed(String(repeating: "b", count: 32)), passwordSalt: String(repeating: "2", count: 32))
+        let restored = try ReelJSON.decoder.decode(Recording.self, from: ReelJSON.encoder.encode(recording))
+        XCTAssertEqual(restored.previousShareAccess, recording.previousShareAccess)
+        XCTAssertEqual(restored.access, recording.access)
+    }
+
+    func testNativeProtectedRoomWriteUsesCompareAndSwap() throws {
+        let requests = FirestoreRequests(config: testOrganization, idToken: "fixture-token")
+        let updatedAt = "2026-12-11T19:00:00.123456Z"
+        let request = requests.setActiveShareRoom(id, room: "\(id)-\(key)", ownerUID: "fixture-owner", updateTime: updatedAt)
+        let url = try XCTUnwrap(request.url)
+        let params = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        XCTAssertEqual(url.path.split(separator: "/").suffix(2), ["protectedShareRooms", Substring(id)])
+        XCTAssertEqual(params, [URLQueryItem(name: "currentDocument.updateTime", value: updatedAt)])
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-token")
+        XCTAssertEqual(request.httpMethod, "PATCH")
+    }
+
     // MARK: Locations and files
 
     func testLocations() {

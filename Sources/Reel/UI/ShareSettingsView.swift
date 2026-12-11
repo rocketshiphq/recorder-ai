@@ -26,7 +26,7 @@ struct ShareSettingsView: View {
                 if protect {
                     SecureField(r.access.isProtected ? "New password (leave empty to keep the current one)" : "Password", text: $password)
                         .textFieldStyle(.roundedBorder)
-                    Text("Viewers need the password to watch, read the transcript or see comments. \(ReelProduct.current.displayName) never stores it; if you forget it, set a new one.")
+                    Text("Use at least \(AccessKey.minimumPasswordLength) characters for a new password. Viewers need the password to watch, read the transcript or see comments. \(ReelProduct.current.displayName) never stores it; if you forget it, set a new one.")
                         .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
                 VStack(alignment: .leading, spacing: 6) {
@@ -64,8 +64,8 @@ struct ShareSettingsView: View {
     }
 
     private func isValid(_ r: Recording) -> Bool {
-        if protect && !r.access.isProtected { return password.count >= AccessKey.minimumPasswordLength }
-        if protect && !password.isEmpty { return password.count >= AccessKey.minimumPasswordLength }
+        if protect && !r.access.isProtected { return password.unicodeScalars.count >= AccessKey.minimumPasswordLength }
+        if protect && !password.isEmpty { return password.unicodeScalars.count >= AccessKey.minimumPasswordLength }
         return true
     }
 

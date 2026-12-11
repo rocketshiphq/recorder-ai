@@ -156,6 +156,8 @@ public struct Recording: Codable, Equatable, Identifiable, Sendable {
     public internal(set) var discardRequested: Bool?
     public var playback = PlaybackState()
     public var access = ShareAccess()
+    /// A locally saved predecessor lets a failed protected-room switch retry the same target.
+    public var previousShareAccess: ShareAccess?
     public var trim: TrimRange?
     /// A trimmed copy (`trimmed.mp4`) matching `trim` has been uploaded for downloads.
     public var trimmedUploaded = false
@@ -210,7 +212,7 @@ public struct Recording: Codable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, shareID, recordingNonce, title, createdAt, durationSeconds, width, height, mode, folderName, upload, transcriptStatus, hasThumbnail
-        case titleIsCustom, captureState, discardRequested, playback, access, trim, trimmedUploaded, summary, chapters, summaryEngine, viewCount, meeting
+        case titleIsCustom, captureState, discardRequested, playback, access, previousShareAccess, trim, trimmedUploaded, summary, chapters, summaryEngine, viewCount, meeting
     }
 
     public init(from decoder: Decoder) throws {
@@ -233,6 +235,7 @@ public struct Recording: Codable, Equatable, Identifiable, Sendable {
         discardRequested = try c.decodeIfPresent(Bool.self, forKey: .discardRequested)
         playback = (try? c.decode(PlaybackState.self, forKey: .playback)) ?? PlaybackState()
         access = (try? c.decode(ShareAccess.self, forKey: .access)) ?? ShareAccess()
+        previousShareAccess = try c.decodeIfPresent(ShareAccess.self, forKey: .previousShareAccess)
         trim = try? c.decode(TrimRange.self, forKey: .trim)
         trimmedUploaded = (try? c.decode(Bool.self, forKey: .trimmedUploaded)) ?? false
         summary = try? c.decode(String.self, forKey: .summary)

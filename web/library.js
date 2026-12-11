@@ -275,7 +275,8 @@ function playRecording(r, trigger) {
   activeRecording = r.id; activeTrigger = trigger;
   el("player-title").textContent = r.title;
   el("player-open").href = shareURL(r.id);
-  const url = new URL(`/v/${r.id}`, EMU ? location.origin : organization.webBase);
+  const playerBase = organization.protectedShareUnlock === true ? organization.viewerBase : organization.webBase;
+  const url = new URL(`/v/${r.id}`, EMU ? location.origin : playerBase);
   url.searchParams.set("embed", "1"); url.searchParams.set("autoplay", "1");
   if (EMU) url.searchParams.set("emulator", "1");
   playerOrigin = url.origin;
@@ -426,7 +427,10 @@ function render() {
       const isCurrent = () => validUser(currentUser) && currentUser.uid === uid && generation === accountNumber && auth.currentUser?.uid === uid;
       if (!isCurrent()) return;
       editSharedTitle({ title: r.title, askPassword: true, save: async (title, password) => {
-        const room = await resolveTitleRoom(r.id, password, CLOUD_CONFIG);
+        const room = await resolveTitleRoom(r.id, password, CLOUD_CONFIG, () => {
+          if (!isCurrent()) throw new Error("Your account changed. Reopen Rename shared title to try again.");
+          return auth.currentUser.getIdToken();
+        });
         if (!isCurrent()) throw new Error("Your account changed. Reopen Rename shared title to try again.");
         await saveSharedTitle({ fs, db, id: r.id, room, uid, title, isCurrent });
         organizationMessage = "Shared title saved. The original recording’s title stays on its device."; organizationStatus();

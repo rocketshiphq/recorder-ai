@@ -8,7 +8,8 @@ import * as C from "../../web/reel/core.js";
 
 const publisherURL = new URL("../../web/reel/publisher.js", import.meta.url);
 const storeStub = `
-export async function getRow() { return {}; }
+export async function getRow() { return globalThis.protectedRoomTestRow ?? {}; }
+export async function updateRow(_id, extra) { if (globalThis.protectedRoomTestRow) Object.assign(globalThis.protectedRoomTestRow, extra); }
 export async function getFile(_id, file) { return new Blob([file.startsWith("transcript") ? "{}" : "video"]); }
 `;
 let source = await readFile(publisherURL, "utf8");
@@ -26,7 +27,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function fixture() {
+function fixture({ gateway = false } = {}) {
   const oldKey = "a".repeat(32), oldExpiry = new Date("2030-01-01T00:00:00Z");
   let current = C.newRecording({ id: "local", createdAt: new Date(), upload: "uploaded" });
   current.captureState = "complete"; current.transcriptStatus = "ready"; current.playback.mp4 = true;
@@ -39,7 +40,10 @@ function fixture() {
   let sessionCalls = 0, oldUploadPaused = false;
   const account = { uid: "owner", email: "owner@northwind.example" };
   const publisher = new Publisher({
-    library: { get: () => structuredClone(current), update: async (r) => { current = structuredClone(r); }, setProgress() {} },
+    library: { get: () => structuredClone(current), update: async (r, extra) => {
+      current = structuredClone(r);
+      if (gateway && extra) Object.assign(globalThis.protectedRoomTestRow, structuredClone(extra));
+    }, setProgress() {} }, cfg: { ...C.CLOUD, protectedShareUnlock: gateway },
     auth: { session: async () => {
       if (++sessionCalls === 1) { sessionEntered.resolve(); await sessionContinue.promise; }
       return account;
@@ -56,7 +60,7 @@ function fixture() {
     objects.set(location(key, file), { expiresAt: options?.expiresAt });
   }
   publisher.storage = () => ({
-    upload, uploadLarge: upload,
+    session: account, upload, uploadLarge: upload,
     setExpiry: async (expiresAt, _shareID, file, key) => {
       if (objects.has(location(key, file))) objects.set(location(key, file), { expiresAt });
     },
@@ -79,6 +83,48 @@ async function overlap(f, password, expiry) {
   f.oldUploadContinue.resolve();
   await Promise.all([access, refresh]);
 }
+
+test("staged browser publication retries the same target room after activation fails", async t => {
+  globalThis.protectedRoomTestRow = {};
+  t.after(() => { delete globalThis.protectedRoomTestRow; });
+  const f = fixture({ gateway: true });
+  const original = C.recordingRoom(f.current()), calls = [];
+  let failed = false;
+  const storage = f.publisher.storage();
+  f.publisher.storage = () => ({
+    ...storage,
+    setExpiry: async (...args) => { calls.push(["expire media", args[3]]); await storage.setExpiry(...args); },
+    upload: async (...args) => { calls.push(["metadata", args[3].key]); await storage.upload(...args); },
+  });
+  f.publisher.firestore = () => ({
+    ensureRoom: async () => {},
+    setExpiry: async room => { calls.push(["expire room", room]); },
+    activateShareRoom: async (_id, target, previous) => {
+      calls.push(["activate", target, previous]);
+      if (!failed) { failed = true; throw Error("Concurrent active room update"); }
+    },
+    migrate: async (previous, target) => { calls.push(["migrate", previous, target]); },
+  });
+  f.publisher.publish = async () => f.publisher.library.update({ ...f.current(), upload: "uploaded" });
+  f.sessionContinue.resolve();
+  await assert.rejects(f.publisher.updateAccess(f.current(), { set: "synthetic recording password" }, null), /Concurrent/);
+  const target = globalThis.protectedRoomTestRow.protectedRoomTransition.target;
+  assert.equal(globalThis.protectedRoomTestRow.protectedRoomTransition.previous, original);
+  assert.ok(calls.findIndex(call => call[0] === "expire room") < calls.findIndex(call => call[0] === "activate"));
+  assert.equal(calls.some(call => call[0] === "metadata"), false);
+  await f.publisher.updateAccess(f.current(), { keep: true }, null);
+  assert.deepEqual(calls.filter(call => call[0] === "activate"), [["activate", target, original], ["activate", target, original]]);
+  assert.ok(calls.findIndex(call => call[0] === "metadata") > calls.findLastIndex(call => call[0] === "activate"));
+  assert.equal(globalThis.protectedRoomTestRow.protectedRoomTransition, null);
+});
+
+test("creating a protected link rejects short passwords before writing", async () => {
+  const f = fixture();
+  for (const password of ["a".repeat(11), "🔒".repeat(11)]) {
+    await assert.rejects(f.publisher.updateAccess(f.current(), { set: password }, null), /at least 12 characters/);
+  }
+  assert.equal(f.writes.length, 0);
+});
 
 test("transcript refresh cannot reuse an old-location upload during password removal", async () => {
   const f = fixture();

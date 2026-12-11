@@ -14,6 +14,33 @@ struct FirestoreClient {
         ownerUID = cloud.userID
     }
 
+    init(config: CloudConfig, idToken: String, ownerUID: String) {
+        requests = FirestoreRequests(config: config, idToken: idToken)
+        self.ownerUID = ownerUID
+    }
+
+    func activateShareRoom(_ shareID: String, room: String, previousRoom: String?) async throws {
+        let (data, code) = try await send(requests.getActiveShareRoom(shareID))
+        var updateTime: String?
+        if (200..<300).contains(code) {
+            guard let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CloudError.message("Couldn't read the current recording access.")
+            }
+            let current = FirestoreRequests.fields(of: doc)["room"]
+            if current == .string(room) { return }
+            guard let previousRoom, current == .string(previousRoom), let recorded = doc["updateTime"] as? String else {
+                throw CloudError.message("Sharing changed on another device. Reload before retrying.")
+            }
+            updateTime = recorded
+        } else if code != 404 || (previousRoom != nil && previousRoom != shareID) {
+            throw CloudError.message("Couldn't verify the current recording access.")
+        }
+        let (_, updated) = try await send(requests.setActiveShareRoom(shareID, room: room, ownerUID: ownerUID, updateTime: updateTime))
+        guard (200..<300).contains(updated) else {
+            throw CloudError.message("Couldn't activate recording access. Retry from the recording list.")
+        }
+    }
+
     /// Creates the room if missing; otherwise updates its expiry.
     func ensureRoom(_ room: String, createdAt: Date, expiresAt: Date?, views: Int = 0, recordingNonce: String?) async throws {
         let (data, code) = try await send(requests.createRoom(room, ownerUID: ownerUID, createdAt: createdAt, views: views, expiresAt: expiresAt, recordingNonce: recordingNonce))

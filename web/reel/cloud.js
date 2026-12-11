@@ -52,12 +52,13 @@ export class StorageClient {
       try {
         const req = (await this.requests()).multipartUpload(shareID, file, data, { key, options });
         await check(await send(req), file);
-        return;
+        break;
       } catch (e) {
         if (e.permanent || attempt >= attempts) throw e;
         await sleep(Math.min(8000, 500 * 2 ** attempt));
       }
     }
+    await this.finalizeAccess(shareID, file, key, options.expiresAt);
   }
 
   /** Large object (video.mp4, trimmed.mp4): resumable upload in 8 MiB chunks with progress. */
@@ -86,17 +87,52 @@ export class StorageClient {
       }
       onProgress(b / Math.max(total, 1));
     }
+    await this.finalizeAccess(shareID, file, key, options.expiresAt);
+  }
+
+  async finalizeAccess(shareID, file, key, expiresAt) {
+    if (this.cfg.protectedShareUnlock === true && (key || expiresAt)) {
+      const update = expiresAt ? { required: true, expiresAt: C.expiryString(expiresAt) } : { required: true };
+      await this.updateAccess(shareID, file, key, update);
+    }
+  }
+
+  async updateAccess(shareID, file, key, update = {}) {
+    this.session.assertCurrent?.();
+    const result = await send({
+      url: (this.cfg.protectedShareServiceURL ?? this.cfg.meetingServiceURL) + "/protected-share/owner-access",
+      method: "POST",
+      headers: { Authorization: "Bearer " + await this.session.getIdToken(), "Content-Type": "application/json" },
+      body: JSON.stringify({ id: shareID, key, file, nonce: this.recordingNonce, ...update }),
+    }, { timeout: 10000 });
+    if (result.status !== 204) throw new CloudError(`Couldn't secure ${file} (HTTP ${result.status})`);
   }
 
   /** Whether an object exists (as the owner, so expired objects are found too). */
   async exists(shareID, file, key = null) {
     const res = await send((await this.requests()).getMetadata(shareID, file, key), { timeout: 30000 });
+    if (res.status === 403 && key && this.cfg.protectedShareUnlock === true) {
+      const probe = await send({
+        url: (this.cfg.protectedShareServiceURL ?? this.cfg.meetingServiceURL) + "/protected-share/owner-object",
+        method: "POST",
+        headers: { Authorization: "Bearer " + await this.session.getIdToken(), "Content-Type": "application/json" },
+        body: JSON.stringify({ id: shareID, key, file, nonce: this.recordingNonce }),
+      }, { timeout: 10000 });
+      if (probe.ok) {
+        const observed = (await probe.json()).exists;
+        if (typeof observed === "boolean") return observed;
+      }
+    }
     if (res.status === 404) return false;
     if (res.ok) return true;
     throw new CloudError(`Couldn't check ${file} (HTTP ${res.status})`);
   }
 
   async setExpiry(expiresAt, shareID, file, key = null) {
+    if (this.cfg.protectedShareUnlock === true) {
+      await this.updateAccess(shareID, file, key, { expiresAt: expiresAt == null ? null : C.expiryString(expiresAt) });
+      return;
+    }
     if (!(await this.exists(shareID, file, key))) return;
     const res = await send((await this.requests()).updateMetadata(shareID, file, expiresAt, key), { timeout: 30000 });
     if (res.status === 404) return;
@@ -121,6 +157,31 @@ export class FirestoreClient {
     return { url: `${rq.documentsBase}/users/${encodeURIComponent(this.session.uid)}/recordings/${shareID}`,
       method, headers: { Authorization: `Bearer ${await this.session.getIdToken()}`, "Content-Type": "application/json" },
       body: fields ? JSON.stringify({ fields }) : undefined };
+  }
+  async activateShareRoom(shareID, room, previousRoom = null) {
+    if (!C.isValidShareID(shareID) || !new RegExp(`^${shareID}(-[a-f0-9]{32})?$`).test(room)) {
+      throw new CloudError("Invalid protected recording room");
+    }
+    const requests = await this.requests();
+    const url = `${requests.documentsBase}/protectedShareRooms/${shareID}`;
+    const headers = { Authorization: `Bearer ${await this.session.getIdToken()}`, "Content-Type": "application/json" };
+    const current = await this.call({ url, method: "GET", headers });
+    let precondition;
+    if (current.res.ok) {
+      const currentRoom = C.documentFields(current.json).room;
+      if (currentRoom === room) return;
+      if (currentRoom !== previousRoom || !current.json?.updateTime) {
+        throw new CloudError("Sharing changed on another device. Reload before retrying.");
+      }
+      precondition = "currentDocument.updateTime=" + encodeURIComponent(current.json.updateTime);
+    } else if (current.res.status === 404 && (previousRoom === null || previousRoom === shareID)) {
+      precondition = "currentDocument.exists=false";
+    } else {
+      throw new CloudError("Couldn't verify the current recording access.");
+    }
+    const body = JSON.stringify({ fields: { room: C.FV.string(room), ownerUid: C.FV.string(this.session.uid) } });
+    const updated = await this.call({ url: url + "?" + precondition, method: "PATCH", headers, body });
+    if (!updated.res.ok) throw new CloudError("Couldn't activate recording access. Retry from the recording list.");
   }
   async ownsRoom(roomID) {
     const { res, json } = await this.call((await this.requests()).getRoom(roomID));

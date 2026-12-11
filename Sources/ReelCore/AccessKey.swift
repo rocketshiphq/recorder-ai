@@ -37,7 +37,7 @@ public enum AccessKey {
     }
 
     /// Minimum password length enforced by the app (the rules can't see passwords).
-    public static let minimumPasswordLength = 4
+    public static let minimumPasswordLength = 12
 
     public static func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
 

@@ -192,7 +192,7 @@ export function shareIDFrom(input) {
 
 // ---------------------------------------------------------------- AccessKey (PBKDF2)
 
-export const ACCESS = Object.freeze({ iterations: 210000, keyBytes: 16, saltBytes: 16, minimumPasswordLength: 4 });
+export const ACCESS = Object.freeze({ iterations: 210000, keyBytes: 16, saltBytes: 16, minimumPasswordLength: 12 });
 
 export function hex(bytes) { return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(""); }
 export function bytesFromHex(s) {
@@ -460,6 +460,7 @@ export class StorageRequests {
   customMetadata({ expiresAt = null } = {}) {
     const m = { ownerUid: this.ownerUID };
     if (this.recordingNonce) m.recordingNonce = this.recordingNonce;
+    if (this.cfg.protectedShareUnlock === true) m.reelShareProtocol = "1:" + crypto.randomUUID().replaceAll("-", "");
     if (expiresAt) m.expiresAt = expiryString(expiresAt);
     return m;
   }

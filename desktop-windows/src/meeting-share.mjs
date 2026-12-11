@@ -14,7 +14,8 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
     && typeof store?.saveShareState === 'function' && org, 'Meeting sharing is unavailable.');
   const cfg = { ...C.CLOUD, projectID: org.projectID, bucket: org.bucket, apiKey: org.apiKey,
     viewerBase: org.viewerBase, viewerPath: org.viewerPath, allowedEmailDomain: org.allowedEmailDomain,
-    firestoreDatabase: org.firestoreDatabase, ...cloudOverrides };
+    firestoreDatabase: org.firestoreDatabase, protectedShareUnlock: org.protectedShareUnlock,
+    meetingServiceURL: org.meetingServiceURL, protectedShareServiceURL: org.protectedShareServiceURL, ...cloudOverrides };
 
   function current(ownerUserID) {
     check(typeof ownerUserID === 'string' && ownerUserID && auth.getProfile()?.userID === ownerUserID,
@@ -34,7 +35,7 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
         check(typeof password === 'string' && password.length <= 1024, 'Invalid recording password.');
         let key = null, passwordSalt = null;
         if (password) {
-          check(password.length >= MIN_PASSWORD_LENGTH,
+          check([...password].length >= MIN_PASSWORD_LENGTH,
             `Use at least ${MIN_PASSWORD_LENGTH} characters for the recording password.`);
           passwordSalt = C.newSalt();
           key = await C.deriveKey(password, passwordSalt);
@@ -101,6 +102,10 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
       current(ownerUserID);
       const uploadOptions = { key: access.key, options: { expiresAt } };
       if (access.key) {
+        if (org.protectedShareUnlock === true) {
+          await firestore.activateShareRoom(bound.shareID, C.recordingRoom(remote));
+          current(ownerUserID);
+        }
         await storage.upload(bound.shareID, C.File.meta,
           C.encodeJSON(C.lockedStub(bound.shareID, access.passwordSalt, expiresAt, 'processing')),
           { key: null, options: { expiresAt } });
@@ -169,7 +174,7 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
       let key = from.key, passwordSalt = from.passwordSalt;
       if (removePassword) { key = null; passwordSalt = null; }
       else if (password) {
-        check(password.length >= MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters for the recording password.`);
+        check([...password].length >= MIN_PASSWORD_LENGTH, `Use at least ${MIN_PASSWORD_LENGTH} characters for the recording password.`);
         passwordSalt = C.newSalt(); key = await C.deriveKey(password, passwordSalt);
         check(C.isValidKey(key), "Couldn't derive a key from that password.");
       }
@@ -253,6 +258,10 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
         // new locked stub, so it never claims protection before the revocation completes.
         await setLocationExpiry(from.key,priorExpiry,oldFiles);current(ownerUserID);
         await firestore.setExpiry(oldRoom,priorExpiry);current(ownerUserID);
+        if (org.protectedShareUnlock === true) {
+          await firestore.ensureRoom(newRoom,date,expiresAt,0,bound.recordingNonce);current(ownerUserID);
+          await firestore.activateShareRoom(bound.shareID,newRoom,oldRoom);current(ownerUserID);
+        }
         await writeProtected();
         await firestore.migrate(oldRoom,newRoom,date,expiresAt,bound.recordingNonce);current(ownerUserID);
         await storage.delete(bound.shareID,oldFiles.filter(file=>from.key||file!==C.File.meta),from.key);current(ownerUserID);
@@ -263,6 +272,9 @@ export function createMeetingShare({ auth, store, org, cfg: cloudOverrides = {},
         await firestore.setExpiry(oldRoom,priorExpiry);current(ownerUserID);
         await writeOpenStaged();
         await firestore.migrate(oldRoom,newRoom,date,expiresAt,bound.recordingNonce);current(ownerUserID);
+        if (org.protectedShareUnlock === true) {
+          await firestore.activateShareRoom(bound.shareID,newRoom,oldRoom);current(ownerUserID);
+        }
         await setLocationExpiry(null,expiresAt,files);current(ownerUserID);
         await storage.setExpiry(expiresAt,bound.shareID,C.File.meta,null);current(ownerUserID);
         await storage.delete(bound.shareID,oldFiles.filter(file=>from.key||file!==C.File.meta),from.key);current(ownerUserID);

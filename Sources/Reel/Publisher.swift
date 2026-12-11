@@ -667,8 +667,32 @@ final class Publisher {
         }
     }
 
+    private func prepareProtectedRoom(_ r: Recording, client: StorageClient) async throws {
+        guard client.requests.config.protectedShareUnlock == true, r.location.isKeyed || r.previousShareAccess != nil else { return }
+        guard case .firebase(let token) = client.requests.auth else {
+            throw CloudError.message("Sign in as the publishing account to update sharing.")
+        }
+        let firestore = FirestoreClient(config: client.requests.config, idToken: token, ownerUID: client.requests.ownerUID)
+        try await firestore.ensureRoom(r.room, createdAt: r.createdAt, expiresAt: r.access.expiresAt,
+                                       views: r.viewCount ?? 0, recordingNonce: r.recordingNonce)
+        var previousRoom: String?
+        if let previous = r.previousShareAccess {
+            let ended = Date(timeIntervalSince1970: 0)
+            let files = remoteFiles(r, at: previous.location).filter { previous.location.isKeyed || $0 != .meta }
+            let shareID = r.shareID, nonce = r.recordingNonce
+            try await StorageClient.concurrently(files, width: 8) { file in
+                try await client.setExpiry(ended, shareID: shareID, file: file, location: previous.location, recordingNonce: nonce)
+            }
+            let room = previous.location.room(shareID: shareID)
+            try await firestore.setExpiry(room, expiresAt: ended)
+            previousRoom = room
+        }
+        try await firestore.activateShareRoom(r.shareID, room: r.room, previousRoom: previousRoom)
+    }
+
     /// meta.json at the recording's location, plus the locked stub for protected recordings.
     func uploadMeta(_ r: Recording, status: String, client: StorageClient, owner: String?) async throws {
+        try await prepareProtectedRoom(r, client: client)
         let opts = StorageRequests.ObjectOptions(expiresAt: r.access.expiresAt, recordingNonce: r.recordingNonce)
         let meta = (try? ReelJSON.encoder.encode(RemoteMeta(recording: r, status: status, ownerName: owner, app: Self.appVersion))) ?? Data()
         try await client.upload(data: meta, shareID: r.shareID, file: .meta, location: r.location, options: opts)
@@ -753,20 +777,25 @@ final class Publisher {
             throw CloudError.message("Wait for this recording to finish saving and try again.")
         }
         defer { accessUpdates.remove(id) }
-        let oldAccess = r.access
+        let staged = CloudConfig.default.protectedShareUnlock == true
+        let predecessor = staged ? r.previousShareAccess : nil
+        let oldAccess = predecessor ?? r.access
         var newAccess = r.access
-        newAccess.expiresAt = expiresAt
-        switch password {
-        case .keep: break
-        case .remove: newAccess.location = .open; newAccess.passwordSalt = nil
-        case .set(let pw):
-            guard pw.count >= AccessKey.minimumPasswordLength else { throw CloudError.message("Use at least \(AccessKey.minimumPasswordLength) characters.") }
-            let salt = AccessKey.newSalt()
-            guard let key = AccessKey.derive(password: pw, saltHex: salt) else { throw CloudError.message("Couldn't derive a key from that password.") }
-            newAccess.location = .keyed(key)
-            newAccess.passwordSalt = salt
+        if predecessor == nil {
+            newAccess.expiresAt = expiresAt
+            switch password {
+            case .keep: break
+            case .remove: newAccess.location = .open; newAccess.passwordSalt = nil
+            case .set(let pw):
+                guard pw.unicodeScalars.count >= AccessKey.minimumPasswordLength else { throw CloudError.message("Use at least \(AccessKey.minimumPasswordLength) characters.") }
+                let salt = AccessKey.newSalt()
+                guard let key = AccessKey.derive(password: pw, saltHex: salt) else { throw CloudError.message("Couldn't derive a key from that password.") }
+                newAccess.location = .keyed(key)
+                newAccess.passwordSalt = salt
+            }
         }
-        guard r.upload.mayHaveRemote else {
+        let expiresAt = newAccess.expiresAt
+        guard predecessor != nil || r.upload.mayHaveRemote else {
             r.access = newAccess
             model.update(r)
             return
@@ -792,13 +821,15 @@ final class Publisher {
             return
         }
         // Move to the new location: everything is re-uploaded there from the local files.
-        let oldRoom = r.room
+        let oldRoom = oldAccess.location.room(shareID: r.shareID)
         let oldFiles = remoteFiles(r, at: oldAccess.location)
         r.access = newAccess
+        if staged { r.previousShareAccess = oldAccess }
         r.playback = PlaybackState()
         r.trimmedUploaded = false
         r.upload = .pending
-        model.update(r)
+        if staged { try model.saveRecording(r) }
+        else { model.update(r) }
         if newAccess.location.isKeyed {
             // Hide the old open copy first: the stub replaces the open meta.json right away.
             try await uploadMeta(r, status: "processing", client: client, owner: owner(cloud))
@@ -809,12 +840,20 @@ final class Publisher {
         }
         // Remove the old copy (keeping the open meta.json, which now is the stub or the new meta).
         let stale = oldFiles.filter { !(oldAccess.location == .open && $0 == .meta) }
-        try await client.delete(shareID: r.shareID, files: stale, location: oldAccess.location)
+        try await client.delete(shareID: r.shareID, files: stale, location: oldAccess.location, recordingNonce: r.recordingNonce)
         if oldAccess.location == .open {
             // The segments were deleted with the old copy; forget their upload progress.
             try? FileManager.default.removeItem(at: segmentsDirectory(r).appendingPathComponent(SegmentUploader.progressFile))
         }
-        try? await FirestoreClient(cloud: cloud).migrate(from: oldRoom, to: after.room, createdAt: r.createdAt, expiresAt: expiresAt, recordingNonce: after.recordingNonce)
+        let firestore = FirestoreClient(cloud: cloud)
+        if staged {
+            try await firestore.migrate(from: oldRoom, to: after.room, createdAt: r.createdAt, expiresAt: expiresAt, recordingNonce: after.recordingNonce)
+            var completed = after
+            completed.previousShareAccess = nil
+            try model.saveRecording(completed)
+        } else {
+            try? await firestore.migrate(from: oldRoom, to: after.room, createdAt: r.createdAt, expiresAt: expiresAt, recordingNonce: after.recordingNonce)
+        }
     }
 
     /// Every object a recording may have at `location` (segments only exist for open ones).
@@ -922,7 +961,7 @@ final class Publisher {
                 let cloud = try await CloudAuth.shared.validSession()
                 try self.requirePublisher(r, cloud: cloud)
                 let client = StorageClient(session: cloud)
-                if r.location.isKeyed { try await client.delete(shareID: r.shareID, files: remoteFiles(r, at: r.location), location: r.location) }
+                if r.location.isKeyed { try await client.delete(shareID: r.shareID, files: remoteFiles(r, at: r.location), location: r.location, recordingNonce: r.recordingNonce) }
                 try await client.delete(shareID: r.shareID, files: remoteFiles(r, at: .open), location: .open)
                 try await FirestoreClient(cloud: cloud).deleteLibraryEntry(r.shareID)
                 try? await FirestoreClient(cloud: cloud).deleteRoom(r.room)

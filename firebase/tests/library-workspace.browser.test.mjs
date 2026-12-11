@@ -416,3 +416,173 @@ test('a just-copied link waits for its first metadata and respects the password 
     }
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 });
+
+test('the configured viewer honors gateway throttling without a direct fallback', async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const page = await browser.newPage();
+    const host = `http://127.0.0.1:${server.address().port}`;
+    const organization = await (await page.request.get(host + '/organization.json')).json();
+    await page.route('**/organization.json', route => route.fulfill({ json: { ...organization, protectedShareUnlock: true } }));
+
+    const id = 'b'.repeat(32);
+    let directKeyedReads = 0;
+    await page.route(/meta\.json\?alt=media/, route => {
+      if (decodeURIComponent(route.request().url()).includes('/k/')) directKeyedReads++;
+      return route.fulfill({ json: { id, locked: true, kdf: { salt: '1'.repeat(32), iterations: 1000 } } });
+    });
+    let requests = 0;
+    let gatewayStatus = 429;
+    let restoreStatus = 404;
+    const available = { mediaGateway: true, grant: 'test-grant', grantExpiresAt: Date.now() + 900000,
+      metadata: { id, room: id + '-' + 'd'.repeat(32), title: 'Synthetic protected video', status: 'ready', playback: { mp4: true }, download: 'video.mp4' } };
+    await page.route('https://meetings.example.test/protected-share/media/' + id + '/renew', route =>
+      route.fulfill({ status: restoreStatus, json: restoreStatus === 200 ? available : {} }));
+    await page.route('https://meetings.example.test/protected-share/unlock', route => {
+      const request = route.request();
+      assert.equal(request.method(), 'POST');
+      const body = request.postDataJSON();
+      assert.equal(body.id, id);
+      assert.equal(body.password, 'synthetic-passphrase');
+      assert.equal('key' in body, false);
+      requests++;
+      return gatewayStatus !== 200
+        ? route.fulfill({ status: gatewayStatus, json: { error: 'Password check unavailable' } })
+        : route.fulfill({ json: available });
+    });
+    await page.goto(host + '/v/' + id);
+    await page.locator('#gate-password').fill('synthetic-passphrase');
+    await page.locator('#gate-submit').click();
+    await page.getByText('Too many password attempts. Try again in a few minutes.').waitFor();
+    assert.equal(directKeyedReads, 0);
+    assert.equal(await page.locator('#player').isVisible(), false);
+
+    gatewayStatus = 200;
+    await page.locator('#gate-submit').click();
+    await page.getByRole('heading', { name: 'Synthetic protected video' }).waitFor();
+    restoreStatus = 403;
+    await page.reload();
+    await page.getByText("Couldn't check the password. Check your connection and try again.").waitFor();
+    restoreStatus = 200;
+    await page.reload();
+    await page.getByRole('heading', { name: 'Synthetic protected video' }).waitFor();
+    const media = 'https://meetings.example.test/protected-share/media/' + id + '/video.mp4';
+    assert.equal(await page.locator('#player').getAttribute('src'), media);
+    assert.equal(await page.locator('#download').getAttribute('href'), media + '?download=1');
+    assert.equal(await page.locator('#player').getAttribute('crossorigin'), 'use-credentials');
+    assert.equal(requests, 2);
+    assert.equal(directKeyedReads, 0);
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('protected conversations retain the signed-in Google UID and use a separate guest read session', async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const page = await browser.newPage();
+    const host = `http://127.0.0.1:${server.address().port}`;
+    const organization = await (await page.request.get(host + '/organization.json')).json();
+    await page.route('**/organization.json', route => route.fulfill({ json: { ...organization, protectedShareUnlock: true } }));
+    await page.route('**/reel/firebase.js*', route => route.fulfill({ contentType: 'text/javascript', body: `
+      export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false,
+        FIREBASE_CONFIG={projectId:'example-test'}, BUCKET='example.test', STORAGE_ORIGIN='https://storage.example.test';
+      export const googleSignInProvider=()=>({});
+      export function observeReelAccount(_api,auth,callback) {
+        window.googleAuthName=auth.app.name;
+        queueMicrotask(()=>callback({uid:'google-uid',displayName:'Signed-in reader',getIdToken:async()=> 'google-token'}));
+        return ()=>{};
+      }
+    ` }));
+    await page.route('https://sdk.example.test/firebase-app.js', route => route.fulfill({ contentType: 'text/javascript', body: `
+      export const initializeApp=(_cfg,name='primary')=>({name});
+      export const deleteApp=async()=>{};
+    ` }));
+    await page.route('https://sdk.example.test/firebase-auth.js', route => route.fulfill({ contentType: 'text/javascript', body: `
+      export const inMemoryPersistence={};
+      export const initializeAuth=app=>({app});
+      export const getAuth=app=>({app});
+      export async function signInWithCustomToken(auth, token) { window.guestSession={name:auth.app.name,token}; }
+    ` }));
+    await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({ contentType: 'text/javascript', body: `
+      export const getFirestore=app=>({app});
+      export const doc=(db,...path)=>({db,path});
+      export const collection=(db,...path)=>({db,path});
+      export const query=ref=>ref;
+      export const orderBy=()=>null;
+      export const onSnapshot=()=>()=>{};
+      export const getDoc=async()=>({exists:()=>false});
+      export const serverTimestamp=()=>0;
+      export async function addDoc(ref,data) { window.savedComment={db:ref.db.app.name,path:ref.path,uid:data.uid,text:data.text}; }
+    ` }));
+    const id = 'b'.repeat(32);
+    const room = id + '-' + 'c'.repeat(32);
+    await page.route(/meta\.json\?alt=media/, route => route.fulfill({ json: { id, locked:true } }));
+    const gateway = 'https://meetings.example.test/protected-share';
+    await page.route(gateway + '/media/' + id + '/renew', route => route.fulfill({ status:404 }));
+    await page.route(gateway + '/unlock', route => route.fulfill({ json:{ mediaGateway:true, grant:'guest-token',
+      grantExpiresAt:Date.now() + 900000, metadata:{ id, room, status:'ready', title:'Synthetic protected video', playback:{ mp4:true } },
+    } }));
+    let authorized = 0;
+    await page.route(gateway + '/media/' + id + '/authorize', route => {
+      assert.equal(route.request().headers().authorization, 'Bearer google-token');
+      authorized++;
+      return route.fulfill({ status: 204 });
+    });
+
+    await page.goto(host + '/v/' + id);
+    await page.locator('#gate-password').fill('synthetic-passphrase');
+    await page.locator('#gate-submit').click();
+    await page.locator('#tab-comments').click();
+    await page.getByText('Commenting as Signed-in reader').waitFor();
+    await page.locator('#comment-text').fill('Synthetic verified comment');
+    await page.locator('#comment-submit').click();
+    await page.waitForFunction(() => window.savedComment);
+    const result = await page.evaluate(() => ({ guest: window.guestSession, primary: window.googleAuthName, comment: window.savedComment }));
+    assert.match(result.guest.name, /^reel-share-/);
+    assert.equal(result.guest.token, 'guest-token');
+    assert.equal(result.primary, 'primary');
+    assert.deepEqual(result.comment, { db:'primary', path:['videos', room, 'comments'], uid:'google-uid', text:'Synthetic verified comment' });
+    assert.equal(authorized, 1);
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('a protected embed offers the standalone viewer when its media cookie is blocked', async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const page = await browser.newPage();
+    const host = `http://127.0.0.1:${server.address().port}`;
+    const organization = await (await page.request.get(host + '/organization.json')).json();
+    await page.route('**/organization.json', route => route.fulfill({ json: { ...organization, protectedShareUnlock: true } }));
+    const id = 'c'.repeat(32);
+    const gateway = organization.meetingServiceURL + '/protected-share';
+    await page.route(/meta\.json\?alt=media/, route => route.fulfill({ json: { id, locked: true } }));
+    await page.route(gateway + '/media/' + id + '/renew', route => route.fulfill({ status: 404 }));
+    await page.route(gateway + '/unlock', route => route.fulfill({ json: {
+      mediaGateway: true, grant: 'test-grant', grantExpiresAt: Date.now() + 900000,
+      metadata: { id, room: id + '-' + 'd'.repeat(32), title: 'Synthetic embedded video', status: 'ready', playback: { mp4: true } },
+    } }));
+    let blocked = true;
+    await page.route(gateway + '/media/' + id + '/meta.json', route => {
+      assert.equal(route.request().method(), 'HEAD');
+      return route.fulfill({ status: blocked ? 404 : 200 });
+    });
+    await page.goto(host + '/v/' + id + '?embed=1');
+    await page.locator('#gate-password').fill('synthetic-passphrase');
+    await page.locator('#gate-submit').click();
+    const link = page.getByRole('link', { name: 'Open recording in a new tab' });
+    await link.waitFor();
+    assert.equal(await link.getAttribute('href'), organization.viewerBase + '/v/' + id);
+    assert.equal(await link.getAttribute('target'), '_blank');
+    assert.equal(await page.getByLabel('Recording link').inputValue(), organization.viewerBase + '/v/' + id);
+    assert.equal(await page.locator('#gate-password').inputValue(), '');
+    assert.equal(await page.locator('#player').isVisible(), false);
+    blocked = false;
+    await page.locator('#gate-password').fill('synthetic-passphrase');
+    await page.locator('#gate-submit').click();
+    await page.locator('#player[src]').waitFor({ state: 'attached' });
+    assert.equal(await link.isVisible(), false);
+    assert.equal(await page.locator('#player').getAttribute('src'), gateway + '/media/' + id + '/video.mp4');
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+});

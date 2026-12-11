@@ -574,11 +574,11 @@ try {
   // ---- 4. password + expiry (moves the copy to reel/v/<id>/k/<key>/)
   await page.evaluate(async (id) => {
     const r = window.__reel.library.get(id);
-    await window.__reel.publisher.updateAccess(r, { set: "hunter22" }, new Date(Date.now() + 3600e3));
+    await window.__reel.publisher.updateAccess(r, { set: "sample-sharing-passphrase" }, new Date(Date.now() + 3600e3));
   }, r.id);
   const stub = await meta(r.shareID);
   check("open meta.json is the locked stub (no title)", stub.locked === true && !stub.title && stub.kdf && stub.kdf.iterations === 210000, JSON.stringify(stub));
-  const key = await C.deriveKey("hunter22", stub.kdf.salt);
+  const key = await C.deriveKey("sample-sharing-passphrase", stub.kdf.salt);
   const km = await meta(r.shareID, key);
   check("keyed copy readable with the password-derived key", km.status === "ready" && km.locked === true && km.room === `${r.shareID}-${key}` && km.expiresAt, JSON.stringify(km).slice(0, 200));
   check("old open copy removed", (await fetchObj(r.shareID, C.File.video)).status === 404 && (await fetchObj(r.shareID, C.segmentFile(1))).status === 404);
@@ -588,7 +588,7 @@ try {
   const v2 = await ctx.newPage();
   await v2.goto(`${VIEWER}/v/${r.shareID}${Q}`);
   await until(() => v2.locator("#gate").isVisible(), 10000);
-  await v2.locator("#gate-password").fill("hunter22");
+  await v2.locator("#gate-password").fill("sample-sharing-passphrase");
   await v2.locator("#gate-submit").click();
   check("viewer unlocks with the password", await until(() => v2.evaluate(() => { const p = document.getElementById("player"); return p && !p.hidden && !!p.src; }), 20000));
   await v2.close();

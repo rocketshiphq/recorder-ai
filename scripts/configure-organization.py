@@ -91,6 +91,20 @@ def render(source, storage_fragment=None, root=ROOT):
     env = {"REEL_ORGANIZATION_DOMAIN": client["allowedEmailDomain"], "REEL_FIREBASE_PROJECT": client["projectID"],
            "REEL_MEETING_ALLOWED_DOMAIN": client["allowedEmailDomain"],
            "REEL_ALLOWED_ORIGINS": ",".join(origins), "REEL_NOTES_BASE_URL": notes}
+    protected_unlock = config.get("protectedShareUnlock", False)
+    protected_rules = config.get("protectedShareRules", False)
+    if type(protected_unlock) is not bool or type(protected_rules) is not bool:
+        raise ValueError("invalid protected-share opt-in")
+    if protected_rules and not protected_unlock:
+        raise ValueError("protectedShareRules requires the protected viewer and publisher")
+    if protected_unlock:
+        service = url(config.get("protectedShareServiceURL"), origin=True)
+        if service != client["viewerBase"] or service not in origins:
+            raise ValueError("protectedShareServiceURL must use the canonical viewer HTTPS origin in allowedOrigins")
+        client["protectedShareUnlock"] = True
+        client["protectedShareServiceURL"] = service
+        env["REEL_PROTECTED_SHARE_BUCKET"] = client["bucket"]
+        env["REEL_PROTECTED_SHARE_FIRESTORE_DATABASE"] = client["firestoreDatabase"]
     if is_public:
         env["REEL_ACCOUNT_ACCESS"] = "public"
         del env["REEL_MEETING_ALLOWED_DOMAIN"]
@@ -106,6 +120,8 @@ def render(source, storage_fragment=None, root=ROOT):
         if is_public:
             predicate = "request.auth.token.firebase.sign_in_provider == 'google.com'"
         template = template.replace("false /* __ENABLE_PERSONAL_NOTES__ */", "true" if is_public else "false")
+        if protected_rules:
+            template = template.replace("false /* __REQUIRE_SHARE_GRANT__ */", "true")
         rules[name] = template.replace(marker, predicate).replace(
             "true /* __ALLOW_LEGACY_WRITES__ */", "false" if is_public else "true")
     fragment = storage_fragment.read_text(encoding="utf-8") if storage_fragment else ""
@@ -147,6 +163,10 @@ def render(source, storage_fragment=None, root=ROOT):
         not isinstance(host, str) or not re.fullmatch(HOST, host) for host in legacy_hosts
     ):
         raise ValueError("invalid legacyViewerHosts")
+    if protected_unlock and client["webBase"] != client["viewerBase"]:
+        web_host = urlsplit(client["webBase"]).hostname
+        if web_host != urlsplit(client["viewerBase"]).hostname and web_host not in legacy_hosts:
+            legacy_hosts = [*legacy_hosts, web_host]
     if legacy_hosts and client["webBase"] != client["viewerBase"]:
         canonical_host = urlsplit(client["viewerBase"]).hostname
         if canonical_host in legacy_hosts:

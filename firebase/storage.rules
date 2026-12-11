@@ -29,7 +29,7 @@ service firebase.storage {
       return file.matches('^(video[.]mp4|trimmed[.]mp4|meta[.]json|transcript[.]json|transcript[.]txt|thumb[.]jpg|video[.]m3u8|init[.]mp4|seg[0-9]{5,6}[.]m4s)$');
     }
     function isReelOwner() {
-      return isReelUser() && resource.metadata.ownerUid == request.auth.uid;
+      return isReelUser() && resource != null && resource.metadata.ownerUid == request.auth.uid;
     }
     // Missing objects (resource == null) stay readable so a fetch returns 404,
     // not 403; objects without `expiresAt` never expire.
@@ -50,6 +50,12 @@ service firebase.storage {
       return isReelUser()
         && request.resource.size < 5 * 1024 * 1024 * 1024
         && request.resource.metadata.ownerUid == request.auth.uid
+        && (!false /* __REQUIRE_SHARE_GRANT__ */
+            || (('reelShareProtocol' in request.resource.metadata)
+                && request.resource.metadata.reelShareProtocol is string
+                && request.resource.metadata.reelShareProtocol.matches('^1:[a-f0-9]{32}$')
+                && (resource == null || !('reelShareProtocol' in resource.metadata)
+                    || request.resource.metadata.reelShareProtocol != resource.metadata.reelShareProtocol)))
         && (id.matches('^r2[0-9a-f]{38}$')
             ? matchesRecordingOwner(id, request.resource.metadata.recordingNonce)
             : true /* __ALLOW_LEGACY_WRITES__ */)
@@ -65,7 +71,7 @@ service firebase.storage {
     }
     match /reel/v/{videoId}/k/{key}/{file} {
       allow get: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file)
-        && (notExpired() || isReelOwner());
+        && ((!false /* __REQUIRE_SHARE_GRANT__ */ && notExpired()) || isReelOwner());
       allow list: if false;
       allow create: if (resource == null || isReelOwner()) && isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && validReelWrite(videoId);
       allow update: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && isReelOwner() && validReelWrite(videoId);

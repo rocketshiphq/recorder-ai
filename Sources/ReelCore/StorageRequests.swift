@@ -58,6 +58,7 @@ public struct StorageRequests: Sendable {
     func customMetadata(_ options: ObjectOptions) -> [String: String] {
         var m = ["ownerUid": ownerUID]
         m["recordingNonce"] = options.recordingNonce
+        if config.protectedShareUnlock == true { m["reelShareProtocol"] = "1:" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
         if let e = options.expiresAt { m["expiresAt"] = Self.expiryString(e) }
         return m
     }
@@ -147,6 +148,44 @@ public struct StorageRequests: Sendable {
     }
 
     /// Authenticated metadata GET (the owner can read expired objects).
+    public func protectedOwnerObjectStatus(shareID: String, file: RemoteFile, location: RemoteLocation,
+                                           recordingNonce: String?) -> URLRequest? {
+        guard config.protectedShareUnlock == true, case .firebase(let token) = auth,
+              case .keyed(let key) = location else { return nil }
+        var request = URLRequest(url: (config.protectedShareServiceURL ?? config.meetingServiceURL).appendingPathComponent("protected-share/owner-object"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "id": shareID, "key": key, "file": file.rawValue, "nonce": (recordingNonce as Any?) ?? NSNull(),
+        ])
+        return request
+    }
+
+    public func protectedOwnerObjectAccess(shareID: String, file: RemoteFile, location: RemoteLocation,
+                                           recordingNonce: String?, changeExpiry: Bool = false,
+                                           expiresAt: Date? = nil, requireObject: Bool = false) -> URLRequest? {
+        guard config.protectedShareUnlock == true, case .firebase(let token) = auth else { return nil }
+        let key: Any
+        if case .keyed(let value) = location { key = value } else {
+            guard changeExpiry else { return nil }
+            key = NSNull()
+        }
+        var body: [String: Any] = [
+            "id": shareID, "key": key, "file": file.rawValue, "nonce": (recordingNonce as Any?) ?? NSNull(),
+        ]
+        if changeExpiry { body["expiresAt"] = expiresAt.map { Self.expiryString($0) as Any } ?? NSNull() }
+        if requireObject { body["required"] = true }
+        var request = URLRequest(url: (config.protectedShareServiceURL ?? config.meetingServiceURL).appendingPathComponent("protected-share/owner-access"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     public func getMetadata(shareID: String, file: RemoteFile, location: RemoteLocation = .open) -> URLRequest {
         let path = ShareLinks.objectPath(shareID: shareID, file: file, location: location)
         var request = URLRequest(url: URL(string: "\(base)/\(ShareLinks.encodedObjectName(path))")!)

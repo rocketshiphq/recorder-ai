@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { deriveKey } from '../../web/reel/core.js';
 import { displayedSharedTitle, normalizedSharedTitle, resolveTitleRoom, saveSharedTitle } from '../../web/reel/shared-title.js';
 const id = 'abcdefghij0123456789';
 test('shared titles trim and validate while markup remains literal', () => {
@@ -39,4 +41,22 @@ test('room resolution reads current metadata and fails unavailable or mismatched
   globalThis.fetch.mock.mockImplementation(async () => ({ ok: false })); await assert.rejects(resolveTitleRoom(id, '', config), /unavailable/);
   globalThis.fetch.mock.mockImplementation(async () => ({ ok: true, json: async () => ({ id, room: 'wrong' }) })); await assert.rejects(resolveTitleRoom(id, '', config), /no available/);
   globalThis.fetch.mock.mockImplementation(async () => ({ ok: true, json: async () => ({ id, locked: true }) })); await assert.rejects(resolveTitleRoom(id, '', config), /password/);
+});
+
+
+test('protected title resolution accepts real keyed publisher metadata and rejects a stub at the keyed path', async (t) => {
+  const fixture = JSON.parse(readFileSync(new URL('../../Tests/CrossClient/cross-client.json', import.meta.url), 'utf8'));
+  const stub = { ...JSON.parse(fixture.lockedStub), expiresAt: null };
+  const full = JSON.parse(fixture.metaKeyedProcessing);
+  const password = 'synthetic publisher fixture passphrase';
+  const key = await deriveKey(password, stub.kdf.salt, stub.kdf.iterations, stub.kdf.keyBytes);
+  const expected = id + '-' + key;
+  let keyed = { ...full, room: expected };
+  t.mock.method(globalThis, 'fetch', async (url) => ({
+    ok: true, json: async () => decodeURIComponent(url).includes('/k/') ? keyed : stub,
+  }));
+  const config = { storageOrigin: 'https://example.com', bucket: 'test' };
+  assert.equal(await resolveTitleRoom(id, password, config), expected);
+  keyed = { ...stub, room: expected };
+  await assert.rejects(resolveTitleRoom(id, password, config), /no available/);
 });

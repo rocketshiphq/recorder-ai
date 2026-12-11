@@ -16,6 +16,7 @@ const openedAt = Date.now();
 const pendingUntil = issuedAt <= openedAt + 30_000 ? Math.min(issuedAt, openedAt) + 120_000 : 0;
 const MAX_LINK_TIME = 86400;
 const embedded = viewOptions.get("embed") === "1";
+const protectedShareService = organization?.protectedShareServiceURL ?? organization?.meetingServiceURL;
 let autoplayPending = embedded && viewOptions.get("autoplay") === "1";
 if (embedded) {
   document.body.classList.add("embed-mode");
@@ -32,6 +33,9 @@ const $ = (id) => document.getElementById(id);
 const player = $("player"), statusEl = $("status");
 
 function objectURL(path) {
+  if (S.gatewayMedia && S.base && path.startsWith(S.base)) {
+    return protectedShareService + "/protected-share/media/" + id + "/" + encodeURIComponent(path.slice(S.base.length));
+  }
   return STORAGE_ORIGIN + "/v0/b/" + BUCKET + "/o/" + encodeURIComponent(path) + "?alt=media";
 }
 function store(kind, key, value) {
@@ -77,7 +81,8 @@ const S = {
   base: null, keyed: false, meta: null, sourceSet: false, hlsOnly: false,
   segments: [], chapters: [], transcriptLoaded: false, timingGranularity: null, captionTrackURL: null, captionCueCount: 0, pollTimer: null, pendingPolls: 0,
   views: null, socialStarted: false, lastT: 0, reactions: [], fb: null, user: null,
-  roomData: null, titleOverride: null, authGeneration: 0, titleAuth: null, stopTitle: null,
+  roomData: null, titleOverride: null, authGeneration: 0, titleAuth: null, socialScope: null,
+  roomGrant: null, renewRoomGrant: null, writeDb: null,
   comments: [], authMsg: "", findMatches: [], findIndex: -1, transcriptDownloadURLs: [],
 };
 
@@ -191,7 +196,7 @@ function renderHead(meta) {
   } else { ex.hidden = true; }
   const dl = $("download");
   if (meta.download === "video.mp4" || meta.download === "trimmed.mp4") {
-    dl.href = objectURL(S.base + meta.download); dl.hidden = false;
+    dl.href = objectURL(S.base + meta.download) + (S.gatewayMedia ? "?download=1" : ""); dl.hidden = false;
   } else { dl.hidden = true; }
 }
 
@@ -492,7 +497,9 @@ player.addEventListener("error", function () {
 
 // ---------- data fetching ----------
 async function fetchJSON(path, signal) {
-  const r = await fetch(objectURL(path) + "&t=" + Date.now(), { cache: "no-store", signal });
+  const url = new URL(objectURL(path));
+  url.searchParams.set("t", String(Date.now()));
+  const r = await fetch(url, { cache: "no-store", signal, credentials: S.gatewayMedia ? "include" : "same-origin" });
   if (!r.ok) return { status: r.status };
   return { status: 200, data: await r.json() };
 }
@@ -508,40 +515,157 @@ async function deriveKey(password, kdf) {
   const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: hexToBytes(kdf.salt), iterations: kdf.iterations }, km, 128);
   return Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+function openProtectedMeta(meta, base, gatewayMedia = false) {
+  S.base = base; S.keyed = true; S.gatewayMedia = gatewayMedia;
+  $("gate").hidden = true; $("layout").hidden = false;
+  applyMeta(meta);
+}
+
 async function tryKey(key) {
   const base = "reel/v/" + id + "/k/" + key + "/";
   const r = await fetchJSON(base + "meta.json");
   if (r.status === 403 || r.status === 404) return false;
   if (r.status !== 200) throw new Error("HTTP " + r.status);
   store("set", "reel-key-" + id, key);
-  S.base = base; S.keyed = true;
-  $("gate").hidden = true; $("layout").hidden = false;
-  applyMeta(r.data);
+  openProtectedMeta(r.data, base);
   return true;
 }
+
+async function requestProtectedShare(path, payload) {
+  return fetch(protectedShareService + path, {
+    method: "POST",
+    headers: payload ? { "Content-Type": "application/json" } : undefined,
+    body: payload ? JSON.stringify(payload) : undefined,
+    credentials: "include",
+    cache: "no-store",
+  });
+}
+
+function acceptGatewayMeta(data) {
+  const metadata = data.metadata;
+  const roomKey = metadata?.room?.slice(id.length + 1);
+  if (data.mediaGateway !== true || metadata?.id !== id || !/^[a-f0-9]{32}$/.test(roomKey)
+      || metadata.room !== id + "-" + roomKey || typeof data.grant !== "string" || !data.grant
+      || !Number.isFinite(data.grantExpiresAt) || data.grantExpiresAt <= Date.now()) {
+    throw new Error("Protected media is unavailable");
+  }
+  S.roomGrant = data.grant;
+  openProtectedMeta(metadata, "reel/v/" + id + "/", true);
+  scheduleMediaRenewal(data.grantExpiresAt);
+}
+
+async function tryGatewayPassword(password) {
+  const response = await requestProtectedShare("/protected-share/unlock", { id, password });
+  if (response.status === 429) {
+    showGate("Too many password attempts. Try again in a few minutes.");
+    return null;
+  }
+  if (response.status === 404) return false;
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const data = await response.json();
+  if (embedded && data.mediaGateway === true) {
+    const probe = await fetch(protectedShareService + "/protected-share/media/" + id + "/meta.json", {
+      method: "HEAD", credentials: "include", cache: "no-store",
+    });
+    if (probe.status === 404) {
+      $("gate-password").value = "";
+      showGate("Open the recording in its own tab to watch it in this browser.");
+      const url = viewerURL(id, CLOUD_CONFIG);
+      $("gate-open-recording").href = url;
+      $("gate-recording-address").value = url;
+      $("gate-standalone").hidden = false;
+      return null;
+    }
+    if (!probe.ok) throw new Error("Protected media HTTP " + probe.status);
+  }
+  acceptGatewayMeta(data);
+  return true;
+}
+
+async function renewMediaGateway({ restore = false, previousExpiry = 0 } = {}) {
+  const response = await requestProtectedShare("/protected-share/media/" + id + "/renew");
+  if (response.status === 404) return false;
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const data = await response.json();
+  if (restore) acceptGatewayMeta(data);
+  else if (S.gatewayMedia) {
+    if (data.grant && S.renewRoomGrant) await S.renewRoomGrant(data.grant);
+    if (S.user) await authorizeSignedInViewer(S.user);
+    if (data.grantExpiresAt <= previousExpiry) {
+      clearTimeout(S.mediaRenewal);
+      S.mediaRenewal = setTimeout(() => { if (S.gatewayMedia) relock(); }, Math.max(0, data.grantExpiresAt - Date.now()));
+    } else {
+      scheduleMediaRenewal(data.grantExpiresAt);
+    }
+  }
+  return true;
+}
+
+function scheduleMediaRenewal(expiresAt) {
+  clearTimeout(S.mediaRenewal);
+  if (!Number.isFinite(expiresAt)) return;
+  const delay = Math.max(1000, expiresAt - Date.now() - 60000);
+  S.mediaRenewal = setTimeout(async () => {
+    if (!S.gatewayMedia) return;
+    try {
+      if (!(await renewMediaGateway({ previousExpiry: expiresAt }))) relock();
+    } catch {
+      if (Date.now() >= expiresAt) relock();
+      else if (S.gatewayMedia) scheduleMediaRenewal(Math.min(expiresAt, Date.now() + 70000));
+    }
+  }, delay);
+}
+
 function showGate(errorText) {
   clearTimeout(S.pollTimer);
   $("title").textContent = "This recording is password protected";
   document.title = "Password required · Recorder AI"; $("subtitle").textContent = ""; $("expiry").hidden = true;
   $("layout").hidden = true; $("gate").hidden = false;
   const err = $("gate-error"); err.textContent = errorText || ""; err.hidden = !errorText;
+  $("gate-standalone").hidden = true;
   $("gate-submit").disabled = false;
   $("gate-password").focus();
 }
 $("gate-form").addEventListener("submit", async function (e) {
   e.preventDefault();
   const btn = $("gate-submit"), err = $("gate-error"); btn.disabled = true; err.hidden = true;
+  $("gate-standalone").hidden = true;
   try {
-    const key = await deriveKey($("gate-password").value, S.stub.kdf);
-    if (!(await tryKey(key))) { showGate("Wrong password"); $("gate-password").select(); }
+    const password = $("gate-password").value;
+    const unlocked = organization.protectedShareUnlock === true
+      ? await tryGatewayPassword(password)
+      : await tryKey(await deriveKey(password, S.stub.kdf));
+    if (unlocked === false) { showGate("Wrong password"); $("gate-password").select(); }
+    else if (unlocked) $("gate-password").value = "";
   } catch (ex) { showGate("Couldn't check the password. Check your connection and try again."); }
 });
 function relock() {
   store("del", "reel-key-" + id);
+  clearTimeout(S.mediaRenewal);
+  S.hls?.destroy(); S.hls = null;
   player.pause(); player.removeAttribute("src"); player.load();
-  S.stopTitle?.(); S.stopTitle = null; S.roomData = null; S.titleOverride = null; closeSharedTitleEditor(); $("rename-shared-title").hidden = true;
-  S.sourceSet = false; S.keyed = false; S.base = null; S.meta = null; S.transcriptLoaded = false;
-  showGate("Wrong password");
+  S.socialScope?.abort(); S.socialScope = null; S.socialStarted = false;
+  S.fb = null; S.writeDb = null; S.user = null; S.titleAuth = null; ++S.authGeneration;
+  S.roomGrant = null; S.renewRoomGrant = null; S.roomData = null; S.titleOverride = null;
+  S.views = null; S.reactions = []; S.comments = [];
+  $("reactbar").replaceChildren(); $("comments").replaceChildren();
+  $("comment-form").hidden = true; $("comment-shortcut").hidden = true;
+  closeSharedTitleEditor(); $("rename-shared-title").hidden = true;
+  S.sourceSet = false; S.hlsOnly = false; S.keyed = false; S.gatewayMedia = false; S.base = null; S.meta = null; S.transcriptLoaded = false;
+  showGate("Enter the recording password to continue.");
+  fetchJSON("reel/v/" + id + "/meta.json").then(r => {
+    if (S.keyed) return;
+    if (r.status === 200 && r.data?.locked) S.stub = r.data;
+    else if (r.status === 200) {
+      S.stub = null;
+      S.base = "reel/v/" + id + "/";
+      $("gate").hidden = true; $("layout").hidden = false;
+      applyMeta(r.data);
+    } else if (r.status === 403 || r.status === 404) {
+      $("gate").hidden = true;
+      fatal("Link unavailable", "This recording is no longer available.");
+    }
+  }).catch(() => {});
 }
 
 async function boot() {
@@ -568,8 +692,26 @@ async function boot() {
   if (pendingHint && location.hash === pendingHint[0]) history.replaceState(history.state, "", location.pathname + location.search);
   if (r.data && r.data.locked) {
     S.stub = r.data;
+    if (organization.protectedShareUnlock === true) {
+      try {
+        if (await renewMediaGateway({ restore: true })) return;
+      } catch {
+        showGate("Couldn't check the password. Check your connection and try again.");
+        return;
+      }
+      showGate();
+      return;
+    }
     const k = store("get", "reel-key-" + id);
-    if (k) { try { if (await tryKey(k)) return; } catch (e) {} store("del", "reel-key-" + id); }
+    if (k) {
+      try {
+        if (await tryKey(k) !== false) return;
+        store("del", "reel-key-" + id);
+      } catch {
+        showGate("Couldn't check the password. Check your connection and try again.");
+        return;
+      }
+    }
     showGate();
     return;
   }
@@ -627,44 +769,99 @@ function ensurePlayback(meta) {
     player.poster = preview; poster.hidden = false; poster.src = preview;
   } else { poster.hidden = true; poster.removeAttribute("src"); }
   S.sourceSet = true;
+  if (S.gatewayMedia) player.crossOrigin = "use-credentials";
+  else player.removeAttribute("crossorigin");
   if (pb.mp4) { player.src = objectURL(S.base + "video.mp4"); return true; }
   S.hlsOnly = true;
   const playlist = objectURL(S.base + "video.m3u8");
   if (player.canPlayType("application/vnd.apple.mpegurl")) { player.src = playlist; return true; }
   loadHlsJs().then(function (Hls) {
     if (!Hls || !Hls.isSupported()) throw new Error("no MSE");
-    const hls = new Hls(); hls.loadSource(playlist); hls.attachMedia(player);
+    if (!S.sourceSet || objectURL(S.base + "video.m3u8") !== playlist) return;
+    const hls = new Hls(S.gatewayMedia ? { xhrSetup: xhr => { xhr.withCredentials = true; } } : {});
+    S.hls = hls; hls.loadSource(playlist); hls.attachMedia(player);
   }).catch(function () { S.sourceSet = false; S.hlsOnly = false; showStatus("This browser can't play this recording yet. Try the Download button or another browser."); });
   return true;
 }
 
 // ---------- social (Firestore + Auth), isolated from playback ----------
+const configuredEmulators = new WeakSet();
+
+function connectViewerEmulator(instance, connect) {
+  if (!EMU || configuredEmulators.has(instance)) return;
+  connect(instance);
+  configuredEmulators.add(instance);
+}
+
+function stopWithSession(scope, cleanup) {
+  if (scope.signal.aborted) cleanup();
+  else scope.signal.addEventListener("abort", cleanup, { once: true });
+}
+
+async function authorizeSignedInViewer(user) {
+  if (!S.roomGrant) return;
+  const token = await user.getIdToken();
+  const response = await fetch(protectedShareService + "/protected-share/media/" + id + "/authorize", {
+    method: "POST", headers: { Authorization: "Bearer " + token }, credentials: "include", cache: "no-store",
+  });
+  if (!response.ok) throw new Error("Protected room authorization failed");
+}
+
 async function startSocial(meta) {
   if (S.socialStarted || !meta.room) return;
   S.socialStarted = true;
+  const scope = new AbortController();
+  S.socialScope = scope;
   const room = meta.room;
-  let fs, app;
+  let fs, app, db, primaryDb;
   try {
     const appM = await import(FB_CDN + "firebase-app.js");
     fs = await import(FB_CDN + "firebase-firestore.js");
-    app = appM.initializeApp(EMU ? { ...FIREBASE_CONFIG, projectId: "demo-reel" } : FIREBASE_CONFIG); // emulators run as project demo-reel
-    const db = fs.getFirestore(app, CLOUD_CONFIG.firestoreDatabase);
-    if (EMU) fs.connectFirestoreEmulator(db, "127.0.0.1", 8080);
+    if (scope.signal.aborted) return;
+    const config = EMU ? { ...FIREBASE_CONFIG, projectId: "demo-reel" } : FIREBASE_CONFIG;
+    app = appM.initializeApp(config);
+    primaryDb = fs.getFirestore(app, CLOUD_CONFIG.firestoreDatabase);
+    db = primaryDb;
+    if (S.roomGrant) {
+      const am = await import(FB_CDN + "firebase-auth.js");
+      if (scope.signal.aborted) return;
+      const guestApp = appM.initializeApp(config, "reel-share-" + crypto.randomUUID());
+      stopWithSession(scope, () => appM.deleteApp(guestApp).catch(() => {}));
+      const guestAuth = am.initializeAuth(guestApp, { persistence: am.inMemoryPersistence });
+      connectViewerEmulator(guestAuth, instance => am.connectAuthEmulator(instance, "http://127.0.0.1:9099", { disableWarnings: true }));
+      const renew = grant => am.signInWithCustomToken(guestAuth, grant);
+      await renew(S.roomGrant);
+      if (scope.signal.aborted) return;
+      S.renewRoomGrant = renew;
+      db = fs.getFirestore(guestApp, CLOUD_CONFIG.firestoreDatabase);
+    }
+    for (const instance of [primaryDb, db]) connectViewerEmulator(instance, value => fs.connectFirestoreEmulator(value, "127.0.0.1", 8080));
     S.fb = { db, fs, room };
-  } catch (e) { return; }
-  S.stopTitle = fs.onSnapshot(fs.doc(S.fb.db, "videos", room), (snapshot) => {
+    S.writeDb = primaryDb;
+  } catch {
+    scope.abort();
+    return;
+  }
+  stopWithSession(scope, fs.onSnapshot(fs.doc(db, "videos", room), (snapshot) => {
+    if (scope.signal.aborted) return;
     S.roomData = snapshot.exists() ? snapshot.data() : null;
     S.titleOverride = S.roomData?.titleOverride || null;
     if (S.meta) renderHead(S.meta);
     renderTitleAction();
-  }, () => { S.roomData = null; S.titleOverride = null; if (S.meta) renderHead(S.meta); renderTitleAction(); });
-  trackViews().catch(function () {});
-  try { initReactions(); } catch (e) {}
-  try { initComments(); } catch (e) {}
-  initAuth(app).catch(function () {
-    $("comment-auth").textContent = "Sign-in is unavailable right now.";
+  }, () => {
+    if (scope.signal.aborted) return;
+    S.roomData = null; S.titleOverride = null;
+    if (S.meta) renderHead(S.meta);
+    renderTitleAction();
+  }));
+  trackViews(scope).catch(() => {});
+  try { initReactions(scope); } catch {}
+  try { initComments(scope); } catch {}
+  initAuth(app, scope).catch(() => {
+    if (!scope.signal.aborted) $("comment-auth").textContent = "Sign-in is unavailable right now.";
   });
 }
+
 function canRenameTitle() {
   const user = S.user;
   return !!S.meta && !$("layout").hidden && !!user && S.roomData?.ownerUid === user.uid;
@@ -675,21 +872,24 @@ $("rename-shared-title").addEventListener("click", () => {
   const uid = S.user.uid, generation = S.authGeneration, room = S.fb.room;
   const isCurrent = () => generation === S.authGeneration && S.titleAuth?.currentUser?.uid === uid && S.fb?.room === room && canRenameTitle();
   editSharedTitle({ title: displayedSharedTitle(S.titleOverride, S.meta.title || "Untitled recording"), save: async (title) => {
-    await saveSharedTitle({ ...S.fb, id, uid, title, isCurrent });
+    await saveSharedTitle({ ...S.fb, db: S.writeDb, id, uid, title, isCurrent });
     S.titleOverride = title; renderHead(S.meta);
   } });
 });
-async function trackViews() {
+async function trackViews(scope) {
   const { db, fs, room } = S.fb;
   const ref = fs.doc(db, "videos", room);
   let snap;
   try { snap = await fs.getDoc(ref); } catch (e) { return; }
-  if (!snap.exists()) return;
+  if (scope.signal.aborted || !snap.exists()) return;
   S.views = Number(snap.data().views) || 0; renderSubtitle();
   const flag = "reel-viewed-" + room;
   if (store("get", flag)) return;
   store("set", flag, "1");
-  try { await fs.updateDoc(ref, { views: fs.increment(1) }); S.views += 1; renderSubtitle(); } catch (e) {}
+  try {
+    await fs.updateDoc(ref, { views: fs.increment(1) });
+    if (!scope.signal.aborted) { S.views += 1; renderSubtitle(); }
+  } catch {}
 }
 
 // Reactions
@@ -714,7 +914,7 @@ function renderMarkers() {
     strip.appendChild(b);
   });
 }
-function initReactions() {
+function initReactions(scope) {
   const { db, fs, room } = S.fb;
   const bar = $("reactbar"), counts = {};
   EMOJI.forEach(function (em) {
@@ -732,8 +932,9 @@ function initReactions() {
   $("strip").addEventListener("click", function (e) {
     const r = range(), box = this.getBoundingClientRect();
     if (r[1] > r[0] && box.width) seekTo(r[0] + ((e.clientX - box.left) / box.width) * (r[1] - r[0]));
-  });
-  fs.onSnapshot(fs.collection(db, "videos", room, "reactions"), function (snap) {
+  }, { signal: scope.signal });
+  stopWithSession(scope, fs.onSnapshot(fs.collection(db, "videos", room, "reactions"), function (snap) {
+    if (scope.signal.aborted) return;
     const list = [];
     snap.forEach(function (d) {
       const x = d.data();
@@ -743,7 +944,7 @@ function initReactions() {
     S.reactions = list;
     EMOJI.forEach(function (em) { const n = list.filter((x) => x.emoji === em).length; counts[em].textContent = n ? String(n) : ""; });
     renderMarkers();
-  }, function (err) { console.warn("reel: reactions unavailable", err && err.code); bar.hidden = true; $("strip").hidden = true; });
+  }, function (err) { console.warn("reel: reactions unavailable", err && err.code); bar.hidden = true; $("strip").hidden = true; }));
 }
 
 // Comments
@@ -792,7 +993,7 @@ function renderComments() {
     if (S.user && c.uid === S.user.uid) {
       const del = el("button", "link", "Delete"); del.type = "button";
       del.addEventListener("click", function () {
-        S.fb.fs.deleteDoc(S.fb.fs.doc(S.fb.db, "videos", S.fb.room, "comments", c.id)).catch(function () { showCommentMsg("Couldn't delete that comment."); });
+        S.fb.fs.deleteDoc(S.fb.fs.doc(S.writeDb, "videos", S.fb.room, "comments", c.id)).catch(function () { showCommentMsg("Couldn't delete that comment."); });
       });
       head.appendChild(del);
     }
@@ -801,23 +1002,26 @@ function renderComments() {
   });
 }
 function showCommentMsg(text) { const m = $("comment-msg"); m.textContent = text || ""; m.hidden = !text; }
-function initComments() {
+function initComments(scope) {
   const { db, fs, room } = S.fb;
   $("tab-comments").hidden = false; $("comment-shortcut").hidden = false;
   const q = fs.query(fs.collection(db, "videos", room, "comments"), fs.orderBy("createdAt"));
-  fs.onSnapshot(q, { includeMetadataChanges: false }, function (snap) {
+  stopWithSession(scope, fs.onSnapshot(q, { includeMetadataChanges: false }, function (snap) {
+    if (scope.signal.aborted) return;
     S.comments = snap.docs.map(function (d) {
       const x = d.data({ serverTimestamps: "estimate" });
       return { id: d.id, text: x.text, t: x.t, uid: x.uid, name: x.name, createdAt: x.createdAt };
     });
     renderComments();
   }, function (err) {
+    if (scope.signal.aborted) return;
     console.warn("reel: comments unavailable", err && err.code);
     const tab = $("tab-comments");
     tab.hidden = true; $("comment-shortcut").hidden = true;
     if (tab.getAttribute("aria-selected") === "true") setTab("transcript");
-  });
-  setInterval(renderComments, 60000);
+  }));
+  const relativeTimes = setInterval(renderComments, 60000);
+  stopWithSession(scope, () => clearInterval(relativeTimes));
   $("comment-form").addEventListener("submit", async function (e) {
     e.preventDefault();
     const text = $("comment-text").value.trim(), user = S.user;
@@ -825,7 +1029,7 @@ function initComments() {
     const btn = $("comment-submit"); btn.disabled = true; showCommentMsg("");
     const at = $("comment-at").checked;
     try {
-      await fs.addDoc(fs.collection(db, "videos", room, "comments"), {
+      await fs.addDoc(fs.collection(S.writeDb, "videos", room, "comments"), {
         text: text.slice(0, 2000),
         t: at ? Math.round(player.currentTime * 10) / 10 : null,
         uid: user.uid,
@@ -836,13 +1040,14 @@ function initComments() {
       $("comment-text").value = "";
     } catch (ex) { showCommentMsg("Couldn't post your comment. Try again."); }
     btn.disabled = false;
-  });
+  }, { signal: scope.signal });
 }
 
-async function initAuth(app) {
+async function initAuth(app, scope) {
   const am = await import(FB_CDN + "firebase-auth.js");
+  if (scope.signal.aborted) return;
   const auth = am.getAuth(app);
-  if (EMU) am.connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectViewerEmulator(auth, instance => am.connectAuthEmulator(instance, "http://127.0.0.1:9099", { disableWarnings: true }));
   S.titleAuth = auth;
   const box = $("comment-auth");
   function renderAuth() {
@@ -866,15 +1071,26 @@ async function initAuth(app) {
     }
     renderComments();
   }
-  observeReelAccount(am, auth, function (user, candidate) {
-    ++S.authGeneration; closeSharedTitleEditor(); S.user = null; renderTitleAction();
+  stopWithSession(scope, observeReelAccount(am, auth, async function (user, candidate) {
+    if (scope.signal.aborted) return;
+    const generation = ++S.authGeneration;
+    closeSharedTitleEditor(); S.user = null; renderTitleAction();
     if (!user && candidate) {
       showCommentMsg(publicSignup ? "Sign in with a verified Google account to comment." : "Only verified organization accounts can comment.");
-      am.signOut(auth).catch(function () {});
+      am.signOut(auth).catch(() => {});
       return;
     }
+    renderAuth();
+    try {
+      if (user) await authorizeSignedInViewer(user);
+    } catch {
+      if (!scope.signal.aborted && generation === S.authGeneration) showCommentMsg("Couldn't authorize this account to comment.");
+      return;
+    }
+    if (scope.signal.aborted || generation !== S.authGeneration) return;
     S.user = user; renderAuth(); renderTitleAction();
-  });
+  }));
+
 }
 
 boot();

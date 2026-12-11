@@ -1,5 +1,7 @@
 """Private, idempotent Notion bridge for Reel meeting notes."""
 import hashlib
+import hmac
+import ipaddress
 import io
 import json
 import threading
@@ -9,9 +11,10 @@ import re
 import time
 import uuid
 from datetime import UTC, datetime
+from urllib.parse import unquote, urlsplit
 
 import httpx
-from flask import Flask, Request, jsonify, request
+from flask import Flask, Request, Response, jsonify, request
 
 from reel_organization import (explicit_meeting_owner, firebase_project, is_internal_email, meeting_owner_allowed,
                                organization_domain, public_account_access, public_google_account, trusted_origins)
@@ -222,6 +225,342 @@ class GCSStateStore:
         return int(blob.generation)
 
 
+SHARE_ATTEMPT_WINDOW = 300
+SHARE_ATTEMPT_LIMIT = 240
+SHARE_CLIENT_WINDOW = 60
+SHARE_CLIENT_LIMIT = 20
+
+
+def reserve_share_attempt(store, path, now, limit, window):
+    from google.api_core.exceptions import PreconditionFailed
+
+    for _ in range(4):
+        state, generation = store.load(path, timeout=2)
+        ends_at = state["ends_at"] if state else 0
+        count = state["count"] if state else 0
+        if ends_at <= now:
+            ends_at, count = now + window, 0
+        if count >= limit:
+            return ends_at - now, ends_at
+        try:
+            store.cas(path, {"ends_at": ends_at, "count": count + 1}, generation, timeout=2)
+            return 0, ends_at
+        except PreconditionFailed:
+            continue
+    raise BridgeError("Password check is temporarily unavailable", 503)
+
+
+def release_successful_share_attempt(store, path, ends_at):
+    from google.api_core.exceptions import PreconditionFailed
+
+    for _ in range(3):
+        state, generation = store.load(path, timeout=2)
+        if not state or state["ends_at"] != ends_at or state["count"] < 1:
+            return
+        try:
+            store.cas(path, {"ends_at": ends_at, "count": state["count"] - 1}, generation, timeout=2)
+            return
+        except PreconditionFailed:
+            continue
+
+
+def mint_protected_share_grant(email, room, now, expires_at):
+    import google.auth
+    from google.auth import iam, jwt
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+
+    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    signer = iam.Signer(GoogleAuthRequest(), credentials, email)
+    return jwt.encode(signer, {
+        "iss": email,
+        "sub": email,
+        "aud": "https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit",
+        "iat": now,
+        "exp": min(now + 300, expires_at // 1000),
+        "uid": "recording-viewer-" + sha(room),
+        "claims": {"reelShareRoom": room, "reelShareExpiresMillis": expires_at},
+    }).decode("ascii")
+
+
+SHARE_MEDIA = {
+    "video.mp4": "video/mp4", "trimmed.mp4": "video/mp4", "meta.json": "application/json",
+    "transcript.json": "application/json", "transcript.txt": "text/plain; charset=utf-8",
+    "thumb.jpg": "image/jpeg", "video.m3u8": "application/vnd.apple.mpegurl", "init.mp4": "video/mp4",
+}
+SHARE_MEDIA_COOKIE = "__Secure-ReelShare"
+
+
+def protected_share_key(password, stub):
+    kdf = stub.get("kdf")
+    if not isinstance(kdf, dict) or kdf.get("name") != "PBKDF2" or kdf.get("hash") != "SHA-256":
+        raise ValueError("Invalid protected-share password settings")
+    salt = kdf.get("salt")
+    iterations = kdf.get("iterations")
+    if (not isinstance(salt, str) or not re.fullmatch(r"[a-f0-9]{32}", salt)
+            or type(iterations) is not int or not 1 <= iterations <= 1_000_000 or kdf.get("keyBytes") != 16):
+        raise ValueError("Invalid protected-share password settings")
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), iterations, dklen=16).hex()
+
+
+def protected_share_expiry(metadata, now):
+    ends_at = (now + 900) * 1000
+    if metadata.get("expiresAt") is not None:
+        expiry = datetime.fromisoformat(metadata["expiresAt"])
+        if expiry.tzinfo is None:
+            raise ValueError("Invalid protected-share expiry")
+        ends_at = min(ends_at, int(expiry.timestamp() * 1000))
+    return ends_at
+
+
+def set_share_media_cookie(response, media_secret, share_id, key, salt, expires_at, now):
+    from cryptography.fernet import Fernet
+
+    ticket = Fernet(media_secret).encrypt(json.dumps(
+        {"id": share_id, "key": key, "salt": salt, "exp": expires_at}, separators=(",", ":")
+    ).encode()).decode("ascii")
+    response.set_cookie(SHARE_MEDIA_COOKIE, ticket, path=f"/protected-share/media/{share_id}/",
+                        secure=True, httponly=True, samesite="Lax", max_age=expires_at // 1000 - now)
+    return response
+
+
+def protected_share_firestore():
+    database = os.getenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE")
+    if not database:
+        return None
+    if not firebase_project() or not re.fullmatch(r"[a-z][a-z0-9-]*|\(default\)", database):
+        raise ValueError("Invalid protected-share Firestore configuration")
+    from google.cloud import firestore
+
+    return firestore.Client(project=firebase_project(), database=database)
+
+
+def protected_room_is_current(share_id, room):
+    database = protected_share_firestore()
+    if database is None:
+        raise ValueError("Protected-share Firestore is required")
+    pointer = database.collection("protectedShareRooms").document(share_id).get(timeout=2)
+    return pointer.exists and pointer.to_dict().get("room") == room
+
+
+def register_verified_room_viewer(database, share_id, room, uid, expires_at):
+    from google.cloud import firestore
+
+    pointer = database.collection("protectedShareRooms").document(share_id)
+    viewer = pointer.collection("viewers").document(uid)
+
+    @firestore.transactional
+    def write(transaction):
+        state = pointer.get(transaction=transaction, timeout=2)
+        if not state.exists or state.to_dict().get("room") != room:
+            return False
+        transaction.set(viewer, {"room": room, "expiresAt": datetime.fromtimestamp(expires_at / 1000, UTC)})
+        return True
+
+    return write(database.transaction(max_attempts=3))
+
+
+def current_share_media_ticket(bucket, media_secret, token, share_id):
+    from cryptography.fernet import Fernet
+
+    ticket = json.loads(Fernet(media_secret).decrypt(token, ttl=900))
+    if ticket["id"] != share_id or ticket["exp"] <= time.time_ns() // 1_000_000:
+        return None
+    stub = protected_share_metadata(bucket, f"reel/v/{share_id}/meta.json")
+    if (not stub or stub.get("id") != share_id or stub.get("locked") is not True
+            or stub.get("kdf", {}).get("salt") != ticket["salt"]):
+        return None
+    if not protected_room_is_current(share_id, f'{share_id}-{ticket["key"]}'):
+        return None
+    return ticket
+
+
+def load_owned_share_object(bucket_name, share_id, key, file, uid, nonce):
+    from google.api_core.exceptions import NotFound
+    from google.cloud import storage
+
+    bucket = storage.Client().bucket(bucket_name)
+    base = f"reel/v/{share_id}/"
+    canonical = bucket.blob(base + "meta.json")
+    try:
+        canonical.reload(timeout=2, retry=None)
+        if (canonical.metadata or {}).get("ownerUid") != uid:
+            raise BridgeError("Recording access denied", 403)
+    except NotFound:
+        # A newly bound publisher can prove ownership before its first metadata upload.
+        expected = "r2" + sha(f"reel-owner-v2:{uid}:{nonce}")[:38] if nonce else None
+        if expected != share_id:
+            raise BridgeError("Recording access denied", 403) from None
+    target = bucket.blob(base + (f"k/{key}/" if key else "") + file)
+    try:
+        target.reload(timeout=2, retry=None)
+    except NotFound:
+        return None
+    if (target.metadata or {}).get("ownerUid") != uid:
+        raise BridgeError("Recording access denied", 403)
+    return target
+
+
+def owner_share_object_exists(bucket_name, share_id, key, file, uid, nonce):
+    return load_owned_share_object(bucket_name, share_id, key, file, uid, nonce) is not None
+
+
+def update_owner_share_object(bucket_name, share_id, key, file, uid, nonce, updates, *, required=False):
+    from google.api_core.exceptions import NotFound, PreconditionFailed
+
+    for _ in range(3):
+        blob = load_owned_share_object(bucket_name, share_id, key, file, uid, nonce)
+        if blob is None:
+            if required or not updates:
+                raise BridgeError("Uploaded recording file is unavailable", 404)
+            return
+        metadata = dict(blob.metadata)
+        token_name = "firebaseStorageDownloadTokens"
+        if token_name in metadata:
+            metadata[token_name] = None
+        if "expiresAt" in updates:
+            metadata["expiresAt"] = updates["expiresAt"]
+        snapshot = share_snapshot(blob)
+        blob.metadata = metadata
+        if key or ("expiresAt" in updates and updates["expiresAt"] is not None):
+            blob.cache_control = "private, no-store"
+        try:
+            blob.patch(**snapshot)
+            return
+        except (NotFound, PreconditionFailed):
+            continue
+    raise BridgeError("Recording changed; retry the update", 409)
+
+
+def verified_share_user(authorization):
+    project = firebase_project()
+    if not authorization.startswith("Bearer ") or not project:
+        raise BridgeError("Authentication required", 401)
+    try:
+        claims = _verified_token(authorization[7:], project)
+    except Exception:
+        raise BridgeError("Invalid Firebase token", 401) from None
+    uid = claims.get("sub")
+    if (claims.get("iss") != f"https://securetoken.google.com/{project}" or claims.get("aud") != project
+            or not isinstance(uid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid)
+            or claims.get("email_verified") is not True
+            or not (public_google_account(claims) if public_account_access() else is_internal_email(claims.get("email")))):
+        raise BridgeError("Recording access denied", 403)
+    return uid
+
+
+def protected_share_blob(bucket_name, path):
+    from google.api_core.exceptions import NotFound
+    from google.cloud import storage
+
+    blob = storage.Client().bucket(bucket_name).blob(path)
+    try:
+        blob.reload(timeout=2, retry=None)
+    except NotFound:
+        return None
+    expires_at = (blob.metadata or {}).get("expiresAt")
+    if expires_at is not None and int(expires_at) <= time.time_ns() // 1_000_000:
+        return None
+    return blob
+
+
+def share_snapshot(blob):
+    return {"if_generation_match": int(blob.generation), "if_metageneration_match": int(blob.metageneration),
+            "timeout": 2, "retry": None}
+
+
+def protected_share_metadata(bucket_name, path):
+    from google.api_core.exceptions import NotFound, PreconditionFailed
+
+    blob = protected_share_blob(bucket_name, path)
+    if blob is None:
+        return None
+    if blob.size is None or blob.size > 256 * 1024:
+        raise ValueError("Invalid metadata size")
+    try:
+        result = json.loads(blob.download_as_bytes(**share_snapshot(blob)))
+    except (NotFound, PreconditionFailed):
+        return None
+    if not isinstance(result, dict):
+        raise ValueError("Invalid recording metadata")
+    return result
+
+
+def rewrite_protected_playlist(raw, bucket, base):
+    def media_name(uri):
+        parsed = urlsplit(uri)
+        expected = f"/v0/b/{bucket}/o/{base}"
+        path = unquote(parsed.path)
+        if parsed.scheme != "https" or parsed.netloc != "firebasestorage.googleapis.com" or not path.startswith(expected):
+            raise ValueError("Unexpected protected playlist URI")
+        name = path.removeprefix(expected)
+        if name != "init.mp4" and not re.fullmatch(r"seg[0-9]{5,6}\.m4s", name):
+            raise ValueError("Unexpected protected playlist file")
+        return name
+
+    lines = []
+    for line in raw.decode("utf-8").splitlines():
+        if line.startswith("#EXT-X-MAP:"):
+            match = re.fullmatch(r'#EXT-X-MAP:URI="([^"]+)"', line)
+            if not match:
+                raise ValueError("Unexpected protected playlist init segment")
+            line = f'#EXT-X-MAP:URI="{media_name(match[1])}"'
+        elif line and not line.startswith("#"):
+            line = media_name(line)
+        elif "URI=" in line:
+            raise ValueError("Unexpected protected playlist tag")
+        lines.append(line)
+    return ("\n".join(lines) + "\n").encode()
+
+
+def protected_media_response(blob, file, content_type, bucket, base):
+    size = int(blob.size)
+    snapshot = share_snapshot(blob)
+    if file == "video.m3u8":
+        if size > 1_000_000:
+            raise ValueError("Invalid protected playlist size")
+        body = rewrite_protected_playlist(blob.download_as_bytes(**snapshot), bucket, base)
+        return Response(body, mimetype=content_type)
+
+    start, end = 0, size - 1
+    etag = f'"gcs-{blob.generation}-{blob.metageneration}"'
+    byte_range = request.headers.get("Range")
+    if request.headers.get("If-Range", etag) != etag:
+        byte_range = None
+    if byte_range:
+        match = re.fullmatch(r"bytes=([0-9]{0,15})-([0-9]{0,15})", byte_range)
+        if match and (match[1] or match[2]):
+            if match[1]:
+                start = int(match[1])
+                end = min(end, int(match[2])) if match[2] else end
+            else:
+                start = max(0, size - int(match[2]))
+        if not match or not (match[1] or match[2]) or start > end:
+            return Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    length = max(0, end - start + 1)
+    headers = {"Accept-Ranges": "bytes", "Content-Length": str(length), "ETag": etag}
+    if file in {"video.mp4", "trimmed.mp4"} and request.args.get("download") == "1":
+        disposition = getattr(blob, "content_disposition", None)
+        if not disposition or not re.fullmatch(r"attachment; [ -~]{1,950}", disposition, flags=re.IGNORECASE):
+            disposition = 'attachment; filename="recording.mp4"'
+        headers["Content-Disposition"] = disposition
+    if byte_range:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+
+    def chunks():
+        with blob.open("rb", chunk_size=1024 * 1024, **snapshot) as source:
+            source.seek(start)
+            remaining = length
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise IOError("Protected media ended before its declared length")
+                remaining -= len(chunk)
+                yield chunk
+
+    body = () if request.method == "HEAD" or not length else chunks()
+    return Response(body, status=206 if byte_range else 200, headers=headers, content_type=content_type)
+
+
 def validate(payload):
     if not isinstance(payload, dict) or set(payload) != {"id", "title", "started_at", "attendees", "summary", "segments"}:
         raise BridgeError("Meeting payload has missing or unsupported fields")
@@ -410,7 +749,9 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
 
     @app.before_request
     def limit_request():
-        if request.path == "/summary":
+        if request.path == "/protected-share/unlock":
+            request.max_content_length = 16 * 1024
+        elif request.path == "/summary":
             request.max_content_length = 3 * 1024 * 1024
         elif request.path != "/transcription":
             request.max_content_length = MAX_REQUEST
@@ -484,10 +825,19 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
     @app.after_request
     def add_cors(response):
         origin = request.headers.get("Origin", "")
+        protected_route = request.path.startswith("/protected-share/")
+        if protected_route:
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
         if cors():
+            if protected_route:
+                response.headers["Access-Control-Allow-Credentials"] = "true"
+                response.headers["Access-Control-Expose-Headers"] = "Accept-Ranges, Content-Range, ETag"
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"
-            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+            response.headers["Access-Control-Allow-Headers"] = (
+                "Authorization, Content-Type, Range, If-Range" if protected_route else "Authorization, Content-Type"
+            )
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         return response
 
@@ -502,6 +852,224 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
     @app.get("/health")
     def health():
         return jsonify(status="ok")
+
+    @app.post("/protected-share/unlock")
+    def unlock_protected_share():
+        from cryptography.fernet import Fernet
+
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        edge_secret = os.getenv("REEL_PROTECTED_SHARE_INGRESS_TOKEN", "")
+        signer = os.getenv("REEL_PROTECTED_SHARE_SIGNER", "")
+        media_secret = os.getenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", "")
+        project = firebase_project()
+        if (not bucket or not os.getenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE") or not project
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{4,28}[a-z0-9]@" + re.escape(project) + r"\.iam\.gserviceaccount\.com", signer)):
+            return jsonify(error="Password check is unavailable"), 503
+        try:
+            Fernet(media_secret)
+        except (ValueError, TypeError):
+            return jsonify(error="Password check is unavailable"), 503
+        if len(edge_secret) < 32:
+            return jsonify(error="Password check requires approved ingress"), 503
+        if not cors():
+            return jsonify(error="Origin not allowed"), 403
+        edge_token = request.headers.get("X-Reel-Share-Edge", "").encode()
+        if not hmac.compare_digest(edge_token, edge_secret.encode()):
+            return jsonify(error="Password check requires approved ingress"), 403
+        try:
+            client_ip = ipaddress.ip_address(request.headers.get("X-Reel-Client-IP", ""))
+        except ValueError:
+            return jsonify(error="Password check requires approved ingress"), 403
+        if client_ip.version == 6 and client_ip.ipv4_mapped:
+            client_ip = client_ip.ipv4_mapped
+        client_network = str(ipaddress.ip_network(f"{client_ip}/{32 if client_ip.version == 4 else 64}", strict=False))
+        client_key = hmac.new(edge_secret.encode(), client_network.encode(), hashlib.sha256).hexdigest()
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"id", "password"}:
+            return jsonify(error="Invalid request"), 400
+        share_id, password = body["id"], body["password"]
+        if (not isinstance(share_id, str) or not re.fullmatch(r"[a-z0-9]{16,40}", share_id)
+                or not isinstance(password, str) or not 1 <= len(password) <= 4096):
+            return jsonify(error="Invalid request"), 400
+        try:
+            store = state_store_for_request()
+            now = int(time.time())
+            retry_after, _ = reserve_share_attempt(store, "share-unlock/client/" + client_key,
+                                                   now, SHARE_CLIENT_LIMIT, SHARE_CLIENT_WINDOW)
+            if retry_after:
+                return jsonify(error="Try again later"), 429, {"Retry-After": str(retry_after)}
+            base = f"reel/v/{share_id}/"
+            stub = protected_share_metadata(bucket, base + "meta.json")
+            if not stub or stub.get("id") != share_id or stub.get("locked") is not True:
+                return jsonify(error="Link unavailable"), 404
+            recording_budget = "share-unlock/recording/" + share_id
+            retry_after, ends_at = reserve_share_attempt(store, recording_budget, now,
+                                                         SHARE_ATTEMPT_LIMIT, SHARE_ATTEMPT_WINDOW)
+            if retry_after:
+                return jsonify(error="Try again later"), 429, {"Retry-After": str(retry_after)}
+            key = protected_share_key(password, stub)
+            metadata = protected_share_metadata(bucket, base + f"k/{key}/meta.json")
+            if (not metadata or metadata.get("id") != share_id or metadata.get("locked") is not True
+                    or metadata.get("room") != f"{share_id}-{key}" or "kdf" in metadata
+                    or not protected_room_is_current(share_id, metadata["room"])):
+                return jsonify(error="Link unavailable"), 404
+            try:
+                release_successful_share_attempt(store, recording_budget, ends_at)
+            except Exception:
+                # The verification still consumed an attempt. A later window can reset it.
+                pass
+            expires_at = protected_share_expiry(metadata, now)
+            if expires_at // 1000 <= now:
+                return jsonify(error="Link unavailable"), 404
+            grant = mint_protected_share_grant(signer, metadata["room"], now, expires_at)
+            salt = stub.get("kdf", {}).get("salt")
+            if not isinstance(salt, str) or not re.fullmatch(r"[a-f0-9]{32}", salt):
+                return jsonify(error="Link unavailable"), 404
+            response = jsonify(metadata=metadata, grant=grant, grantExpiresAt=expires_at, mediaGateway=True)
+            return set_share_media_cookie(response, media_secret, share_id, key, salt, expires_at, now)
+        except Exception:
+            return jsonify(error="Password check is temporarily unavailable"), 503
+
+    @app.get("/protected-share/media/<share_id>/<file>")
+    def get_protected_media(share_id, file):
+        from cryptography.fernet import InvalidToken
+        from google.api_core.exceptions import NotFound, PreconditionFailed
+
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        media_secret = os.getenv("REEL_PROTECTED_SHARE_MEDIA_SECRET")
+        token = request.cookies.get(SHARE_MEDIA_COOKIE)
+        content_type = SHARE_MEDIA.get(file)
+        if content_type is None and re.fullmatch(r"seg[0-9]{5,6}\.m4s", file):
+            content_type = "video/iso.segment"
+        if not bucket or not media_secret or not token or not content_type or not re.fullmatch(r"[a-z0-9]{16,40}", share_id):
+            return "", 404
+        try:
+            ticket = current_share_media_ticket(bucket, media_secret, token, share_id)
+            if ticket is None:
+                return "", 404
+            base = f'reel/v/{share_id}/k/{ticket["key"]}/'
+            blob = protected_share_blob(bucket, base + file)
+            if not blob:
+                return "", 404
+            return protected_media_response(blob, file, content_type, bucket, base)
+        except (InvalidToken, NotFound, PreconditionFailed):
+            return "", 404
+        except Exception:
+            return "", 503
+
+    @app.post("/protected-share/media/<share_id>/renew")
+    def renew_protected_media(share_id):
+        from cryptography.fernet import InvalidToken
+        from google.api_core.exceptions import NotFound, PreconditionFailed
+
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        media_secret = os.getenv("REEL_PROTECTED_SHARE_MEDIA_SECRET")
+        token = request.cookies.get(SHARE_MEDIA_COOKIE)
+        if not bucket or not media_secret or not token or not re.fullmatch(r"[a-z0-9]{16,40}", share_id):
+            return "", 404
+        if not cors():
+            return "", 403
+        try:
+            ticket = current_share_media_ticket(bucket, media_secret, token, share_id)
+            if ticket is None:
+                return "", 404
+            key = ticket["key"]
+            metadata = protected_share_metadata(bucket, f"reel/v/{share_id}/k/{key}/meta.json")
+            if (not metadata or metadata.get("id") != share_id or metadata.get("locked") is not True
+                    or metadata.get("room") != f"{share_id}-{key}" or "kdf" in metadata):
+                return "", 404
+            now = int(time.time())
+            expires_at = protected_share_expiry(metadata, now)
+            if expires_at // 1000 <= now:
+                return "", 404
+            signer = os.getenv("REEL_PROTECTED_SHARE_SIGNER")
+            if not signer:
+                return "", 503
+            grant = mint_protected_share_grant(signer, metadata["room"], now, expires_at)
+            return set_share_media_cookie(jsonify(metadata=metadata, grant=grant, grantExpiresAt=expires_at, mediaGateway=True),
+                                          media_secret, share_id, key, ticket["salt"], expires_at, now)
+        except (InvalidToken, NotFound, PreconditionFailed):
+            return "", 404
+        except Exception:
+            return "", 503
+
+    @app.post("/protected-share/media/<share_id>/authorize")
+    def authorize_signed_in_share_viewer(share_id):
+        from cryptography.fernet import InvalidToken
+        from google.api_core.exceptions import NotFound, PreconditionFailed
+
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        media_secret = os.getenv("REEL_PROTECTED_SHARE_MEDIA_SECRET")
+        token = request.cookies.get(SHARE_MEDIA_COOKIE)
+        if not bucket or not media_secret or not token or not re.fullmatch(r"[a-z0-9]{16,40}", share_id):
+            return "", 404
+        if not cors():
+            return "", 403
+        uid = verified_share_user(request.headers.get("Authorization", ""))
+        try:
+            ticket = current_share_media_ticket(bucket, media_secret, token, share_id)
+            database = protected_share_firestore()
+            if ticket is None or database is None:
+                return "", 404
+            room = f'{share_id}-{ticket["key"]}'
+            if not register_verified_room_viewer(database, share_id, room, uid, ticket["exp"]):
+                return "", 404
+            return "", 204
+        except (InvalidToken, NotFound, PreconditionFailed):
+            return "", 404
+        except Exception:
+            return "", 503
+
+    @app.post("/protected-share/owner-object")
+    def protected_owner_object_status():
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        if not bucket:
+            return "", 503
+        uid = verified_share_user(request.headers.get("Authorization", ""))
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"id", "key", "file", "nonce"}:
+            return "", 400
+        share_id, key, file, nonce = (body[name] for name in ("id", "key", "file", "nonce"))
+        if (not isinstance(share_id, str) or not re.fullmatch(r"[a-z0-9]{16,40}", share_id)
+                or not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)
+                or not isinstance(file, str) or (file not in SHARE_MEDIA and not re.fullmatch(r"seg[0-9]{5,6}\.m4s", file))
+                or (nonce is not None and (not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)))):
+            return "", 400
+        try:
+            return jsonify(exists=owner_share_object_exists(bucket, share_id, key, file, uid, nonce))
+        except BridgeError:
+            raise
+        except Exception:
+            return "", 503
+
+    @app.post("/protected-share/owner-access")
+    def protected_owner_object_access():
+        bucket = os.getenv("REEL_PROTECTED_SHARE_BUCKET")
+        if not bucket:
+            return "", 503
+        uid = verified_share_user(request.headers.get("Authorization", ""))
+        body = request.get_json(silent=True)
+        fields = {"id", "key", "file", "nonce"}
+        if not isinstance(body, dict) or not fields <= set(body) <= fields | {"expiresAt", "required"}:
+            return "", 400
+        share_id, key, file, nonce = (body[name] for name in ("id", "key", "file", "nonce"))
+        expiry = body.get("expiresAt")
+        if (not isinstance(share_id, str) or not re.fullmatch(r"[a-z0-9]{16,40}", share_id)
+                or (key is not None and (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)))
+                or not isinstance(file, str) or (file not in SHARE_MEDIA and not re.fullmatch(r"seg[0-9]{5,6}\.m4s", file))
+                or (nonce is not None and (not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)))
+                or (expiry is not None and (not isinstance(expiry, str) or not re.fullmatch(r"[0-9]{1,15}", expiry)))
+                or (key is None and "expiresAt" not in body)
+                or ("required" in body and body["required"] is not True)):
+            return "", 400
+        updates = {"expiresAt": expiry} if "expiresAt" in body else {}
+        try:
+            update_owner_share_object(bucket, share_id, key, file, uid, nonce, updates, required=body.get("required", False))
+            return "", 204
+        except BridgeError:
+            raise
+        except Exception:
+            return "", 503
 
     @app.route("/meetings", methods=["GET", "POST", "OPTIONS"])
     def meetings_index():

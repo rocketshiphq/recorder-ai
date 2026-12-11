@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import uuid
 from types import SimpleNamespace
 
@@ -118,6 +119,410 @@ class FakeStore:
         new_generation = generation + 1
         self.data[key] = (json.loads(json.dumps(state)), new_generation)
         return new_generation
+
+
+def test_success_does_not_debit_a_newer_recording_budget_window():
+    from app import release_successful_share_attempt, reserve_share_attempt
+
+    store = FakeStore()
+    path = "share-unlock/recording/synthetic"
+    allowed, old_window = reserve_share_attempt(store, path, now=1, limit=2, window=60)
+    assert allowed == 0
+    allowed, current_window = reserve_share_attempt(store, path, now=61, limit=2, window=60)
+    assert allowed == 0
+    release_successful_share_attempt(store, path, old_window)
+    assert store.load(path)[0] == {"ends_at": current_window, "count": 1}
+    release_successful_share_attempt(store, path, current_window)
+    assert store.load(path)[0] == {"ends_at": current_window, "count": 0}
+
+
+def test_protected_share_checks_attempt_budget_before_reading_keyed_metadata(monkeypatch):
+    import app
+    from cryptography.fernet import Fernet
+
+    fixture = json.loads((Path(__file__).resolve().parents[1] / "Tests/CrossClient/cross-client.json").read_text())
+    stub = json.loads(fixture["lockedStub"])
+    metadata = json.loads(fixture["metaKeyedProcessing"])
+    share = stub["id"]
+    password = "synthetic recording passphrase"
+    key = app.protected_share_key(password, stub)
+    metadata["room"] = f"{share}-{key}"
+    origin = "https://viewer.example.com"
+    base = f"reel/v/{share}/"
+    seen = []
+    now = [1020]
+
+    def read(_bucket, path):
+        seen.append(path)
+        return {base + "meta.json": stub, base + f"k/{key}/meta.json": metadata}.get(path)
+
+    monkeypatch.setattr(app, "protected_share_metadata", read)
+    monkeypatch.setattr(app.time, "time", lambda: now[0])
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", origin)
+    edge_secret = "fixture-secret-only".ljust(32, "!")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_INGRESS_TOKEN", edge_secret)
+    monkeypatch.delenv("REEL_PROTECTED_SHARE_BUCKET", raising=False)
+    store = FakeStore()
+    client = create_app(store=store).test_client()
+
+    def attempt(candidate=password, source=origin, ip="192.0.2.1", edge=edge_secret, forwarded="203.0.113.1"):
+        return client.post("/protected-share/unlock", json={"id": share, "password": candidate}, headers={
+            "Origin": source, "X-Reel-Share-Edge": edge, "X-Reel-Client-IP": ip, "X-Forwarded-For": forwarded,
+        })
+
+    assert attempt().status_code == 503
+    assert not seen and not store.data
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.delenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE", raising=False)
+    assert attempt().status_code == 503
+    assert not seen and not store.data
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE", "reel")
+    assert attempt().status_code == 503
+    monkeypatch.setenv("REEL_FIREBASE_PROJECT", "example-reel")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_SIGNER", "share-signer@example-reel.iam.gserviceaccount.com")
+    assert attempt().status_code == 503
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", "malformed")
+    assert attempt().status_code == 503
+    assert not seen and not store.data
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", Fernet.generate_key().decode())
+    monkeypatch.setattr(app, "mint_protected_share_grant", lambda *_: "fixture-grant")
+    monkeypatch.setattr(app, "protected_room_is_current", lambda _id, _room: True)
+    assert attempt(source="https://elsewhere.example.com").status_code == 403
+    assert attempt(edge="spoofed-edge").status_code == 403
+    assert attempt(candidate="").status_code == 400
+    assert not seen and not store.data
+
+    for _ in range(app.SHARE_CLIENT_LIMIT):
+        assert attempt(candidate="wrong synthetic passphrase").status_code == 404
+    prior_reads = len(seen)
+    blocked = attempt(forwarded="198.51.100.18")
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) == app.SHARE_CLIENT_WINDOW
+    assert blocked.headers["Cache-Control"] == "no-store"
+    assert len(seen) == prior_reads
+    assert attempt(ip="192.0.2.2").status_code == 200
+    assert store.load("share-unlock/recording/" + share)[0]["count"] == app.SHARE_CLIENT_LIMIT
+
+    monkeypatch.setattr(app, "SHARE_ATTEMPT_LIMIT", app.SHARE_CLIENT_LIMIT)
+    blocked = attempt(ip="192.0.2.3")
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) == app.SHARE_ATTEMPT_WINDOW
+
+    now[0] += app.SHARE_ATTEMPT_WINDOW
+    success = attempt()
+    assert success.status_code == 200 and success.json["metadata"] == metadata
+    assert success.json["mediaGateway"] is True and success.json["grant"] == "fixture-grant"
+    assert success.headers["Cache-Control"] == "no-store"
+
+    for invalid in (stub, {**metadata, "room": f"{share}-{'b' * 32}"}):
+        monkeypatch.setattr(app, "protected_share_metadata", lambda _bucket, path: stub if path == base + "meta.json" else invalid)
+        assert attempt().status_code == 404
+
+
+def test_protected_share_state_failure_prevents_metadata_read(monkeypatch):
+    import app
+    from cryptography.fernet import Fernet
+
+    class UnavailableStore(FakeStore):
+        def cas(self, key, state, generation, **kwargs):
+            raise PreconditionFailed("conflict")
+
+    share = "r2" + "1" * 38
+    origin = "https://viewer.example.com"
+    seen = []
+
+    def read(_bucket, path):
+        seen.append(path)
+        return {"id": share, "locked": True}
+
+    monkeypatch.setattr(app, "protected_share_metadata", read)
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", origin)
+    edge_secret = "fixture-secret-only".ljust(32, "!")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_INGRESS_TOKEN", edge_secret)
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE", "reel")
+    monkeypatch.setenv("REEL_FIREBASE_PROJECT", "example-reel")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_SIGNER", "share-signer@example-reel.iam.gserviceaccount.com")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", Fernet.generate_key().decode())
+    response = create_app(store=UnavailableStore()).test_client().post(
+        "/protected-share/unlock", json={"id": share, "password": "fixture passphrase"},
+        headers={"Origin": origin, "X-Reel-Share-Edge": edge_secret, "X-Reel-Client-IP": "192.0.2.1"}
+    )
+    assert response.status_code == 503
+    assert seen == []
+
+
+def test_share_metadata_checks_expiry_and_pins_object_and_metadata_versions(monkeypatch):
+    from app import protected_share_metadata
+    from google.cloud import storage
+
+    observed = []
+
+    class Blob:
+        generation = 8
+        metageneration = 3
+        size = 100
+        metadata = {}
+
+        def reload(self, **kwargs):
+            assert kwargs == {"timeout": 2, "retry": None}
+
+        def download_as_bytes(self, **kwargs):
+            observed.append(kwargs)
+            return b'{"locked":true}'
+
+    blob = Blob()
+    monkeypatch.setattr(storage, "Client", lambda: SimpleNamespace(
+        bucket=lambda _: SimpleNamespace(blob=lambda _: blob)
+    ))
+    assert protected_share_metadata("example-reel", "fixture") == {"locked": True}
+    assert observed == [{"if_generation_match": 8, "if_metageneration_match": 3, "timeout": 2, "retry": None}]
+
+    blob.metadata = {"expiresAt": "1"}
+    assert protected_share_metadata("example-reel", "fixture") is None
+    assert len(observed) == 1
+
+    def replaced(**kwargs):
+        raise PreconditionFailed("metadata changed")
+
+    blob.metadata = {}
+    blob.download_as_bytes = replaced
+    assert protected_share_metadata("example-reel", "fixture") is None
+
+
+def test_share_grant_signs_only_the_validated_room_with_expiring_claims(monkeypatch):
+    import app
+    from cryptography.fernet import Fernet
+    import google.auth
+    from google.auth import iam, jwt
+
+    fixture = json.loads((Path(__file__).resolve().parents[1] / "Tests/CrossClient/cross-client.json").read_text())
+    stub = json.loads(fixture["lockedStub"])
+    metadata = json.loads(fixture["metaKeyedProcessing"])
+    recording = stub["id"]
+    password = "synthetic recording passphrase"
+    key = app.protected_share_key(password, stub)
+    metadata["room"] = f"{recording}-{key}"
+    now = 1700000000
+    metadata["expiresAt"] = "2023-11-14T22:15:00Z"
+    expected_expiry = (now + 100) * 1000
+    origin = "https://viewer.example.com"
+    signer = "share-signer@example-reel.iam.gserviceaccount.com"
+    edge_secret = "fixture-secret-only".ljust(32, "!")
+    created = []
+
+    class TestSigner:
+        key_id = "fixture-key-id"
+
+        def sign(self, value):
+            created.append(value)
+            return b"fixture-signature"
+
+    monkeypatch.setattr(google.auth, "default", lambda **_: (None, "example-reel"))
+
+    def get_signer(_request, _credentials, email):
+        assert email == signer
+        return TestSigner()
+
+    monkeypatch.setattr(iam, "Signer", get_signer)
+    monkeypatch.setattr(app.time, "time", lambda: now)
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", origin)
+    monkeypatch.setenv("REEL_FIREBASE_PROJECT", "example-reel")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_INGRESS_TOKEN", edge_secret)
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_SIGNER", signer)
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", Fernet.generate_key().decode())
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE", "reel")
+    monkeypatch.setattr(app, "protected_room_is_current", lambda _id, _room: True)
+    monkeypatch.setattr(app, "protected_share_metadata", lambda _bucket, path: metadata if "/k/" in path else stub)
+
+    client = create_app(store=FakeStore()).test_client()
+    request_data = {"id": recording, "password": password}
+    headers = {"Origin": origin, "X-Reel-Share-Edge": edge_secret, "X-Reel-Client-IP": "192.0.2.1"}
+
+    result = client.post("/protected-share/unlock", json=request_data, headers=headers)
+    assert result.status_code == 200 and result.json["metadata"] == metadata
+    assert result.json["grantExpiresAt"] == expected_expiry
+    token = jwt.decode(result.json["grant"], verify=False)
+    assert token["iss"] == token["sub"] == signer
+    assert token["iat"] == now and token["exp"] == expected_expiry // 1000
+    assert token["claims"] == {"reelShareRoom": metadata["room"], "reelShareExpiresMillis": expected_expiry}
+    assert len(created) == 1
+
+    metadata["room"] = "mismatched-room"
+    assert client.post("/protected-share/unlock", json=request_data, headers=headers).status_code == 404
+    assert len(created) == 1
+
+
+def test_same_site_media_uses_scoped_cookie_ranges_and_legacy_playlist_paths(monkeypatch):
+    import io
+    import app
+    from cryptography.fernet import Fernet
+
+    fixture = json.loads((Path(__file__).resolve().parents[1] / "Tests/CrossClient/cross-client.json").read_text())
+    stub = json.loads(fixture["lockedStub"])
+    metadata = json.loads(fixture["metaKeyedProcessing"])
+    recording = stub["id"]
+    old_fixture_key = metadata["room"].removeprefix(recording + "-")
+    password = "synthetic recording passphrase"
+    key = app.protected_share_key(password, stub)
+    metadata["room"] = f"{recording}-{key}"
+    playlist_contents = fixture["playlistEvent"].replace(old_fixture_key, key).encode()
+    bucket = "demo-reel.firebasestorage.app"
+    origin = "https://viewer.example.com"
+    base = "/protected-share/media/" + recording + "/"
+    media_host = "https://media.example.com"
+    edge_secret = "fixture-secret-only".ljust(32, "!")
+    seen = []
+
+    class MediaBlob:
+        def __init__(self, value):
+            self.value = value
+            self.size = len(value)
+            self.generation = 9
+            self.metageneration = 2
+
+        def download_as_bytes(self, **kwargs):
+            assert kwargs["if_generation_match"] == 9
+            assert kwargs["if_metageneration_match"] == 2
+            return self.value
+
+        def open(self, mode, **kwargs):
+            assert mode == "rb"
+            return io.BytesIO(self.download_as_bytes(**kwargs))
+
+    def get_blob(request_bucket, path):
+        assert request_bucket == bucket
+        seen.append(path)
+        if path.endswith("/video.mp4"):
+            return MediaBlob(b"0123456789")
+        return MediaBlob(playlist_contents)
+
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", origin)
+    monkeypatch.setenv("REEL_FIREBASE_PROJECT", "example-reel")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", bucket)
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_INGRESS_TOKEN", edge_secret)
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_SIGNER", "share-signer@example-reel.iam.gserviceaccount.com")
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_MEDIA_SECRET", Fernet.generate_key().decode())
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_FIRESTORE_DATABASE", "reel")
+    monkeypatch.setattr(app, "protected_room_is_current", lambda _id, _room: True)
+    monkeypatch.setattr(app, "mint_protected_share_grant", lambda *_: "fixture")
+    def metadata_at(_bucket, path):
+        if path == f"reel/v/{recording}/k/{key}/meta.json":
+            return metadata
+        if path == f"reel/v/{recording}/meta.json":
+            return stub
+        return None
+
+    monkeypatch.setattr(app, "protected_share_metadata", metadata_at)
+    monkeypatch.setattr(app, "protected_share_blob", get_blob)
+
+    store = FakeStore()
+    client = create_app(store=store).test_client()
+    assert client.get(base + "video.mp4", base_url=media_host).status_code == 404
+    assert seen == []
+    headers = {"Origin": origin, "X-Reel-Share-Edge": edge_secret, "X-Reel-Client-IP": "192.0.2.1"}
+    assert client.post("/protected-share/unlock", base_url=media_host, json={"id": recording, "key": key}, headers=headers).status_code == 400
+    unlock = client.post("/protected-share/unlock", base_url=media_host, json={"id": recording, "password": password}, headers=headers)
+    assert unlock.status_code == 200 and unlock.json["mediaGateway"] is True
+    assert all(value in unlock.headers["Set-Cookie"] for value in ("Secure", "HttpOnly", "SameSite=Lax", "Path=" + base))
+
+    response = client.get(base + "video.mp4", base_url=media_host, headers={"Range": "bytes=3-5", "Origin": origin})
+    assert response.status_code == 206 and response.data == b"345"
+    assert response.headers["Content-Range"] == "bytes 3-5/10"
+    etag = response.headers["ETag"]
+    same = client.get(base + "video.mp4", base_url=media_host, headers={"Range": "bytes=6-", "If-Range": etag})
+    assert same.status_code == 206 and same.data == b"6789"
+    replacement = client.get(base + "video.mp4", base_url=media_host, headers={"Range": "bytes=6-", "If-Range": '"stale"'})
+    assert replacement.status_code == 200 and replacement.data == b"0123456789"
+    download = client.get(base + "video.mp4?download=1", base_url=media_host)
+    assert download.headers["Content-Disposition"] == 'attachment; filename="recording.mp4"'
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Access-Control-Allow-Credentials"] == "true"
+    assert client.get(base + "video.mp4", base_url=media_host, headers={"Range": "bytes=30-80"}).status_code == 416
+
+    playlist = client.get(base + "video.m3u8", base_url=media_host)
+    assert playlist.status_code == 200
+    assert b'URI="init.mp4"' in playlist.data and b"\nseg00001.m4s\n" in playlist.data
+    assert b"https://" not in playlist.data and key.encode() not in playlist.data
+    registered = []
+    database = object()
+    monkeypatch.setattr(app, "protected_share_firestore", lambda: database)
+    monkeypatch.setattr(app, "protected_room_is_current", lambda _id, _room: True)
+    monkeypatch.setattr(app, "_verified_token", lambda token, _project: {
+        "iss": f"https://securetoken.google.com/{_project}", "aud": _project,
+        "sub": "existing-google-uid", "email": "reader@example.com", "email_verified": token == "valid",
+    })
+    monkeypatch.setattr(app, "register_verified_room_viewer", lambda *args: registered.append(args) or True)
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
+    route = base + "authorize"
+    assert client.post(route, base_url=media_host, headers={"Origin": origin}).status_code == 401
+    assert client.post(route, base_url=media_host, headers={"Origin": origin, "Authorization": "Bearer unverified"}).status_code == 403
+    assert not registered
+    assert client.post(route, base_url=media_host, headers={"Origin": origin, "Authorization": "Bearer valid"}).status_code == 204
+    assert registered[0][:4] == (database, recording, metadata["room"], "existing-google-uid")
+
+    before_renewal = dict(store.data)
+    renewed = client.post(base + "renew", base_url=media_host, headers={"Origin": origin})
+    assert renewed.status_code == 200 and renewed.json["metadata"] == metadata
+    assert store.data == before_renewal
+
+    stub["kdf"]["salt"] = "b" * 32
+    assert client.get(base + "video.mp4", base_url=media_host).status_code == 404
+    assert client.post(base + "renew", base_url=media_host, headers={"Origin": origin}).status_code == 404
+    assert metadata_at(bucket, f"reel/v/{recording}/k/{key}/meta.json") == metadata
+    assert client.post("/protected-share/unlock", base_url=media_host, json={"id": recording, "password": password}, headers=headers).status_code == 404
+
+
+def test_owner_object_status_resolves_absent_optional_files_without_cross_owner_oracle(monkeypatch):
+    import app
+    from google.cloud import storage
+
+    project = "example-reel"
+    nonce = "1" * 32
+    uid = "verified-owner"
+    recording = "r2" + app.sha(f"reel-owner-v2:{uid}:{nonce}")[:38]
+    key = "a" * 32
+    root = f"reel/v/{recording}/"
+    known = {root + "meta.json": {"ownerUid": uid}, root + f"k/{key}/video.mp4": {"ownerUid": uid}}
+    reads = []
+
+    class Blob:
+        def __init__(self, path):
+            self.path = path
+
+        def reload(self, **kwargs):
+            reads.append(self.path)
+            if self.path not in known:
+                raise NotFound("fixture absent")
+            self.metadata = known[self.path]
+
+    monkeypatch.setattr(storage, "Client", lambda: SimpleNamespace(bucket=lambda _: SimpleNamespace(blob=Blob)))
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
+    monkeypatch.setenv("REEL_FIREBASE_PROJECT", project)
+    monkeypatch.setattr(app, "_verified_token", lambda token, _project: {
+        "iss": f"https://securetoken.google.com/{project}", "aud": project, "sub": token,
+        "email": "internal@example.com", "email_verified": True,
+    })
+    client = create_app(store=FakeStore()).test_client()
+    route = "/protected-share/owner-object"
+
+    def probe(file, user, proof=None):
+        return client.post(route, json={"id": recording, "key": key, "file": file, "nonce": proof},
+                           headers={"Authorization": f"Bearer {user}"})
+
+    assert probe("video.mp4", uid).json == {"exists": True}
+    assert probe("thumb.jpg", uid).json == {"exists": False}
+    reads.clear()
+    assert probe("video.mp4", "different-user").status_code == 403
+    assert probe("thumb.jpg", "different-user", nonce).status_code == 403
+    assert reads == [root + "meta.json"] * 2
+
+    del known[root + "meta.json"]
+    assert probe("thumb.jpg", uid).status_code == 403
+    assert probe("thumb.jpg", uid, nonce).json == {"exists": False}
+    assert probe("nested/video.mp4", uid, nonce).status_code == 400
 
 
 class FakeSink:
@@ -390,3 +795,62 @@ def test_cors_origins_are_exact(setup, monkeypatch):
     monkeypatch.setenv("REEL_ALLOWED_ORIGINS", "http://localhost:3000")
     local = client.options("/notion/preview", headers={"Origin": "http://localhost:3000"})
     assert local.status_code == 204
+
+
+def test_owner_expiry_revokes_download_token_in_the_same_conditional_patch(monkeypatch):
+    import app
+    from google.api_core.exceptions import PreconditionFailed
+
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.setattr(app, "verified_share_user", lambda value: value.removeprefix("Bearer "))
+    patches = []
+    loaded = []
+
+    class Blob:
+        generation = 9
+        cache_control = "public, max-age=3600"
+
+        def __init__(self):
+            self.metageneration = 3 + len(loaded)
+            self.metadata = {"ownerUid": "fixture-owner", "firebaseStorageDownloadTokens": "old-token", "other": "untouched"}
+
+        def patch(self, **snapshot):
+            patches.append((dict(self.metadata), self.cache_control, snapshot))
+            if len(patches) == 1:
+                raise PreconditionFailed("object metadata changed")
+
+    def load(bucket, share_id, key, file, uid, nonce):
+        if uid != "fixture-owner":
+            raise app.BridgeError("Recording access denied", 403)
+        assert bucket == "example-reel-media" and key is None and file == "video.mp4"
+        blob = Blob()
+        loaded.append(blob)
+        return blob
+
+    monkeypatch.setattr(app, "load_owned_share_object", load)
+    client = create_app(store=FakeStore()).test_client()
+    body = {"id": "r2abcdefghijklmnopqrst", "nonce": None, "key": None, "file": "video.mp4", "expiresAt": "1000"}
+    route = "/protected-share/owner-access"
+    assert client.post(route, json=body, headers={"Authorization": "Bearer another-user"}).status_code == 403
+    assert client.post(route, json={**body, "file": "../other"}).status_code == 400
+    assert not patches
+    assert client.post(route, json=body, headers={"Authorization": "Bearer fixture-owner"}).status_code == 204
+    assert len(patches) == 2
+    for generation, (metadata, cache, snapshot) in enumerate(patches, start=3):
+        assert metadata == {"ownerUid": "fixture-owner", "firebaseStorageDownloadTokens": None,
+                            "expiresAt": "1000", "other": "untouched"}
+        assert cache == "private, no-store"
+        assert snapshot["if_generation_match"] == 9 and snapshot["if_metageneration_match"] == generation
+
+
+def test_required_upload_finalization_cannot_succeed_for_absent_expiring_object(monkeypatch):
+    import app
+
+    monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
+    monkeypatch.setattr(app, "verified_share_user", lambda _: "owner")
+    monkeypatch.setattr(app, "load_owned_share_object", lambda *_: None)
+    client = create_app(store=FakeStore()).test_client()
+    body = {"id": "syntheticshare0001", "nonce": None, "key": None, "file": "video.mp4", "expiresAt": "1000"}
+    route = "/protected-share/owner-access"
+    assert client.post(route, json=body).status_code == 204
+    assert client.post(route, json={**body, "required": True}).status_code == 404

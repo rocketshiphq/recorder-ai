@@ -523,8 +523,32 @@ export class Publisher {
     return new Blob([remux(init, segs, row.codecs, r.trim)], { type: "video/mp4" });
   }
 
+  async prepareProtectedRoom(r, storage) {
+    if (this.cfg.protectedShareUnlock !== true) return;
+    const transition = (await store.getRow(r.id))?.protectedRoomTransition;
+    if (!r.access.key && !transition) return;
+    const room = C.recordingRoom(r);
+    if (transition?.target !== room) {
+      if (transition) throw new Error("Resume the pending recording access change first.");
+    } else if (transition?.activated) {
+      return;
+    }
+    const session = storage.session;
+    if (!session) throw new Error("Sign in as the publishing account to update sharing.");
+    const firestore = this.firestore(session);
+    await firestore.ensureRoom(room, r.createdAt, r.access.expiresAt, r.viewCount || 0, r.recordingNonce);
+    if (transition) {
+      const ended = new Date(0);
+      await concurrently(transition.files, 8, f => storage.setExpiry(ended, r.shareID, f, transition.previousKey));
+      await firestore.setExpiry(transition.previous, ended);
+    }
+    await firestore.activateShareRoom(r.shareID, room, transition?.previous ?? null);
+    if (transition) await store.updateRow(r.id, { protectedRoomTransition: { ...transition, activated: true } });
+  }
+
   /** meta.json at the recording's location, plus the locked stub for protected recordings. */
   async uploadMeta(r, status, storage, owner) {
+    await this.prepareProtectedRoom(r, storage);
     const options = { expiresAt: r.access.expiresAt };
     await storage.upload(r.shareID, C.File.meta, C.encodeJSON(C.remoteMeta(r, status, owner, APP)), { key: r.access.key, options });
     if (r.access.key && r.access.passwordSalt) {
@@ -548,17 +572,24 @@ export class Publisher {
   async applyAccess(recording, password, expiresAt, { expectedOwnerUID = null, consentIsCurrent = null } = {}) {
     if (this.uploads.has(recording.id)) await this.uploads.get(recording.id);
     let r = this.library.get(recording.id);
-    const old = { ...r.access };
+    const stage = this.cfg.protectedShareUnlock === true;
+    const pending = stage ? (await store.getRow(r.id))?.protectedRoomTransition : null;
+    const old = pending?.previousAccess ?? { ...r.access };
     const next = { ...r.access, expiresAt };
-    if (password.remove) { next.key = null; next.passwordSalt = null; }
-    if (password.set != null) {
-      if (password.set.length < C.ACCESS.minimumPasswordLength) throw new Error(`Use at least ${C.ACCESS.minimumPasswordLength} characters.`);
-      const salt = C.newSalt();
-      const key = await C.deriveKey(password.set, salt);
-      if (!key) throw new Error("Couldn't derive a key from that password.");
-      next.key = key; next.passwordSalt = salt;
+    if (pending) {
+      next.expiresAt = expiresAt = r.access.expiresAt;
+      if (C.recordingRoom(r) !== pending.target) throw new Error("Saved recording access is inconsistent.");
+    } else {
+      if (password.remove) { next.key = null; next.passwordSalt = null; }
+      if (password.set != null) {
+        if ([...password.set].length < C.ACCESS.minimumPasswordLength) throw new Error(`Use at least ${C.ACCESS.minimumPasswordLength} characters.`);
+        const salt = C.newSalt();
+        const key = await C.deriveKey(password.set, salt);
+        if (!key) throw new Error("Couldn't derive a key from that password.");
+        next.key = key; next.passwordSalt = salt;
+      }
     }
-    if (!C.mayHaveRemote(r.upload)) { r.access = next; await this.library.update(r); return; }
+    if (!pending && !C.mayHaveRemote(r.upload)) { r.access = next; await this.library.update(r); return; }
     let s = await this.session();
     if (!s) throw new Error("Sign in to change sharing settings.");
     if (C.isMeeting(r)) {
@@ -580,10 +611,14 @@ export class Publisher {
       return;
     }
     // Move to the new location: re-upload from the local files, then delete the old copy.
-    const oldRoom = C.recordingRoom(r);
-    const oldFiles = await this.remoteFiles(r, old.key);
+    const oldRoom = pending?.previous ?? C.recordingRoom({ ...r, access: old });
+    const oldFiles = pending?.files ?? await this.remoteFiles(r, old.key);
+    const transition = pending ?? (stage ? {
+      previous: oldRoom, previousKey: old.key, previousAccess: old, files: oldFiles,
+      target: C.recordingRoom({ ...r, access: next }),
+    } : null);
     r.access = next; r.playback = { hls: false, mp4: false }; r.trimmedUploaded = false; r.upload = "pending";
-    await this.library.update(r);
+    await this.library.update(r, transition ? { protectedRoomTransition: transition } : undefined);
     s.assertCurrent?.();
     if (next.key) await this.uploadMeta(r, "processing", storage, this.owner(s));   // stub replaces the open meta right away
     s.assertCurrent?.();
@@ -594,7 +629,13 @@ export class Publisher {
     const stale = oldFiles.filter((f) => !(old.key == null && f === C.File.meta));
     await storage.delete(r.shareID, stale, old.key);
     if (old.key == null) await store.updateRow(r.id, { progress: null });   // segments deleted with the old copy
-    await this.firestore(s).migrate(oldRoom, C.recordingRoom(after), r.createdAt, expiresAt, r.recordingNonce).catch(() => {});
+    const migration = this.firestore(s).migrate(oldRoom, C.recordingRoom(after), r.createdAt, expiresAt, r.recordingNonce);
+    if (transition) {
+      await migration;
+      await store.updateRow(r.id, { protectedRoomTransition: null });
+    } else {
+      await migration.catch(() => {});
+    }
   }
 
   /** Every object a recording may have at a location (segments only exist for open ones). */

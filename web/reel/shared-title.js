@@ -12,21 +12,24 @@ export function displayedSharedTitle(override, fallback) {
 
 // The protected room is located using the same password derivation as playback.
 // Nothing derived here is persisted or put in navigation URLs.
-export async function resolveTitleRoom(id, password, config) {
+export async function resolveTitleRoom(id, password, config, getIdToken) {
   async function metadata(key) {
-    const response = await fetch(downloadURL(id, File.meta, key, config), { cache: "no-store" });
+    const headers = key && config.protectedShareUnlock === true && getIdToken
+      ? { Authorization: "Firebase " + await getIdToken() } : undefined;
+    const response = await fetch(downloadURL(id, File.meta, key, config), { cache: "no-store", headers });
     if (!response.ok) throw new Error(key ? "Wrong password, or this share is no longer available." : "This share is unavailable or expired.");
     return response.json();
   }
   let meta = await metadata(null), expected = id;
-  if (meta.locked) {
+  const protectedShare = meta.locked === true;
+  if (protectedShare) {
     if (!password) throw new Error("Enter this recording’s password to rename its shared title.");
     const kdf = meta.kdf;
     if (kdf?.name !== "PBKDF2" || kdf.hash !== "SHA-256" || !/^[a-f0-9]{32}$/.test(kdf.salt) || !Number.isInteger(kdf.iterations) || kdf.iterations < 1 || kdf.iterations > 1000000 || kdf.keyBytes !== 16) throw new Error("This share’s password settings are unsupported.");
     const key = await deriveKey(password, kdf.salt, kdf.iterations, kdf.keyBytes);
     expected = roomFor(id, key); meta = await metadata(key);
   }
-  if (meta.id !== id || meta.room !== expected || meta.locked || (meta.expiresAt && Date.parse(meta.expiresAt) <= Date.now())) throw new Error("This recording has no available shared room.");
+  if (meta.id !== id || meta.room !== expected || (protectedShare ? meta.locked !== true || "kdf" in meta : !!meta.locked) || (meta.expiresAt && Date.parse(meta.expiresAt) <= Date.now())) throw new Error("This recording has no available shared room.");
   return expected;
 }
 

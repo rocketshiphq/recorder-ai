@@ -23,8 +23,27 @@ service cloud.firestore {
       return !('expiresAt' in v) || v.expiresAt == null || request.time < v.expiresAt;
     }
     function isOwnerOf(v) { return isReelUser() && v.ownerUid == request.auth.uid; }
+    function activeProtectedRoom(room) {
+      let recording = room.split('-')[0];
+      let path = /databases/$(database)/documents/protectedShareRooms/$(recording);
+      return exists(path) && get(path).data.room == room;
+    }
+    function hasGuestShareGrant(room) {
+      return request.auth != null && ('reelShareRoom' in request.auth.token)
+        && request.auth.token.reelShareRoom == room && ('reelShareExpiresMillis' in request.auth.token)
+        && request.auth.token.reelShareExpiresMillis is int
+        && request.time.toMillis() < request.auth.token.reelShareExpiresMillis;
+    }
+    function hasSignedInShareGrant(room) {
+      let path = /databases/$(database)/documents/protectedShareRooms/$(room.split('-')[0])/viewers/$(request.auth.uid);
+      return isReelUser() && exists(path) && get(path).data.room == room && request.time < get(path).data.expiresAt;
+    }
+    function canReadRoom(room) {
+      return !false /* __REQUIRE_SHARE_GRANT__ */ || !room.matches('^[a-z0-9]{16,40}-[a-f0-9]{32}$')
+        || (request.auth != null && activeProtectedRoom(room) && (hasGuestShareGrant(room) || hasSignedInShareGrant(room)));
+    }
     function roomOpen(room) {
-      return exists(videoPath(room)) && notExpired(get(videoPath(room)).data);
+      return canReadRoom(room) && exists(videoPath(room)) && notExpired(get(videoPath(room)).data);
     }
     function isRoomOwner(room) {
       return exists(videoPath(room)) && isOwnerOf(get(videoPath(room)).data);
@@ -154,8 +173,23 @@ service cloud.firestore {
       allow create, update: if ownsLibrary() && validPreference(request.resource.data);
     }
 
+    match /protectedShareRooms/{recording} {
+      function ownsNextRoom() {
+        let next = request.resource.data;
+        return false /* __REQUIRE_SHARE_GRANT__ */ && isReelUser()
+          && next.keys().hasOnly(['room', 'ownerUid']) && next.ownerUid == request.auth.uid
+          && validRoom(next.room) && next.room.split('-')[0] == recording && isRoomOwner(next.room);
+      }
+      allow get: if isReelUser() && (resource == null || isOwnerOf(resource.data));
+      allow create: if ownsNextRoom();
+      allow update: if isOwnerOf(resource.data) && ownsNextRoom();
+      match /viewers/{viewer} {
+        allow read, write: if false;
+      }
+    }
+
     match /videos/{room} {
-      allow get: if notExpired(resource.data) || isOwnerOf(resource.data);
+      allow get: if (canReadRoom(room) && notExpired(resource.data)) || isOwnerOf(resource.data);
       allow list: if false;
       allow create: if validRoom(room) && isReelUser()
         && request.resource.data.keys().hasOnly(['ownerUid', 'createdAt', 'views', 'expiresAt', 'titleOverride', 'recordingNonce'])
@@ -173,7 +207,7 @@ service cloud.firestore {
           && validTitleOverride(request.resource.data)
           && request.resource.data.views is int
           && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['titleOverride']) || notExpired(resource.data)))
-        || (notExpired(resource.data)
+        || (canReadRoom(room) && notExpired(resource.data)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views'])
           && request.resource.data.views == resource.data.views + 1);
       allow delete: if isOwnerOf(resource.data);

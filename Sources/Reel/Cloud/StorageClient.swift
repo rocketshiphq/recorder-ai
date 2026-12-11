@@ -24,7 +24,7 @@ struct StorageClient {
             do {
                 let req = requests.multipartUpload(shareID: shareID, file: file, location: location, data: data, options: options)
                 _ = try await self.data(for: req, what: file.rawValue)
-                return
+                break
             } catch let e as CloudError where e.isPermanent {
                 throw e
             } catch {
@@ -34,6 +34,7 @@ struct StorageClient {
                 try await Task.sleep(for: .seconds(min(8, 0.5 * pow(2, Double(attempt)))))
             }
         }
+        try await finalizeAccess(shareID: shareID, file: file, location: location, options: options)
     }
 
     func upload(fileURL: URL, shareID: String, file: RemoteFile, location: RemoteLocation = .open,
@@ -69,13 +70,29 @@ struct StorageClient {
             }
             progress(Double(range.upperBound) / Double(max(total, 1)))
         }
+        try await finalizeAccess(shareID: shareID, file: file, location: location, options: options)
+    }
+
+    private func finalizeAccess(shareID: String, file: RemoteFile, location: RemoteLocation,
+                                options: StorageRequests.ObjectOptions) async throws {
+        if let request = requests.protectedOwnerObjectAccess(shareID: shareID, file: file, location: location,
+                                                             recordingNonce: options.recordingNonce,
+                                                             changeExpiry: options.expiresAt != nil, expiresAt: options.expiresAt,
+                                                             requireObject: true) {
+            _ = try await data(for: request, what: "secure \(file.rawValue)")
+        }
     }
 
     /// Sets or clears `expiresAt` on an existing object. Missing objects are skipped.
     func setExpiry(_ expiresAt: Date?, shareID: String, file: RemoteFile, location: RemoteLocation, recordingNonce: String?) async throws {
         try requirePublisher(shareID: shareID, recordingNonce: recordingNonce)
+        if let request = requests.protectedOwnerObjectAccess(shareID: shareID, file: file, location: location,
+                                                             recordingNonce: recordingNonce, changeExpiry: true, expiresAt: expiresAt) {
+            _ = try await data(for: request, what: "update \(file.rawValue) access")
+            return
+        }
         // Like DELETE, a PATCH on a missing object is denied (403) by the rules, not 404.
-        guard try await exists(shareID: shareID, file: file, location: location) else { return }
+        guard try await exists(shareID: shareID, file: file, location: location, recordingNonce: recordingNonce) else { return }
         let (body, resp) = try await session.data(for: requests.updateMetadata(shareID: shareID, file: file, location: location, expiresAt: expiresAt, recordingNonce: recordingNonce))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 404 { return }
@@ -94,24 +111,33 @@ struct StorageClient {
     /// Whether an object exists, using the owner's credentials (works for expired objects too).
     /// Note: the rules answer 403 for missing objects on authenticated metadata reads only when
     /// `resource` is needed; a public 404 means missing.
-    func exists(shareID: String, file: RemoteFile, location: RemoteLocation) async throws -> Bool {
+    func exists(shareID: String, file: RemoteFile, location: RemoteLocation, recordingNonce: String? = nil) async throws -> Bool {
         let (_, resp) = try await session.data(for: requests.getMetadata(shareID: shareID, file: file, location: location))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 404 { return false }
         if (200..<300).contains(code) { return true }
+        if code == 403,
+           let probe = requests.protectedOwnerObjectStatus(shareID: shareID, file: file, location: location, recordingNonce: recordingNonce) {
+            let (data, verified) = try await session.data(for: probe)
+            if let http = verified as? HTTPURLResponse, http.statusCode == 200,
+               let json = try JSONSerialization.jsonObject(with: data) as? [String: Bool],
+               let exists = json["exists"] { return exists }
+        }
         throw CloudError.message("Couldn't check \(file.rawValue) (HTTP \(code))")
     }
 
     /// Deletes the given objects (missing ones are fine), 8 at a time.
-    func delete(shareID: String, files: [RemoteFile], location: RemoteLocation) async throws {
+    func delete(shareID: String, files: [RemoteFile], location: RemoteLocation, recordingNonce: String? = nil) async throws {
         let client = self
-        try await Self.concurrently(files, width: 8) { f in try await client.deleteOne(shareID: shareID, file: f, location: location) }
+        try await Self.concurrently(files, width: 8) { f in
+            try await client.deleteOne(shareID: shareID, file: f, location: location, recordingNonce: recordingNonce)
+        }
     }
 
-    private func deleteOne(shareID: String, file: RemoteFile, location: RemoteLocation) async throws {
+    private func deleteOne(shareID: String, file: RemoteFile, location: RemoteLocation, recordingNonce: String?) async throws {
         // DELETE on a missing object is denied (403) by the rules rather than 404, so check
         // existence first (as the owner, so expired objects are still found).
-        guard try await exists(shareID: shareID, file: file, location: location) else { return }
+        guard try await exists(shareID: shareID, file: file, location: location, recordingNonce: recordingNonce) else { return }
         let (_, resp) = try await session.data(for: requests.delete(shareID: shareID, file: file, location: location))
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) || code == 404 else {

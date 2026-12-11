@@ -41,6 +41,36 @@ class OrganizationConfigurationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render(source, root=root)
 
+    def test_protected_share_metadata_gateway_requires_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = json.loads((ROOT / "organization.example.json").read_text())
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            env = root / ".reel/backend.env"
+            browser = root / "web/organization.json"
+            self.assertNotIn("REEL_PROTECTED_SHARE_BUCKET", env.read_text())
+            self.assertNotIn("protectedShareUnlock", json.loads(browser.read_text()))
+
+            config.update(protectedShareUnlock=True, protectedShareServiceURL="https://meeting.example.com")
+            source.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "canonical viewer HTTPS origin"):
+                render(source, root=root)
+            config["protectedShareServiceURL"] = config["viewerBase"]
+            config["allowedOrigins"].append(config["viewerBase"])
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            self.assertIn(f"REEL_PROTECTED_SHARE_BUCKET={config['bucket']}", env.read_text())
+            self.assertIn(f"REEL_PROTECTED_SHARE_FIRESTORE_DATABASE={config['firestoreDatabase']}", env.read_text())
+            self.assertIs(json.loads(browser.read_text())["protectedShareUnlock"], True)
+            rules = root / ".reel/firebase/storage.rules"
+            self.assertIn("false /* __REQUIRE_SHARE_GRANT__ */", rules.read_text())
+            config["protectedShareRules"] = True
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            self.assertNotIn("__REQUIRE_SHARE_GRANT__", rules.read_text())
+
     def test_second_organization_clients_rules_and_backend_match(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

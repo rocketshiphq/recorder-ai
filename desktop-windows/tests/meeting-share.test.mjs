@@ -9,7 +9,8 @@ import { createMeetingShare } from '../src/meeting-share.mjs';
 const org = { projectID:'demo-reel', bucket:'demo-reel.firebasestorage.app', apiKey:'test-key',
   viewerBase:'https://record.example', viewerPath:'v', allowedEmailDomain:'example.com', firestoreDatabase:'reel' };
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
-async function fixture(t, { ensureRoom = async () => {}, uploadLarge = async () => {}, upload = async () => {}, upsert = async () => {} } = {}) {
+async function fixture(t, { ensureRoom = async () => {}, uploadLarge = async () => {}, upload = async () => {},
+  upsert = async () => {}, activateShareRoom = async () => {}, gateway = false } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 'reel-meeting-share-'));
   t.after(() => rm(dir, { recursive:true, force:true }));
   const file = path.join(dir, 'meeting.mp4'); await writeFile(file, Buffer.from('synthetic video bytes'));
@@ -41,7 +42,7 @@ async function fixture(t, { ensureRoom = async () => {}, uploadLarge = async () 
     },
   };
   const auth = { getProfile:() => profile, getIdToken:async()=>{ if (!profile) throw Error('signed out'); return 'synthetic-token'; } };
-  const shareAPI = createMeetingShare({ auth, store, org, copy:value=>copies.push(value),
+  const shareAPI = createMeetingShare({ auth, store, org: { ...org, protectedShareUnlock: gateway }, copy:value=>copies.push(value),
     storageFactory:(session,cfg,nonce) => ({
       async uploadLarge(id,file,blob,options) { calls.push(['video',id,file,blob.size,options,nonce]); await uploadLarge({session,blob,options}); },
       async upload(id,file,data,options) { calls.push(['meta',id,file,data,nonce,options]); await upload({session,data,options}); },
@@ -50,6 +51,7 @@ async function fixture(t, { ensureRoom = async () => {}, uploadLarge = async () 
     }),
     firestoreFactory:session => ({
       async ensureRoom(...args) { calls.push(['room',...args]); await ensureRoom({session}); },
+      async activateShareRoom(...args) { calls.push(['activate',...args]); await activateShareRoom(...args); },
       async ownsRoom(room) { calls.push(['owns-room',room]); return true; },
       async setExpiry(room,at) { calls.push(['room-expiry',room,at]); },
       async migrate(...args) { calls.push(['migrate',...args]); },
@@ -209,6 +211,36 @@ test('published links keep their URL while access changes stage safely and resum
   assert.equal(open.share.access.key,null);assert.equal(open.share.access.passwordSalt,null);
   assert.ok(f.calls.some(call=>call[0]==='video'&&call[4].key===null&&call[4].options.expiresAt instanceof Date),
     'Password removal stages public media with an expiry before activation.');
+});
+
+test('staged publisher activates the exact current room before writing a protected stub and preserves retry state', async t => {
+  let failed = false;
+  const f = await fixture(t, { gateway: true, activateShareRoom: async (_id, _room, previous) => {
+    if (previous && !failed) { failed = true; throw Error('Concurrent recording access change'); }
+  } });
+  const args = { ownerUserID:'owner-a', id:'a'.repeat(32) };
+  await f.shareAPI.share({ ...args, password:'first fixture passphrase' });
+  const original = (await f.store.getShareRecord(args)).share;
+  const oldRoom = original.shareID + '-' + original.access.key;
+  const initialActivation = f.calls.findIndex(call => call[0] === 'activate');
+  assert.deepEqual(f.calls[initialActivation], ['activate', original.shareID, oldRoom]);
+  assert.ok(initialActivation < f.calls.findIndex(call => call[0] === 'meta'));
+
+  f.calls.length = 0;
+  await assert.rejects(f.shareAPI.updateAccess({ ...args, password:'second fixture passphrase' }), /Concurrent/);
+  const pending = (await f.store.getShareRecord(args)).share.accessUpdate;
+  const newRoom = original.shareID + '-' + pending.to.key;
+  const failedActivation = f.calls.findIndex(call => call[0] === 'activate');
+  assert.deepEqual(f.calls[failedActivation], ['activate', original.shareID, newRoom, oldRoom]);
+  assert.ok(f.calls.findIndex(call => call[0] === 'room-expiry') < failedActivation);
+  assert.equal(f.calls.some(call => call[0] === 'meta'), false);
+
+  f.calls.length = 0;
+  await f.shareAPI.updateAccess(args);
+  const successfulActivation = f.calls.findIndex(call => call[0] === 'activate');
+  assert.deepEqual(f.calls[successfulActivation], ['activate', original.shareID, newRoom, oldRoom]);
+  assert.ok(successfulActivation < f.calls.findIndex(call => call[0] === 'meta'));
+  assert.equal((await f.store.getShareRecord(args)).share.access.key, pending.to.key);
 });
 
 test('Windows protected shares reject passwords shorter than 12 characters before binding', async t => {

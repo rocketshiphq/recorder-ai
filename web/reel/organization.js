@@ -31,6 +31,8 @@ export function organizationConfig(value) {
       if (value[field] !== url.origin || !(url.protocol === "https:" || (local && url.protocol === "http:"))) return null;
     } catch { return null; }
   }
+  if (value.protectedShareServiceURL !== undefined && (value.protectedShareServiceURL !== value.viewerBase
+      || !value.protectedShareServiceURL.startsWith("https://"))) return null;
   try {
     const notes = new URL(value.notesBaseURL);
     const local = ["localhost", "127.0.0.1", "[::1]"].includes(notes.hostname);

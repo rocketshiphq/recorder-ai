@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { FirestoreClient } from "../../web/reel/cloud.js";
+import { FirestoreClient, StorageClient } from "../../web/reel/cloud.js";
 import { Publisher } from "../../web/reel/publisher.js";
 
 const id = "abcdefghij0123456789";
@@ -117,4 +117,60 @@ test("invalid or nonowned title overrides never migrate", async (t) => {
     assert.ok(!calls.some((r) => r.url.includes("updateMask.fieldPaths=titleOverride")));
     t.mock.restoreAll();
   }
+});
+
+test("protected publisher room activation compares the previous room and Firestore update time", async t => {
+  const client = new FirestoreClient(session);
+  const oldRoom = id + "-" + "1".repeat(32);
+  const nextRoom = id + "-" + "2".repeat(32);
+  const updateTime = "2026-12-11T19:00:00.123456Z";
+  const requests = [];
+  let active = oldRoom;
+  let rejectWrite = false;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push({ url: new URL(url), ...options });
+    if (options.method === "GET") return new Response(JSON.stringify({
+      fields: { room: { stringValue: active } }, updateTime,
+    }));
+    if (rejectWrite) return new Response("{}", { status: 412 });
+    active = JSON.parse(options.body).fields.room.stringValue;
+    return new Response("{}");
+  });
+
+  await assert.rejects(client.activateShareRoom(id, nextRoom, id), /another device/);
+  assert.equal(requests.filter(request => request.method === "PATCH").length, 0);
+  rejectWrite = true;
+  await assert.rejects(client.activateShareRoom(id, nextRoom, oldRoom), /activate/);
+  assert.equal(active, oldRoom);
+  rejectWrite = false;
+  await client.activateShareRoom(id, nextRoom, oldRoom);
+  assert.equal(requests.at(-1).url.searchParams.get("currentDocument.updateTime"), updateTime);
+  assert.equal(active, nextRoom);
+  const writes = requests.filter(request => request.method === "PATCH").length;
+  await client.activateShareRoom(id, nextRoom, oldRoom);
+  assert.equal(requests.filter(request => request.method === "PATCH").length, writes);
+});
+
+test("staged Storage upload and expiry scrub download tokens through the signed owner gateway", async (t) => {
+  const key = "a".repeat(32);
+  const nonce = "b".repeat(32);
+  const meetingServiceURL = "https://example.com";
+  const storage = new StorageClient(session, { bucket: "demo-reel", storageOrigin: "https://firebasestorage.googleapis.com", protectedShareUnlock: true, meetingServiceURL }, nonce);
+  const calls = [];
+  const fetcher = t.mock.method(globalThis, "fetch", async (url, request) => {
+    calls.push({ url, ...request });
+    return url === meetingServiceURL + "/protected-share/owner-access" ? new Response(null, { status: 204 }) : new Response("{}");
+  });
+  await storage.upload(id, "meta.json", "{}", { key, attempts: 1 });
+  await storage.setExpiry(new Date(1000), id, "video.mp4");
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].url, /firebasestorage/);
+  assert.match(new TextDecoder().decode(calls[0].body), /"reelShareProtocol":"1:[a-f0-9]{32}"/);
+  for (const call of calls.slice(1)) assert.equal(call.headers.Authorization, "Bearer test-token");
+  assert.deepEqual(JSON.parse(calls[1].body), { id, key, file: "meta.json", nonce, required: true });
+  assert.deepEqual(JSON.parse(calls[2].body), { id, key: null, file: "video.mp4", nonce, expiresAt: "1000" });
+  await storage.upload(id, "meta.json", "{}", { options: { expiresAt: new Date(2000) }, attempts: 1 });
+  assert.deepEqual(JSON.parse(calls[4].body), { id, key: null, file: "meta.json", nonce, required: true, expiresAt: "2000" });
+  fetcher.mock.mockImplementation(async (url) => new Response(null, { status: url.startsWith(meetingServiceURL) ? 503 : 200 }));
+  await assert.rejects(storage.upload(id, "meta.json", "{}", { key, attempts: 1 }), /secure meta.json.*503/);
 });

@@ -14,6 +14,8 @@ public struct CloudConfig: Decodable, Equatable, Sendable {
     public var allowedEmailDomain: String
     public var notesBaseURL: URL
     public var meetingServiceURL: URL
+    public var protectedShareUnlock: Bool?
+    public var protectedShareServiceURL: URL?
     public var deliveryServiceURL: URL
     public var speechServiceURL: URL
     /// Reel's own named Firestore database (comments, reactions, view counts).
@@ -105,6 +107,7 @@ public struct CloudConfig: Decodable, Equatable, Sendable {
               config.googleClientID.hasSuffix(".apps.googleusercontent.com"),
               config.firestoreDatabase.range(of: #"^(?:[a-z][a-z0-9-]*|\(default\))$"#, options: .regularExpression) != nil,
               config.viewerPath.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { return nil }
+        if let service = config.protectedShareServiceURL, service != config.viewerBase || service.scheme != "https" { return nil }
         let services = [config.meetingServiceURL, config.deliveryServiceURL, config.speechServiceURL]
         for endpoint in services + [config.viewerBase, config.notesBaseURL] {
             guard let host = endpoint.host, endpoint.user == nil, endpoint.password == nil else { return nil }
