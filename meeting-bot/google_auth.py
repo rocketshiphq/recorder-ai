@@ -1,4 +1,5 @@
 """Dedicated bot-session restoration; never reads a personal browser profile."""
+import asyncio
 import fcntl
 import json
 import os
@@ -81,20 +82,47 @@ def load_state(client, uri, expected_email):
         raise RuntimeError('google_auth_profile_invalid') from None
 
 
+def _require_account_page(page):
+    location = urlsplit(page.url)
+    if location.scheme == 'https' and location.hostname == 'accounts.google.com':
+        raise RuntimeError('google_auth_sign_in_required')
+    if location.scheme != 'https' or location.hostname != 'myaccount.google.com':
+        raise RuntimeError('google_auth_unexpected_page')
+
+
 async def verify_account(page, expected_email):
-    """Require a fresh signed-in Google account indicator before meeting entry."""
-    try:
-        await page.goto('https://myaccount.google.com/?hl=en', wait_until='domcontentloaded', timeout=15000)
-        if urlsplit(page.url).hostname != 'myaccount.google.com':
-            raise RuntimeError('human_action_required')
-        selector = '[aria-label^="Google Account:"], [aria-label^="Google account:"]'
-        await page.wait_for_selector(selector, state='attached', timeout=5000)
-        labels = [await node.get_attribute('aria-label') for node in await page.locator(selector).all()
-                  if await node.is_visible()]
+    """Retry transient verification errors once, then require a fresh exact account match."""
+    selector = '[aria-label^="Google Account:"]:visible, [aria-label^="Google account:"]:visible'
+    for attempt in range(2):
+        try:
+            await page.goto('https://myaccount.google.com/?hl=en',
+                            wait_until='domcontentloaded', timeout=15000)
+        except Exception:
+            if urlsplit(page.url).hostname == 'accounts.google.com':
+                _require_account_page(page)
+            if attempt == 1:
+                raise RuntimeError('google_auth_navigation_unavailable') from None
+            # Chrome can still be navigating to its error page when goto raises.
+            await asyncio.sleep(.5)
+            continue
+
+        _require_account_page(page)
+        try:
+            await page.wait_for_selector(selector, state='visible', timeout=5000)
+            labels = [await node.get_attribute('aria-label') for node in await page.locator(selector).all()
+                      if await node.is_visible()]
+        except Exception:
+            _require_account_page(page)
+            if attempt == 1:
+                raise RuntimeError('google_auth_indicator_unavailable') from None
+            continue
+
+        _require_account_page(page)
+        if not labels:
+            if attempt == 1:
+                raise RuntimeError('google_auth_indicator_unavailable')
+            continue
         pattern = re.compile(r'(?:^|[\s(<])' + re.escape(expected_email) + r'(?:$|[\s)>])', re.I)
         if len(labels) != 1 or not pattern.search(labels[0] or ''):
             raise RuntimeError('google_auth_account_mismatch')
-    except RuntimeError:
-        raise
-    except Exception:
-        raise RuntimeError('human_action_required') from None
+        return

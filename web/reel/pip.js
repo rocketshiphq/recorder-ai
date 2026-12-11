@@ -7,22 +7,23 @@
 export function pipSupported() { return "documentPictureInPicture" in window; }
 
 const CSS = `
-  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; color: #fff; }
+  html, body { margin: 0; height: 100%; background: var(--reel-media-canvas); overflow: hidden; font: 13px var(--reel-font-ui); color: var(--reel-media-text); }
+  :root { color-scheme: dark; --reel-focus: var(--reel-media-accent); }
   .wrap { position: relative; width: 100%; height: 100%; display: grid; place-items: center; }
-  video, canvas.cam { width: min(100vw, 100vh); height: min(100vw, 100vh); border-radius: 50%; object-fit: cover; transform: scaleX(-1); background: #222; }
-  .nocam { width: min(100vw, 100vh); height: min(100vw, 100vh); border-radius: 50%; background: #1b1b1f; display: grid; place-items: center; color: #aaa; }
+  video, canvas.cam { width: min(100vw, 100vh); height: min(100vw, 100vh); border-radius: 50%; object-fit: cover; transform: scaleX(-1); background: var(--reel-media-surface); }
+  .nocam { width: min(100vw, 100vh); height: min(100vw, 100vh); border-radius: 50%; background: var(--reel-media-surface); display: grid; place-items: center; color: var(--reel-media-text-muted); }
   .bar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 6px; justify-content: center; align-items: center;
-         padding: 8px; flex-wrap: wrap; background: linear-gradient(transparent, rgba(0,0,0,.75)); opacity: 0; transition: opacity .15s; }
+         padding: 8px; flex-wrap: wrap; background: linear-gradient(transparent, color-mix(in srgb, var(--reel-media-black) 75%, transparent)); opacity: 0; transition: opacity .15s; }
   body:hover .bar, body.always .bar, body.countdown .bar, body.paused .bar, .bar:focus-within { opacity: 1; }
-  .bar button { border: 0; border-radius: 999px; padding: 6px 10px; font: inherit; font-weight: 600; cursor: pointer; background: #fff; color: #111; }
-  .bar button.stop { background: #e5484d; color: #fff; }
-  .bar .time { font-variant-numeric: tabular-nums; padding: 0 4px; text-shadow: 0 1px 2px #000; }
-  .count { position: absolute; inset: 0; display: none; place-items: center; font-size: 30vmin; font-weight: 800; text-shadow: 0 2px 12px #000; }
+  .bar button { border: 0; border-radius: 999px; padding: 6px 10px; font: inherit; font-weight: 600; cursor: pointer; background: var(--reel-media-text); color: var(--reel-media-ink); }
+  .bar button.stop { background: var(--reel-recording); color: var(--reel-on-recording); }
+  .bar .time { font-family: var(--reel-font-mono); font-variant-numeric: tabular-nums; padding: 0 4px; text-shadow: 0 1px 2px var(--reel-media-black); }
+  .count { position: absolute; inset: 0; display: none; place-items: center; font-family: var(--reel-font-mono); font-size: 30vmin; font-weight: 700; text-shadow: 0 2px 12px var(--reel-media-black); }
   body.countdown .count { display: grid; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: #e5484d; display: inline-block; }
-  body.paused .dot { background: #f5a524; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--reel-media-accent); display: inline-block; }
+  body.paused .dot { background: var(--reel-warning-indicator); }
   body.compact .wrap > .nocam { display: none; }
-  body.compact .wrap > .nocam:only-child { display: grid; width: 100%; height: 100%; border-radius: 0; color: white; }
+  body.compact .wrap > .nocam:only-child { display: grid; width: 100%; height: 100%; border-radius: 0; color: var(--reel-media-text); }
   body.compact .bar { position: static; opacity: 1; background: none; flex-wrap: nowrap; padding: 4px; }
   body.compact.countdown .bar { visibility: hidden; }
 `;
@@ -35,6 +36,10 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
   if (!pipSupported()) return null;
   const win = await window.documentPictureInPicture.requestWindow({ width: compactControls ? 300 : size, height: compactControls ? 54 : size, disallowReturnToOpener: true });
   const doc = win.document;
+  const theme = doc.createElement("link");
+  theme.rel = "stylesheet";
+  theme.href = new URL("../theme.css?v=20261210-brand", import.meta.url).href;
+  doc.head.appendChild(theme);
   const style = doc.createElement("style"); style.textContent = CSS; doc.head.appendChild(style);
   doc.title = compactControls ? "Tab recording" : "Recorder AI";
   doc.body.classList.toggle("compact", compactControls);

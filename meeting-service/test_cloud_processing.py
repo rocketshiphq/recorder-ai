@@ -49,7 +49,7 @@ def setup(monkeypatch):
     import speech
     bucket, store, tasks, deliveries = Bucket(), FakeStore(), [], []
     monkeypatch.setattr(google.cloud.storage, 'Client', lambda: types.SimpleNamespace(bucket=lambda _: bucket))
-    monkeypatch.setattr(speech, 'transcribe_audio', lambda *args: {'text': 'A clear decision'})
+    monkeypatch.setattr(speech, 'transcribe_audio', lambda *args: {'text': 'A clear decision', 'model': 'configured-model'})
     monkeypatch.setattr(speech, 'summarize_text', lambda *args, **kwargs: {
         'summary': 'The decision', 'has_meeting_content': True,
         'action_items': [{'owner': 'Sam', 'task': 'Share the decision', 'due': ''}],
@@ -224,6 +224,13 @@ def test_attendee_hints_use_execution_snapshot_or_legacy_calendar_context(setup,
     assert keywords == speech.attendee_keywords([owner], expected)
     assert keywords
     assert 'attendee_names' not in deliveries[0][0]
+
+
+def test_cloud_chunk_records_actual_transcription_model(setup):
+    _, bucket, record, *_ = setup
+    assert run(setup) == 'processing'
+    chunk = json.loads(bucket.objects[record['output_prefix'] + 'processing/chunk-0000.json'][0])
+    assert chunk['model'] == 'configured-model'
 
 
 def test_empty_speech_never_summarizes_or_delivers(setup, monkeypatch):

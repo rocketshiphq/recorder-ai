@@ -120,6 +120,34 @@ class OrganizationConfigurationTests(unittest.TestCase):
             self.assertEqual(deployment["firestore"], [{"database": "team-notes", "rules": ".reel/firebase/firestore.rules"}])
             self.assertEqual(deployment["storage"], [{"target": "main", "rules": ".reel/firebase/storage.rules"}])
 
+    def test_legacy_capture_redirect_keeps_an_original_origin_recovery_route(self):
+        config = json.loads((ROOT / "organization.example.json").read_text())
+        target = "https://team.example/record"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            default = json.loads((root / "firebase.local.json").read_text())["hosting"][0]
+            self.assertNotIn("/record", {rule["source"] for rule in default["redirects"]})
+            self.assertNotIn("/record-local", {rule["source"] for rule in default["rewrites"]})
+
+            source.write_text(json.dumps(config | {"legacyCaptureRedirectURL": target}))
+            render(source, root=root)
+            routes = json.loads((root / "firebase.local.json").read_text())["hosting"][0]
+            self.assertEqual(routes["redirects"][:2], [
+                {"source": "/record", "destination": target, "type": 302},
+                {"source": "/record.html", "destination": target, "type": 302},
+            ])
+            self.assertEqual(routes["redirects"][2:], default["redirects"])
+            self.assertIn({"source": "/record-local", "destination": "/record.html"}, routes["rewrites"])
+            self.assertNotIn("legacyCaptureRedirectURL", json.loads((root / "web/organization.json").read_text()))
+
+            for invalid in (target.replace("https", "http"), config["webBase"] + "/record", "https://team.example/"):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    source.write_text(json.dumps(config | {"legacyCaptureRedirectURL": invalid}))
+                    render(source, root=root)
+
     def test_legacy_share_redirect_requires_opt_in_and_distinct_origins(self):
         config = json.loads((ROOT / "organization.example.json").read_text())
         hosts = ["record.northwind.example", "record-alias.northwind.example"]
@@ -169,6 +197,22 @@ class OrganizationConfigurationTests(unittest.TestCase):
             self.assertIn("https://team.example/notetaker*", manifest["content_scripts"][-1]["matches"])
             self.assertNotIn("https://team.example/*", manifest["host_permissions"])
 
+    def test_extension_uses_the_branded_capture_path_and_exact_relay_origin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = json.loads((ROOT / "organization.example.json").read_text())
+            config["tabRecorderURL"] = "https://team.example/recorder/capture"
+            config["notesBaseURL"] = "https://team.example/reel"
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            manifest = json.loads((root / ".reel/browser-extension/manifest.json").read_text())
+            self.assertEqual(manifest["homepage_url"], config["tabRecorderURL"])
+            routes = ["https://team.example/recorder/capture*", "https://team.example/notetaker*"]
+            self.assertEqual(manifest["content_scripts"][-1]["matches"], routes)
+            self.assertEqual(manifest["host_permissions"][-2:], routes)
+            self.assertTrue(all(config["webBase"] not in match for match in manifest["host_permissions"]))
+
     def test_extension_manifest_targets_the_configured_web_host(self):
         extension = ROOT / "browser-extension"
         generic = json.loads((extension / "manifest.json").read_text())
@@ -194,6 +238,7 @@ class OrganizationConfigurationTests(unittest.TestCase):
                 self.assertEqual({path.name for path in package.iterdir()}, {
                     "manifest.json", "organization.js", "parser.js", "content.js", "background.js",
                     "reel-relay.js", "current-tab.js", "popup.html", "popup.js", "icon128.png",
+                    "brand.css", "OpenSans-Variable.ttf", "OFL-OpenSans.txt", "Spectral-SemiBold.ttf", "OFL-Spectral.txt",
                 })
                 for path in package.iterdir():
                     if path.name != "manifest.json":

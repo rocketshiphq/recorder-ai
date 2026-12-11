@@ -18,15 +18,15 @@ struct MeetingNotesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(current?.title ?? "Recording removed").font(.title2)
+            Text(current?.title ?? "Recording removed").font(ReelTypography.title2)
             if current?.usesOnDeviceMeetingTranscription == true {
                 Text("On-device transcription")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             } else if let meeting = current?.meeting, meeting.ownerUserID != nil {
                 Text(meeting.calendarOccurrenceID == nil
                      ? "Cloud notes for manual recordings are saved in private Calls in Notion and the recap goes to the account that recorded it."
                      : "Cloud notes are saved in Notion and recaps go to calendar invitees, including people who did not attend.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             }
             if let summary = current?.summary { Text(summary).textSelection(.enabled) }
             Divider()
@@ -34,27 +34,27 @@ struct MeetingNotesView: View {
             Divider()
             if current?.usesOnDeviceMeetingTranscription != true, current?.meeting?.needsContentReview == true {
                 Text("Needs review. Automatic delivery is paused because the transcript did not provide clear meeting content. Review the recording or transcript, then reprocess if speech was missed.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             }
             if let current, current.usesOnDeviceMeetingTranscription {
-                Text(MeetingWorkspaceView.status(current)).font(.caption).foregroundStyle(.secondary)
+                Text(MeetingWorkspaceView.status(current)).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             } else if let receipt = current?.meeting?.deliveryReceipt {
                 Text("Meeting notes saved. Summary email sent.")
-                    .font(.caption).textSelection(.enabled)
+                    .font(ReelTypography.caption).textSelection(.enabled)
                 if !receipt.pageID.isEmpty, let url = URL(string: receipt.url) { Link("Open Notion notes", destination: url) }
             } else if current?.meeting?.needsContentReview == true {
-                Text("Recording and transcript saved. No new notes were sent.").font(.caption)
+                Text("Recording and transcript saved. No new notes were sent.").font(ReelTypography.caption)
             } else if let current, current.meeting?.deliveryStatus == nil {
-                Text("This recording has no automatic notes delivery.").font(.caption)
+                Text("This recording has no automatic notes delivery.").font(ReelTypography.caption)
             } else if current?.meeting?.deliveryStatus == .noSpeech {
-                Text("No speech was detected. The recording is saved. No notes were sent.").font(.caption)
+                Text("No speech was detected. The recording is saved. No notes were sent.").font(ReelTypography.caption)
             } else if let error = current?.meeting?.deliveryError {
-                Text(error).font(.caption).foregroundStyle(.secondary)
+                Text(error).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             } else if current != nil {
-                Text("Delivery waits for the transcript and AI notes. Failed delivery retries while \(ReelProduct.current.displayName) is open.").font(.caption)
+                Text("Delivery waits for the transcript and AI notes. Failed delivery retries while \(ReelProduct.current.displayName) is open.").font(ReelTypography.caption)
             }
             if let copy = current?.meeting?.attendeeCopy {
-                Text(copy.statusText).font(.caption).foregroundStyle(.secondary)
+                Text(copy.statusText).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             HStack {
                 Button("Show local files") { if let current { NSWorkspace.shared.open(model.library.folder(for: current)) } }
@@ -93,11 +93,11 @@ extension MeetingAttendeeCopy {
 struct MeetingDeliverySettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Meeting notes and recaps").font(.headline)
+            Text("Meeting notes and recaps").font(ReelTypography.headline)
             Text("After a new meeting, \(ReelProduct.current.displayName) saves notes in Notion and emails the summary to the people on its calendar invitation. Verified Google Meet attendees can also receive a private link to the recording.")
-                .font(.caption)
+                .font(ReelTypography.caption)
             Text("A manual meeting without a calendar invitation is saved in private Calls and emailed only to your signed-in account. Open Meeting notes in Local Recordings to check delivery or retry. Existing recordings are not automatically emailed by this update.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
         }
     }
 }

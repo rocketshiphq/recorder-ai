@@ -97,6 +97,8 @@ $productFiles = @(
     'desktop-windows/capture/index.html', 'desktop-windows/capture/preload.cjs', 'desktop-windows/capture/renderer.mjs',
     'desktop-windows/drawing/index.html', 'desktop-windows/drawing/preload.cjs', 'desktop-windows/drawing/overlay.mjs', 'desktop-windows/drawing/overlay.css',
     'web/reel/capture.js', 'web/reel/core.js', 'web/reel/whisper-languages.js', 'web/reel/cloud.js', 'web/reel/audio.js', 'web/reel/encoder-worker.js', 'web/reel/fmp4.js',
+    'web/theme.css',
+    'web/fonts/IBMPlexMono-Regular.ttf', 'web/fonts/OFL-IBMPlexMono.txt', 'web/fonts/OFL-OpenSans.txt', 'web/fonts/OFL-Spectral.txt', 'web/fonts/OpenSans-Variable.ttf', 'web/fonts/Spectral-Regular.ttf', 'web/fonts/Spectral-SemiBold.ttf',
     'web/vendor/mp4-muxer.mjs', 'web/vendor/mp4-muxer.LICENSE'
 )
 $npm = Get-Command npm -ErrorAction SilentlyContinue

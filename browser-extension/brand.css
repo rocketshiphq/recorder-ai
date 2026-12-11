@@ -1,0 +1,46 @@
+/* Unique family names keep extension fonts separate from a meeting provider's UI. */
+@font-face {
+  font-family: "Reel Open Sans";
+  src: url("chrome-extension://__MSG_@@extension_id__/OpenSans-Variable.ttf") format("truetype");
+  font-weight: 300 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Reel Spectral";
+  src: url("Spectral-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-display: swap;
+}
+
+.reel-popup, #reel-meeting-prompt {
+  --reel-ui: "Reel Open Sans", system-ui, sans-serif;
+  --reel-heading: "Reel Spectral", Georgia, serif;
+  --reel-ink: #0d1b3e;
+  --reel-panel: #121a2b;
+  --reel-ivory: #f5f2ec;
+  --reel-muted: #b8c2d2;
+  --reel-boundary: #718099;
+  --reel-action: #ff8067;
+  --reel-light-action: #b33c28;
+  font: 14px/1.45 var(--reel-ui);
+}
+.reel-popup { color-scheme: light dark; background: light-dark(var(--reel-ivory), var(--reel-panel)); color: light-dark(var(--reel-ink), var(--reel-ivory)); }
+.reel-popup body { font: inherit; box-sizing: border-box; width: 264px; margin: 0; padding: 16px; }
+.reel-popup h1 { font: 600 20px/1.25 var(--reel-heading); margin: 0 0 8px; }
+.reel-popup p, .reel-popup fieldset { margin: 0 0 12px; }
+.reel-popup fieldset { border: 0; padding: 0; }
+.reel-popup label { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+.reel-popup input { accent-color: light-dark(var(--reel-light-action), var(--reel-action)); }
+.reel-popup .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.reel-popup button, #reel-meeting-prompt button { font: inherit; border-radius: 7px; cursor: pointer; }
+.reel-popup button { min-height: 32px; border: 1px solid var(--reel-boundary); padding: 4px 10px; }
+.reel-popup #start, #reel-meeting-prompt button:first-of-type { background: var(--reel-action); color: var(--reel-ink); }
+.reel-popup #error { color: light-dark(var(--reel-light-action), var(--reel-action)); overflow-wrap: anywhere; }
+#reel-meeting-prompt {
+  position: fixed; z-index: 2147483647; right: 20px; bottom: 20px; max-width: 360px;
+  padding: 14px 16px; border: 1px solid var(--reel-boundary); border-radius: 12px;
+  background: var(--reel-panel); color: var(--reel-ivory);
+}
+#reel-meeting-prompt span { display: block; margin-bottom: 10px; }
+#reel-meeting-prompt button { padding: 7px 12px; margin-right: 8px; border: 1px solid var(--reel-boundary); background: var(--reel-panel); color: var(--reel-ivory); }
+.reel-popup :focus-visible, #reel-meeting-prompt button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }

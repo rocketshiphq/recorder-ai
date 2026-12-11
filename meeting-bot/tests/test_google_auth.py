@@ -107,9 +107,49 @@ class GoogleAuthTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_login_stops_before_meeting_entry(self):
         page = MagicMock(url='https://accounts.google.com/v3/signin/identifier')
         page.goto = AsyncMock()
-        with self.assertRaisesRegex(RuntimeError, '^human_action_required$'):
+        with self.assertRaisesRegex(RuntimeError, '^google_auth_sign_in_required$'):
             await verify_account(page, EMAIL)
         page.wait_for_selector.assert_not_called()
+
+    async def test_transient_navigation_failure_recovers_before_entry(self):
+        page = MagicMock(url='https://myaccount.google.com/')
+        page.goto = AsyncMock(side_effect=[TimeoutError('private URL'), None])
+        page.wait_for_selector = AsyncMock()
+        account = MagicMock()
+        account.get_attribute = AsyncMock(return_value=f'Google Account: Bot ({EMAIL})')
+        account.is_visible = AsyncMock(return_value=True)
+        page.locator.return_value.all = AsyncMock(return_value=[account])
+
+        await verify_account(page, EMAIL)
+
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertEqual(page.wait_for_selector.await_args.kwargs['state'], 'visible')
+
+    async def test_selector_timeout_reports_allowlisted_stage_after_one_retry(self):
+        page = MagicMock(url='https://myaccount.google.com/')
+        page.goto = AsyncMock()
+        page.wait_for_selector = AsyncMock(side_effect=TimeoutError('private DOM text'))
+
+        with self.assertRaisesRegex(RuntimeError, '^google_auth_indicator_unavailable$'):
+            await verify_account(page, EMAIL)
+
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertEqual(page.wait_for_selector.await_count, 2)
+
+    async def test_redirect_to_sign_in_during_selector_wait_does_not_retry(self):
+        page = MagicMock(url='https://myaccount.google.com/')
+        page.goto = AsyncMock()
+
+        async def redirect(*args, **kwargs):
+            page.url = 'https://accounts.google.com/v3/signin/identifier'
+            raise TimeoutError('private redirect')
+
+        page.wait_for_selector = AsyncMock(side_effect=redirect)
+
+        with self.assertRaisesRegex(RuntimeError, '^google_auth_sign_in_required$'):
+            await verify_account(page, EMAIL)
+
+        page.goto.assert_awaited_once()
 
     async def test_exact_live_account_required(self):
         for labels in [[f'Google Account: Bot ({EMAIL})'],

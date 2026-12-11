@@ -12,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private var desktopRecorder: NSPanel?
     private var finishedClip: NSPanel?
     private var libraryWindow: NSWindow?
-    private var workspaceWindow: NSWindow?
+    private(set) var workspaceWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var meetingsWindow: NSWindow?
     private var meetingSetupWindow: NSWindow?
@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private var isNotetaker: Bool { product == .notetaker }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        ReelFontRegistration.registerBundledFonts()
         let opensRecorder = RecorderLaunchBehavior.opensRecorder(
             for: NSAppleEventManager.shared().currentAppleEvent, arguments: CommandLine.arguments)
         ReelAppearance.shared.apply()
@@ -263,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     @objc private func openWebNotes() {
         guard CloudConfig.default.isConfigured,
-              let url = URL(string: "#meetings", relativeTo: CloudConfig.default.notesBaseURL) else { return }
+              let url = CloudConfig.default.notetakerURL else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -326,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         panel.title = "Recorder AI"
         panel.titlebarAppearsTransparent = true
         panel.appearance = NSAppearance(named: .darkAqua)
-        panel.backgroundColor = NSColor(srgbRed: 18 / 255, green: 21 / 255, blue: 26 / 255, alpha: 1)
+        panel.backgroundColor = ReelPanelPalette.appKitPanel
         panel.isMovableByWindowBackground = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
@@ -365,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 let origin = panel.frame.origin
                 panel.setContentSize(NSSize(width: RecorderPanel.desktopWidth, height: height))
                 panel.setFrameOrigin(origin)
-            }))
+            }).reelBrandedFloatingSurface())
         panel.contentView?.layoutSubtreeIfNeeded()
         if let size = panel.contentView?.fittingSize, size.height > 0 {
             panel.setContentSize(NSSize(width: RecorderPanel.desktopWidth, height: size.height))
@@ -405,7 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let view = NSHostingView(rootView: FinishedClipView(model: model, id: id, showLibrary: { [weak self, weak panel] in
             panel?.close()
             self?.showLibrary()
-        }, dismiss: { [weak panel] in panel?.close() }))
+        }, dismiss: { [weak panel] in panel?.close() }).reelBrandedFloatingSurface())
         panel.contentView = view
         view.layoutSubtreeIfNeeded()
         panel.setContentSize(view.fittingSize)
@@ -433,7 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 self?.recordOpenCall(nil, useManualDetails: true)
             },
             signIn: { [weak self] in self?.popover?.performClose(nil); self?.signIn() },
-            copyLastLink: { [weak self] in self?.popover?.performClose(nil); self?.copyLastLink() }))
+            copyLastLink: { [weak self] in self?.popover?.performClose(nil); self?.copyLastLink() }).reelBrandedSurface())
         popover = p
         NSApp.activate(ignoringOtherApps: true)
         p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -934,7 +935,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 self?.recordOpenCall(calendar)
             }, recordCloudFailure: { [weak self] id in
                 self?.recordAfterCloudFailure(id)
-            }))
+            }).reelBrandedSurface())
             window.center()
             window.setFrameAutosaveName("ReelMeetingWorkspace")
             workspaceWindow = window
@@ -949,7 +950,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 520), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
             w.title = "Screen Recordings"
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: LibraryView(model: model))
+            w.contentView = NSHostingView(rootView: LibraryView(model: model).reelBrandedSurface())
             w.center()
             w.setFrameAutosaveName("ReelLibrary")
             libraryWindow = w
@@ -975,7 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             w.isReleasedWhenClosed = false
             w.contentView = NSHostingView(rootView: MeetingCalendarsView(model: model, recordOpenCall: { [weak self] calendar in
                 self?.recordOpenCall(calendar)
-            }))
+            }).reelBrandedSurface())
             w.center()
             meetingsWindow = w
         }
@@ -1024,7 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             setup: setup,
             onFinish: finishSetup,
             onLater: finishSetup,
-            onManageCalendars: { [weak self] in self?.showMeetings() }))
+            onManageCalendars: { [weak self] in self?.showMeetings() }).reelBrandedSurface())
         NSApp.activate(ignoringOtherApps: true)
         meetingSetupWindow?.makeKeyAndOrderFront(nil)
         // Presentation is separate from permission/recording consent. Closing or Later
@@ -1050,7 +1051,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 680), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             w.title = "\(productName) Settings"
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: SettingsView(model: model))
+            w.contentView = NSHostingView(rootView: SettingsView(model: model).reelBrandedSurface())
             w.center()
             settingsWindow = w
         }

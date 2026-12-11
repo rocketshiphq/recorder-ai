@@ -123,6 +123,25 @@ def render(source, storage_fragment=None, root=ROOT):
             for redirect in hosting.get("redirects", []):
                 if redirect["source"] in ("/download", "/download.html"):
                     redirect["destination"] = client["recorderDownloadURL"]
+    if "legacyCaptureRedirectURL" in config:
+        destination = url(config["legacyCaptureRedirectURL"])
+        target = urlsplit(destination)
+        source_origin = urlsplit(client["webBase"])
+        if not target.path or (target.scheme, target.netloc) == (source_origin.scheme, source_origin.netloc):
+            raise ValueError("legacyCaptureRedirectURL must include a path on a different origin")
+        for hosting in deployment["hosting"]:
+            hosting.setdefault("redirects", [])[:0] = [
+                {"source": path, "destination": destination, "type": 302}
+                for path in ("/record", "/record.html")
+            ]
+            hosting.setdefault("rewrites", []).append({"source": "/record-local", "destination": "/record.html"})
+            hosting.setdefault("headers", []).append({
+                "source": "/record-local",
+                "headers": [
+                    {"key": "Cache-Control", "value": "no-cache"},
+                    {"key": "X-Robots-Tag", "value": "noindex"},
+                ],
+            })
     legacy_hosts = config.get("legacyViewerHosts", [])
     if not isinstance(legacy_hosts, list) or any(
         not isinstance(host, str) or not re.fullmatch(HOST, host) for host in legacy_hosts
@@ -147,39 +166,45 @@ def render(source, storage_fragment=None, root=ROOT):
     deployment["storage"] = [{"target": "main", "rules": ".reel/firebase/storage.rules"}]
     deployment["firestore"] = [{"database": client["firestoreDatabase"], "rules": ".reel/firebase/firestore.rules"}]
     outputs["firebase.local.json"] = json.dumps(deployment, indent=2) + "\n"
-    parts = urlsplit(client["webBase"])
+    extension_home = client.get("tabRecorderURL", client["webBase"])
+    parts = urlsplit(extension_home)
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    matches = [f"{parts.scheme}://{host}/{page}*" for page in ("record", "notetaker")]
+    recorder_path = parts.path or "/record"
+    matches = [f"{parts.scheme}://{host}{page}*" for page in (recorder_path, "/notetaker")]
     # The team library redirects its legacy /reel path to the branded /notetaker page.
     notes_url = urlsplit(client["notesBaseURL"])
     if not is_public and notes_url.scheme == "https" and notes_url.path.rstrip("/") == "/reel":
         workspace_origin = f"https://{notes_url.netloc}"
         if workspace_origin != client["webBase"]:
-            matches.append(workspace_origin + "/notetaker*")
+            pattern = workspace_origin + "/notetaker*"
+            if pattern not in matches:
+                matches.append(pattern)
     extension = ROOT / "browser-extension"
     manifest = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))
-    manifest["homepage_url"] = client["webBase"]
+    manifest["homepage_url"] = extension_home
     scope = hashlib.sha256(f'{client["projectID"]}\n{client["allowedEmailDomain"]}'.encode()).hexdigest()
     manifest["version_name"] = f'{manifest["version"]} ({scope})'
     manifest["host_permissions"].extend(matches)
     manifest["content_scripts"].append({"matches": matches, "js": ["organization.js", "reel-relay.js"], "run_at": "document_idle"})
     outputs[".reel/browser-extension/manifest.json"] = json.dumps(manifest, indent=2) + "\n"
     for name in ("organization.js", "parser.js", "content.js", "background.js", "reel-relay.js",
-                 "current-tab.js", "popup.html", "popup.js"):
+                 "current-tab.js", "popup.html", "popup.js", "brand.css"):
         outputs[f".reel/browser-extension/{name}"] = (extension / name).read_text(encoding="utf-8")
-    icon = (extension / "icon128.png").read_bytes()
     for name, data in outputs.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data, encoding="utf-8")
     package = root / ".reel/browser-extension"
-    (package / "icon128.png").write_bytes(icon)
+    bundled_assets = ("icon128.png", "OpenSans-Variable.ttf", "OFL-OpenSans.txt",
+                      "Spectral-SemiBold.ttf", "OFL-Spectral.txt")
+    for name in bundled_assets:
+        (package / name).write_bytes((extension / name).read_bytes())
     downloads = root / "web/downloads"
     downloads.mkdir(parents=True, exist_ok=True)
     archive = downloads / f'reel-meeting-prompt-{manifest["version"]}.zip'
     members = [Path(name).name for name in outputs if name.startswith(".reel/browser-extension/")]
     with zipfile.ZipFile(archive, "w") as bundle:
-        for name in sorted([*members, "icon128.png"]):
+        for name in sorted([*members, *bundled_assets]):
             bundle.writestr(zipfile.ZipInfo(name), (package / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
 
 

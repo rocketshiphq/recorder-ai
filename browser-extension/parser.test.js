@@ -60,3 +60,15 @@ test('branded workspace relays only on the configured Notetaker route', () => {
   }
   assert.equal(isSchedulePage('https://team.example/notetaker', recorder, {}), false);
 });
+
+test('branded recorder entry keeps the configured path for tab capture and shortcuts', () => {
+  const { currentTabRecordPage, isRecorderPage } = require('./organization.js');
+  const recorder = recordPage({
+    homepage_url: 'https://tools.northwind.example/recorder/capture',
+    content_scripts: [{ matches: ['https://tools.northwind.example/recorder/capture*'], js: ['organization.js', 'reel-relay.js'] }],
+  });
+  assert.equal(currentTabRecordPage(recorder), 'https://tools.northwind.example/recorder/capture?source=tab&entry=extension');
+  assert.ok(isRecorderPage('https://tools.northwind.example/recorder/capture?source=tab', recorder));
+  assert.equal(isRecorderPage('https://tools.northwind.example/recorder/capture-copy', recorder), false);
+  assert.equal(isRecorderPage('https://record.northwind.example/record', recorder), false);
+});

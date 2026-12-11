@@ -11,3 +11,5 @@
 | [OpenAI Whisper large-v3-turbo ONNX weights](https://huggingface.co/onnx-community/whisper-large-v3-turbo) | Pinned revision `360ebcde2559d60bb474678be3c1de9ef347d01a`, downloaded only after local transcription opt-in | MIT license for the upstream Whisper model and weights ([license](https://github.com/openai/whisper/blob/main/LICENSE)) |
 
 Reel also uses external dependencies resolved by the Swift, Node and Python tooling. Those dependencies retain their upstream licenses. A packaged Windows build preserves Electron's `LICENSE` and `LICENSES.chromium.html`.
+
+Open Sans, Spectral and IBM Plex Mono are distributed under the SIL Open Font License 1.1. The bundled fonts and their individual copyright notices are in [Resources/Fonts](Resources/Fonts/).

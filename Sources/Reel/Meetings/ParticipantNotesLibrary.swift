@@ -49,6 +49,7 @@ final class ParticipantNotesLibrary: ObservableObject {
 
     func refresh() async {
         if !isCurrent { reset() }
+        guard !loading, !Task.isCancelled else { return }
         guard let uid = AppModel.shared.account?.userID, !uid.isEmpty else {
             error = "Sign in to view meeting notes."
             return
@@ -56,30 +57,45 @@ final class ParticipantNotesLibrary: ObservableObject {
         owner = uid; generation = AppModel.shared.accountGeneration
         let requestID = UUID(); listRequest = requestID
         loading = true; error = nil
-        await fetchPage(cursor: nil, requestID: requestID, append: false)
+        await fetchPages(cursor: nil, requestID: requestID, append: false)
     }
 
     func loadMore() async {
         guard isCurrent, !loading, let cursor = nextCursor else { return }
         let requestID = UUID(); listRequest = requestID
         loading = true; error = nil
-        await fetchPage(cursor: cursor, requestID: requestID, append: true)
+        await fetchPages(cursor: cursor, requestID: requestID, append: true)
     }
 
-    private func fetchPage(cursor: String?, requestID: UUID, append: Bool) async {
+    private func fetchPages(cursor: String?, requestID: UUID, append: Bool) async {
         guard let uid = owner, let generation else { return }
         defer { if listRequest == requestID && isCurrent { loading = false } }
         do {
-            var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
-            components.queryItems = [URLQueryItem(name: "limit", value: "50")]
-            if let cursor { components.queryItems?.append(URLQueryItem(name: "cursor", value: cursor)) }
-            let data = try await get(components.url!, uid: uid, generation: generation)
-            guard listRequest == requestID, isCurrent else { return }
-            let page = try JSONDecoder().decode(Page.self, from: data)
-            guard page.nextCursor == nil || (page.nextCursor!.utf8.count <= 9 && !page.nextCursor!.isEmpty && page.nextCursor!.utf8.allSatisfy({ (48...57).contains($0) })) else { throw ClientError.unavailable }
-            var seen = Set<String>()
-            storedMeetings = ((append ? storedMeetings : []) + page.meetings).filter { seen.insert($0.id).inserted }
-            nextCursor = page.nextCursor
+            // Refresh the loaded range as one update so older open notes stay visible.
+            let oldest = append ? nil : storedMeetings.last
+            var fetched = append ? storedMeetings : []
+            var seen = Set(fetched.map(\.id))
+            var nextCursor = cursor
+            repeat {
+                var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
+                components.queryItems = [URLQueryItem(name: "limit", value: "50")]
+                if let nextCursor { components.queryItems?.append(URLQueryItem(name: "cursor", value: nextCursor)) }
+                let data = try await get(components.url!, uid: uid, generation: generation)
+                guard listRequest == requestID, isCurrent else { return }
+                let page = try JSONDecoder().decode(Page.self, from: data)
+                if let next = page.nextCursor {
+                    guard next.utf8.count <= 9, next.utf8.allSatisfy({ (48...57).contains($0) }),
+                          let offset = Int(next), offset > (nextCursor.flatMap { Int($0) } ?? 0) else {
+                        throw ClientError.unavailable
+                    }
+                }
+                fetched.append(contentsOf: page.meetings.filter { seen.insert($0.id).inserted })
+                nextCursor = page.nextCursor
+                guard let oldest, let last = fetched.last, last.startedAt > oldest.startedAt ||
+                    (last.startedAt == oldest.startedAt && last.id > oldest.id) else { break }
+            } while nextCursor != nil
+            storedMeetings = fetched
+            self.nextCursor = nextCursor
         } catch {
             guard listRequest == requestID, isCurrent, !(error is CancellationError) else { return }
             self.error = message(for: error)

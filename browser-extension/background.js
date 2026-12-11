@@ -144,7 +144,7 @@
           return;
         }
         await chromeApi.tabs.create({
-          url: `${recordURL.origin}/notetaker#calendar-meeting=${encodeURIComponent(eventId)}`,
+          url: `${extension.schedulePage(recordURL).href}#calendar-meeting=${encodeURIComponent(eventId)}`,
           active: true,
         });
       }
@@ -204,7 +204,7 @@
     };
     if (!recordURL || !Object.hasOwn(actions, command)) return;
     const action = actions[command];
-    const urlPattern = `${recordURL.protocol}//${recordURL.hostname}/record*`;
+    const urlPattern = extension.hostPattern(recordURL);
     const tabs = (await chromeApi.tabs.query({ url: urlPattern }))
       .filter(tab => !tab.discarded && typeof tab.id === 'number' && extension.isRecorderPage(tab.url, recordURL));
     const send = (tab, action) => chromeApi.tabs.sendMessage(

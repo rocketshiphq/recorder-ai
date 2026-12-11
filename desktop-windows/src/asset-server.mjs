@@ -3,12 +3,25 @@ import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 
+const contentTypes = {
+  '.ttf': 'font/ttf', '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm',
+  '.LICENSE': 'text/plain; charset=utf-8'
+};
+const assetContentType = file => contentTypes[path.extname(file.pathname)] || 'text/javascript; charset=utf-8';
+
 // Packages preserve the repo's desktop-windows/ and web/ sibling layout.
 // No generic file serving or HTTP mutations.
 export async function startAssetServer({root=fileURLToPath(new URL('../../',import.meta.url))}={}) {
   const repoRoot=path.resolve(root);
   const asset=relative=>pathToFileURL(path.resolve(repoRoot,relative));
+  const themeFiles = [
+    ['/theme.css', asset('web/theme.css')],
+    ...['OpenSans-Variable.ttf', 'Spectral-Regular.ttf', 'Spectral-SemiBold.ttf', 'IBMPlexMono-Regular.ttf']
+      .map(name => ['/fonts/' + name, asset('web/fonts/' + name)])
+  ];
   const files=new Map([
+    ...themeFiles,
     ['/',asset('desktop-windows/ui/index.html')],
     ['/setup.css',asset('desktop-windows/ui/setup.css')],
     ['/setup.mjs',asset('desktop-windows/ui/setup.mjs')],
@@ -40,7 +53,7 @@ export async function startAssetServer({root=fileURLToPath(new URL('../../',impo
     if(!file) return send(404,'Not found');
     try {
       const content=await readFile(file);
-      const type=file.pathname.endsWith('.html')?'text/html; charset=utf-8':file.pathname.endsWith('.css')?'text/css; charset=utf-8':'text/javascript; charset=utf-8';
+      const type=assetContentType(file);
       send(200,content,type);
     } catch { send(500,'Notetaker AI Companion assets are unavailable.'); }
   });
@@ -55,6 +68,7 @@ export async function startAssetServer({root=fileURLToPath(new URL('../../',impo
     ['/model-pinning.mjs','desktop-windows/local-ai/model-pinning.mjs'],
     ['/transformers.LICENSE','desktop-windows/local-ai/TRANSFORMERS-LICENSE'],
   ].map(([path,file])=>[path,asset(file)]));
+  for (const [url, file] of themeFiles) localFiles.set(url, file);
   let localAIOrigin;
   const localServer=createServer(async(request,response)=>{
     const send=(code,body,type='text/plain; charset=utf-8')=>{
@@ -67,7 +81,7 @@ export async function startAssetServer({root=fileURLToPath(new URL('../../',impo
     let url;try{url=new URL(request.url,localAIOrigin);}catch{return send(400,'Invalid request');}
     if(url.origin!==localAIOrigin||url.username||url.password)return send(403,'Unexpected origin');
     const file=localFiles.get(url.pathname);if(!file)return send(404,'Not found');
-    try{const content=await readFile(file);const type=file.pathname.endsWith('.html')?'text/html; charset=utf-8':file.pathname.endsWith('.wasm')?'application/wasm':file.pathname.endsWith('.LICENSE')?'text/plain; charset=utf-8':'text/javascript; charset=utf-8';send(200,content,type);}
+    try{const content=await readFile(file);const type=assetContentType(file);send(200,content,type);}
     catch{send(500,'Local transcription assets are unavailable.');}
   });
   await new Promise((resolve,reject)=>{localServer.once('error',reject);localServer.listen(0,'127.0.0.1',resolve);});

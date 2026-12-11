@@ -1,4 +1,4 @@
-import { meetingStatus, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261207-windows-recovery";
+import { meetingStatus, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261210-brand";
 import * as firebase from "./reel/firebase.js?v=20261121-public-signup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
@@ -138,7 +138,11 @@ const isArchived = () => location.hash === "#archive";
 const isPinned = () => location.hash === "#pinned";
 const selectedFolder = () => /^#folder=([a-zA-Z0-9_-]{1,80})$/.exec(location.hash)?.[1] || null;
 const preferenceFor = (id) => preferences.get(id) || { pinned: false, archived: false, folderId: null };
-function libraryURL(hash) { const url = new URL(location.href); url.hash = hash; return url.href; }
+function libraryURL(hash) {
+  const url = new URL(location.href);
+  url.hash = fixedNotetaker && hash === "meetings" ? "" : hash;
+  return url.href;
+}
 function organizationStatus() {
   const text = organizationError || organizationMessage;
   el("organization-status").textContent = text;
@@ -182,6 +186,7 @@ function setLoading(value) {
 }
 function updateView() {
   const wasNotetaker = notetaker;
+  if (fixedNotetaker && location.hash === "#meetings") history.replaceState(null, "", libraryURL("meetings"));
   showProduct();
   openManagement.clear();
   const recentView = isRecent();
@@ -215,8 +220,7 @@ function updateView() {
   el("search").placeholder = meetingsView ? "Search meetings" : "Search recordings";
   document.title = `${title} · ${productName()}`;
   for (const [id, selected] of [["nav-library", !recentView && !meetingsView && !calendarView && !isPinned() && !isArchived() && !selectedFolder()], ["nav-recent", recentView], ["nav-meetings", meetingsView && !isTasks() && !isConnect()], ["nav-tasks", isTasks()], ["nav-connect", isConnect()], ["nav-calendar", calendarView], ["nav-pinned", isPinned()], ["nav-archive", isArchived()]]) {
-    const url = new URL(location.href); url.hash = id.slice(4) === "library" ? "library" : id.slice(4);
-    el(id).href = url.href;
+    el(id).href = libraryURL(id.slice(4));
     el(id).classList.toggle("active", selected);
     if (selected) el(id).setAttribute("aria-current", "page"); else el(id).removeAttribute("aria-current");
   }
@@ -239,12 +243,12 @@ async function loadCalendar() {
   if (!document.getElementById("calendar-style") && fixedNotetaker) {
     const css = document.createElement("link");
     css.id = "calendar-style"; css.rel = "stylesheet";
-    css.href = new URL("./meeting-calendar.css?v=20261125-complete1", import.meta.url);
+    css.href = new URL("./meeting-calendar.css?v=20261210-brand", import.meta.url);
     document.head.append(css);
   }
   panel.textContent = "Loading your calendar…";
   try {
-    const { mountMeetingCalendar } = await import("./meeting-calendar.js?v=20261207-windows-recovery");
+    const { mountMeetingCalendar } = await import("./meeting-calendar.js?v=20261210-brand");
     if (!stillOnCalendar() || calendar) return;
     calendar = mountMeetingCalendar({ container: panel, compact: notetaker, session: async () => {
       const snapshot = sessionSnapshot(currentUser);

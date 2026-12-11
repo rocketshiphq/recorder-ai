@@ -10,7 +10,10 @@ const manifest = JSON.parse(fs.readFileSync(path.join(extensionDir, 'manifest.js
 const configuredManifest = { ...manifest, homepage_url: 'https://record.northwind.example' };
 
 async function loadMeetingScripts(page, extensionManifest = configuredManifest) {
-  await page.evaluate(value => { window.chrome = { runtime: { getManifest: () => value } }; }, extensionManifest);
+  await page.evaluate(value => {
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    window.chrome = { runtime: { getManifest: () => value } };
+  }, extensionManifest);
   for (const script of manifest.content_scripts[0].js) {
     await page.addScriptTag({ path: path.join(extensionDir, script) });
   }
@@ -74,6 +77,46 @@ test('an already joined visible meeting hides or suppresses the prompt', async (
   }
 });
 
+test('Mac suppresses the ordinary meeting banner but keeps explicit cloud recovery', async () => {
+  const { chromium } = await import(playwrightEntry);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://meet.google.com/**', route => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: '<!doctype html><html><body><button>Join now</button></body></html>',
+    }));
+    await page.goto('https://meet.google.com/abc-defg-hij');
+    await page.evaluate(value => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
+      window.recoveryAvailable = false;
+      window.chrome = { runtime: {
+        getManifest: () => value,
+        sendMessage: async () => window.recoveryAvailable ? { id: 'occurrence', failure: 'lobby_denied' } : null,
+      } };
+    }, configuredManifest);
+    for (const script of manifest.content_scripts[0].js) {
+      await page.addScriptTag({ path: path.join(extensionDir, script) });
+    }
+    await assert.rejects(() => page.locator('#reel-meeting-prompt').waitFor({ state: 'visible', timeout: 700 }), /Timeout/);
+
+    await page.evaluate(() => {
+      window.recoveryAvailable = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(() => window.recoveryAvailable);
+    await page.waitForTimeout(20);
+    await page.locator('body').evaluate(body => body.insertAdjacentHTML('beforeend', '<button aria-label="Leave call">Leave</button>'));
+    const dialog = page.getByRole('dialog', { name: 'Notetaker AI meeting prompt' });
+    await dialog.getByText('Notetaker AI was denied entry.').waitFor();
+    assert.equal(await dialog.getByRole('button', { name: 'Take notes on this Mac' }).count(), 1);
+    assert.equal(await dialog.getByRole('button', { name: 'Ask to join' }).count(), 0);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('current Google Meet /meet/code prompts and sends only the requested link to the configured recorder', async () => {
   const { chromium } = await import(playwrightEntry);
   const browser = await chromium.launch({ headless: true });
@@ -87,12 +130,19 @@ test('current Google Meet /meet/code prompts and sends only the requested link t
     }));
     await page.goto('https://meet.google.com/meet/jrf-rewx-zea?authuser=2');
     await page.evaluate(() => { window.open = url => { window.openedRecordURL = url; }; });
-    await loadMeetingScripts(page);
+    await loadMeetingScripts(page, {
+      ...manifest,
+      homepage_url: 'https://tools.northwind.example/recorder/capture',
+      content_scripts: [...manifest.content_scripts, {
+        matches: ['https://tools.northwind.example/recorder/capture*', 'https://tools.northwind.example/notetaker*'],
+        js: ['organization.js', 'reel-relay.js'],
+      }],
+    });
     const prompt = page.getByRole('dialog', { name: 'Notetaker AI meeting prompt' });
     await prompt.getByRole('button', { name: 'Ask to join' }).click();
     const request = new URL(await page.evaluate(() => window.openedRecordURL));
-    assert.equal(request.origin, configuredManifest.homepage_url);
-    assert.equal(request.pathname, '/record');
+    assert.equal(request.origin, 'https://tools.northwind.example');
+    assert.equal(request.pathname, '/notetaker/record');
     assert.deepEqual(JSON.parse(new URLSearchParams(request.hash.slice(1)).get('meeting-request')), {
       provider: 'google-meet', url: 'https://meet.google.com/jrf-rewx-zea?authuser=2',
     });

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Recorder AI & Notetaker AI",
-  "version": "0.2.4",
+  "version": "0.2.6",
   "description": "Record the current tab or send a detected meeting link to Notetaker AI.",
   "minimum_chrome_version": "116",
   "permissions": ["activeTab", "alarms", "notifications", "storage", "tabCapture"],
@@ -28,9 +28,14 @@
         "https://teams.live.com/meet/*"
       ],
       "js": ["organization.js", "parser.js", "content.js"],
+      "css": ["brand.css"],
       "run_at": "document_idle"
     }
   ],
+  "web_accessible_resources": [{
+    "resources": ["OpenSans-Variable.ttf"],
+    "matches": ["https://meet.google.com/*", "https://*.zoom.us/*", "https://teams.microsoft.com/*", "https://teams.live.com/*"]
+  }],
   "background": { "service_worker": "background.js" },
   "action": { "default_title": "Recorder AI", "default_popup": "popup.html", "default_icon": "icon128.png" },
   "commands": {

@@ -20,20 +20,20 @@ struct ShareSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Share settings").font(.headline)
+            Text("Share settings").font(ReelTypography.headline)
             if let r = recording {
                 Toggle("Require a password", isOn: $protect)
                 if protect {
                     SecureField(r.access.isProtected ? "New password (leave empty to keep the current one)" : "Password", text: $password)
                         .textFieldStyle(.roundedBorder)
                     Text("Viewers need the password to watch, read the transcript or see comments. \(ReelProduct.current.displayName) never stores it; if you forget it, set a new one.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     if let e = r.access.expiresAt, keepExpiry {
                         HStack {
                             Text(e <= Date() ? "Link expired \(e.formatted(date: .abbreviated, time: .shortened))" : "Link expires \(e.formatted(date: .abbreviated, time: .shortened))")
-                                .foregroundStyle(e <= Date() ? Color.red : Color.secondary)
+                                .foregroundStyle(e <= Date() ? ReelPanelPalette.danger : ReelPanelPalette.muted)
                             Button("Change") { keepExpiry = false }.buttonStyle(.link)
                         }
                     } else {
@@ -44,9 +44,9 @@ struct ShareSettingsView: View {
                 }
                 if r.upload.mayHaveRemote && (protect != r.access.isProtected || (protect && !password.isEmpty)) {
                     Text("Changing the password re-uploads the video to a new private location and deletes the old copy. The link stays the same.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
-                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+                if let error { Text(error).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.danger) }
                 HStack {
                     if working { ProgressView().controlSize(.small) }
                     Spacer()

@@ -1,14 +1,14 @@
-body { margin: 0; overflow: hidden; color: #f3fff9; font: 13px "Segoe UI", sans-serif; user-select: none; }
+body { margin: 0; overflow: hidden; color: var(--reel-media-text); font: 13px var(--reel-font-ui); user-select: none; }
 canvas { position: absolute; inset: 0; width: 100%; height: 100%; background: rgba(0, 0, 0, 0.015); cursor: crosshair; touch-action: none; }
-.tools { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 16px); box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; padding: 5px; background: #162524; border: 1px solid #5c746d; border-radius: 9px; box-shadow: 0 2px 8px #0006; }
+.tools { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 16px); box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; padding: 5px; background: var(--reel-media-surface); border: 1px solid var(--reel-boundary); border-radius: 9px; box-shadow: 0 2px 8px #0006; }
 .tools button { min-height: 28px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: inherit; padding: 2px 7px; font: inherit; cursor: pointer; }
-.tools button:disabled { color: #94a6a1; cursor: default; }
-.tools button:hover:not(:disabled), .tools button[aria-pressed="true"] { border-color: #7dc9ad; }
-.tools button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
-.tools #done { background: #b1f8d7; color: #172923; }
+.tools button:disabled { color: var(--reel-media-text-muted); cursor: default; }
+.tools button:hover:not(:disabled), .tools button[aria-pressed="true"] { border-color: var(--reel-media-accent); }
+.tools button:focus-visible { outline: 2px solid var(--reel-media-text); outline-offset: 1px; }
+.tools #done { background: var(--reel-media-accent); color: var(--reel-media-ink); }
 .colors { display: flex; gap: 3px; }
 .colors button { width: 25px; min-height: 25px; padding: 0; }
-.colors button[aria-pressed="true"] { border: 2px solid #fff; }
+.colors button[aria-pressed="true"] { border: 2px solid var(--reel-media-text); }
 .colors .red { background: #ff453a; }
 .colors .yellow { background: #ffd60a; }
 .colors .green { background: #40ed9a; }

@@ -83,7 +83,7 @@ final class WindowCaptureOutline: NSPanel {
     private final class OutlineView: NSView {
         override func draw(_ dirtyRect: NSRect) {
             guard bounds.width > 4, bounds.height > 4 else { return }
-            NSColor.systemMint.setStroke()
+            NSColor(ReelPanelPalette.Dark.salmon).setStroke()
             let outline = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
             outline.lineWidth = 4
             outline.stroke()

@@ -38,7 +38,7 @@ struct MeetingReader<Content: View>: View {
             }
             .id(transcriptSelected)
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(ReelPanelPalette.panel)
         .onChange(of: transcriptSelected) { _, _ in resetCopy() }
         .onDisappear { resetCopy() }
     }
@@ -50,7 +50,7 @@ struct MeetingReader<Content: View>: View {
                     Text(date.formatted(date: .abbreviated, time: .shortened))
                     Text("·").accessibilityHidden(true)
                     Text(duration).monospacedDigit()
-                }.font(.callout).foregroundStyle(.secondary)
+                }.font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Spacer(minLength: 8)
                 Button {
                     focused.toggle()
@@ -63,7 +63,7 @@ struct MeetingReader<Content: View>: View {
             }
 
             Text(title)
-                .font(.system(.largeTitle, design: .serif).weight(.semibold))
+                .font(ReelTypography.largeTitle.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader)
@@ -84,11 +84,11 @@ struct MeetingReader<Content: View>: View {
                         Label("Open in library", systemImage: "arrow.up.right")
                     }
                 }
-            }.font(.callout)
+            }.font(ReelTypography.callout)
 
             HStack(spacing: 12) {
                 if transcriptOnly {
-                    Text("Transcript").font(.headline)
+                    Text("Transcript").font(ReelTypography.headline)
                 } else {
                     Picker("Notes", selection: $transcriptSelected) {
                         Text("Summary").tag(false)
@@ -107,16 +107,16 @@ struct MeetingReader<Content: View>: View {
 
     private var audience: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Notes shared with").font(.headline).accessibilityAddTraits(.isHeader)
+            Text("Notes shared with").font(ReelTypography.headline).accessibilityAddTraits(.isHeader)
             ScrollView {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(recipients, id: \.self) { email in
-                        Text(email).font(.callout).textSelection(.enabled)
+                        Text(email).font(ReelTypography.callout).textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 220)
             Text("Only the listed recipients can open these notes.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
         }
     }
 
@@ -157,7 +157,7 @@ struct MeetingSummaryContent: View {
         VStack(alignment: .leading, spacing: 11) {
             if let title = section.title {
                 Text(title)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(ReelTypography.ui(17, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
             }
             ForEach(Array(section.blocks.enumerated()), id: \.offset) { index, block in
@@ -167,8 +167,8 @@ struct MeetingSummaryContent: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(section.kind == .outcome || section.kind == .actionItems ? 16 : 0)
-        .background(section.kind == .outcome ? Color.accentColor.opacity(0.08)
-                    : section.kind == .actionItems ? Color.primary.opacity(0.035) : .clear,
+        .background(section.kind == .outcome ? ReelPanelPalette.salmon.opacity(0.08)
+                    : section.kind == .actionItems ? ReelPanelPalette.ivory.opacity(0.035) : .clear,
                     in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -179,7 +179,7 @@ struct MeetingSummaryContent: View {
             Text(text).meetingReaderBody()
         case .bullet(let text, let depth, let marker):
             HStack(alignment: .firstTextBaseline, spacing: 9) {
-                Text(marker).font(.system(size: 14, weight: .semibold)).foregroundStyle(.tint)
+                Text(marker).font(ReelTypography.ui(14, weight: .semibold)).foregroundStyle(ReelPanelPalette.salmon)
                     .accessibilityHidden(marker == "•" || marker == "-" || marker == "*")
                 emphasized(text, enabled: emphasizeLead).meetingReaderBody()
             }
@@ -200,7 +200,7 @@ struct MeetingSummaryContent: View {
 
 struct MeetingTranscriptContent: View {
     let note: SharedMeetingNote
-    private let speakerColors: [Color] = [.teal, .indigo, .blue, .purple, .orange]
+    private let speakerColors: [Color] = [ReelPanelPalette.salmon, ReelPanelPalette.info, ReelPanelPalette.violet, ReelPanelPalette.warning, ReelPanelPalette.live]
 
     var body: some View {
         if note.transcriptSegments.isEmpty {
@@ -210,11 +210,11 @@ struct MeetingTranscriptContent: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if let notice = note.transcriptAttribution?.notice {
                     Label(notice, systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                         .padding(.bottom, 17)
                 } else if note.transcriptSegments.contains(where: { $0.approximateTimestamp != nil }) {
                     Text("Transcript timestamps are approximate.")
-                        .font(.callout).foregroundStyle(.secondary).padding(.bottom, 17)
+                        .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted).padding(.bottom, 17)
                 }
                 ForEach(Array(note.transcriptSegments.enumerated()), id: \.offset) { index, segment in
                     if index > 0 { Divider() }
@@ -238,13 +238,13 @@ struct MeetingTranscriptContent: View {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         if showSpeaker {
                             Text(segment.speakerName ?? "Speaker unknown")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(segment.speakerName == nil ? .secondary : .primary)
+                                .font(ReelTypography.subheadline.weight(.semibold))
+                                .foregroundStyle(segment.speakerName == nil ? ReelPanelPalette.muted : ReelPanelPalette.ivory)
                         }
                         Spacer()
                         if let timestamp = segment.approximateTimestamp {
                             Text(timestamp)
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                .font(ReelTypography.caption.monospacedDigit()).foregroundStyle(ReelPanelPalette.muted)
                                 .accessibilityLabel("Approximate time \(timestamp)")
                         }
                     }

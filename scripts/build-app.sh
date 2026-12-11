@@ -90,6 +90,11 @@ if [[ -d "$APP_PATH" ]]; then
   ls -1dt "$DIST_DIR"/build-backups/"${BUNDLE_NAME// /-}"-2*.app.disabled 2>/dev/null | tail -n +6 | while read -r old; do rm -rf "$old"; done
 fi
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
+if [[ ! -d "$ROOT_DIR/Resources/Fonts" ]]; then
+  echo "Bundled brand fonts are missing from Resources/Fonts" >&2
+  exit 1
+fi
+ditto "$ROOT_DIR/Resources/Fonts" "$APP_PATH/Contents/Resources/Fonts"
 if [[ -f "$ROOT_DIR/.reel/organization.json" ]]; then
   cp "$ROOT_DIR/.reel/organization.json" "$APP_PATH/Contents/Resources/organization.json"
 fi
@@ -126,6 +131,7 @@ notetaker = product == "notetaker"
 name = "Notetaker AI" if notetaker else "Recorder AI"
 info = {
     "CFBundleName": name, "CFBundleDisplayName": name,
+    "ATSApplicationFontsPath": "Fonts",
     "CFBundleIdentifier": bundle + ".notetaker" if notetaker else bundle,
     # Both apps use Recorder AI's preferences and meeting choices.
     "ReelProduct": product, "ReelStateBundleID": bundle,

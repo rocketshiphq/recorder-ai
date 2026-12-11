@@ -1289,12 +1289,21 @@ def test_shared_capture_follower_sees_status_without_leader_private_receipts(set
     ("admission_timeout", "lobby_timeout"),
     ("denied", "lobby_denied"),
     ("google_auth_profile_unavailable", "auth"),
+    ("google_auth_sign_in_required", "auth"),
+    ("google_auth_unexpected_page", "auth"),
+    ("google_auth_navigation_unavailable", "auth"),
+    ("google_auth_indicator_unavailable", "auth"),
+    ("provider_sign_in_required", "auth"),
+    ("provider_verification_required", "auth"),
+    ("provider_automation_blocked", "auth"),
+    ("provider_notes_consent_required", "auth"),
     ("media_stalled", "capture_interrupted"),
     ("https://private.example/meeting", None),
     ({"unexpected": "callback value"}, None),
 ])
-def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(setup, monkeypatch, detail, category):
-    owners, _, select, dispatch, launches = shared_calendar(setup, monkeypatch)
+def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(setup, monkeypatch, capsys, detail, category):
+    import calendar_runtime as runtime
+    owners, events, select, dispatch, launches = shared_calendar(setup, monkeypatch, pilot="google_meet")
     client, store, _, _, _ = setup
     for owner in owners[:2]:
         dispatch(owner)
@@ -1302,6 +1311,8 @@ def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(set
     record, generation = store.load(key)
     token = "callback-token"
     record["callback_hash"] = hashlib.sha256(token.encode()).hexdigest()
+    calendar, _ = store.load("calendar/" + runtime.digest(owners[0]))
+    record.update(gce_pilot=True, event_fingerprint=runtime.gce_event_fingerprint(calendar["events"][events[owners[0]]]))
     store.cas(key, record, generation)
     body = {"execution_id": record["execution_id"], "owner_id": record["owner_id"], "status": "failed",
             "sequence": 1, "detail": detail}
@@ -1311,12 +1322,22 @@ def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(set
     assert client.post("/internal/bot/status", json=replay, headers=headers).json["status"] == "failed"
     failed, _ = store.load(key)
     assert failed.get("failure_category") == category
+    assert failed.get("failure_code") == (detail if category == "auth" else None)
     assert "detail" not in failed
+    output = capsys.readouterr().out
+    if category == "auth":
+        diagnostic = json.loads(output)
+        assert diagnostic["stage"] == ("provider_admission" if detail.startswith("provider_") else "google_auth")
+        assert diagnostic["execution_id"] == record["execution_id"]
+        assert diagnostic["detail"] == detail
+    else:
+        assert not output
 
     select(owners[0])
     leader = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"}).json["events"][0]
     assert leader["status"] == "failed" and leader.get("failure_category") == category
     assert "detail" not in leader
+    assert "failure_code" not in leader
     desktop = client.get("/calendar/desktop", headers={"Authorization": "Bearer firebase"}).json
     item = next(item for item in desktop["cloud_events"] if item["id"] == leader["id"])
     assert item.get("failure_category") == category

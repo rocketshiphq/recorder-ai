@@ -346,7 +346,8 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 combined = list(segments)
                 if text.strip():
                     combined.append({'start': index * CHUNK_SECONDS, 'end': min((index + 1) * CHUNK_SECONDS, size / 32000), 'text': text.strip()})
-                return {'text': text, 'segments': combined, 'context': (text.strip() or previous)[-1000:]}
+                return {'text': text, 'segments': combined, 'context': (text.strip() or previous)[-1000:],
+                        'model': result.get('model')}
             result = immutable_json(bucket, prefix + f'processing/chunk-{index:04d}.json', transcribe_chunk)
             if not isinstance(result.get('text'), str) or not isinstance(result.get('segments'), list):
                 raise ValueError('Invalid transcript')

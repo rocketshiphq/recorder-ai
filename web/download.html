@@ -5,37 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="index,follow">
   <meta name="description" content="Download Recorder AI for Mac or Windows. Record your screen, camera and microphone, then share a link with your team.">
-  <meta name="theme-color" content="#f7f8fa">
+  <meta name="theme-color" content="#f5f2ec">
   <title>Download Recorder AI</title>
+  <link rel="stylesheet" href="./theme.css?v=20261210-brand">
   <style>
-    :root { color-scheme: light; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #15243a; background: #f7f8fa; font-synthesis: none; }
+    :root { color: var(--reel-text); background: var(--reel-canvas); font-synthesis: none; }
     * { box-sizing: border-box; }
     body { margin: 0; min-height: 100vh; }
     a { color: inherit; }
     .wrap { width: min(100% - 40px, 1040px); margin: 0 auto; }
     header { height: 76px; display: flex; align-items: center; justify-content: space-between; }
     .brand { display: inline-flex; gap: 10px; align-items: center; text-decoration: none; font-size: 17px; font-weight: 720; letter-spacing: -.03em; }
-    .mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 9px; color: white; background: #6753e8; font-size: 14px; }
-    .top-link { color: #56657b; font-size: 14px; text-decoration: none; }
+    .mark { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 9px; color: var(--reel-on-accent); background: var(--reel-accent); font-size: 14px; }
+    .top-link { color: var(--reel-text-muted); font-size: 14px; text-decoration: none; }
     .hero { padding: 66px 0 44px; text-align: center; }
-    .eyebrow { margin: 0 0 15px; color: #6753e8; font-size: 12px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+    .eyebrow { margin: 0 0 15px; color: var(--reel-accent); font-size: 12px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
     h1 { margin: 0; font-size: clamp(38px, 6vw, 58px); letter-spacing: -.055em; line-height: 1.04; }
-    .intro { max-width: 600px; margin: 18px auto 0; color: #5b687b; font-size: 17px; line-height: 1.6; }
+    .intro { max-width: 600px; margin: 18px auto 0; color: var(--reel-text-muted); font-size: 17px; line-height: 1.6; }
     .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding-bottom: 56px; }
-    .card { display: flex; flex-direction: column; min-height: 300px; padding: 25px; border: 1px solid #e2e6ed; border-radius: 18px; background: #fff; box-shadow: 0 8px 28px #2436510a; }
-    .card-featured { border-color: #c9c2ff; box-shadow: 0 10px 32px #6753e814; }
-    .platform { margin: 0 0 10px; color: #69778a; font-size: 13px; font-weight: 650; }
+    .card { display: flex; flex-direction: column; min-height: 300px; padding: 25px; border: 1px solid var(--reel-border); border-radius: 18px; background: var(--reel-surface); box-shadow: 0 8px 28px color-mix(in srgb, var(--reel-shadow-color) 4%, transparent); }
+    .card-featured { border-color: var(--reel-accent-border); box-shadow: 0 10px 32px color-mix(in srgb, var(--reel-accent) 8%, transparent); }
+    .platform { margin: 0 0 10px; color: var(--reel-text-muted); font-size: 13px; font-weight: 650; }
     h2 { margin: 0; font-size: 24px; letter-spacing: -.035em; }
-    .version { margin: 8px 0 0; color: #7b8797; font-size: 13px; }
-    .desc { min-height: 70px; margin: 19px 0 22px; color: #5b687b; font-size: 14px; line-height: 1.55; }
+    .version { margin: 8px 0 0; color: var(--reel-text-muted); font-size: 13px; }
+    .desc { min-height: 70px; margin: 19px 0 22px; color: var(--reel-text-muted); font-size: 14px; line-height: 1.55; }
     .actions { display: grid; gap: 9px; margin-top: auto; }
-    .button { display: flex; min-height: 46px; align-items: center; justify-content: center; padding: 11px 14px; border: 1px solid #dce1e9; border-radius: 10px; background: #fff; color: #24344b; font-size: 14px; font-weight: 680; text-align: center; text-decoration: none; transition: transform .15s ease, background .15s ease; }
-    .button:hover { transform: translateY(-1px); background: #f6f7fb; }
-    .button.primary { border-color: #6753e8; background: #6753e8; color: #fff; }
-    .button.primary:hover { background: #5642d8; }
-    .footnote { margin: 0; color: #7b8797; font-size: 12px; line-height: 1.5; text-align: center; }
-    footer { padding: 23px 0 34px; border-top: 1px solid #e5e8ee; color: #7b8797; font-size: 13px; text-align: center; }
-    footer a { color: #5d50cd; text-decoration: none; }
+    .button { display: flex; min-height: 46px; align-items: center; justify-content: center; padding: 11px 14px; border: 1px solid var(--reel-border); border-radius: 10px; background: var(--reel-surface); color: var(--reel-text); font-size: 14px; font-weight: 680; text-align: center; text-decoration: none; transition: transform .15s ease, background .15s ease; }
+    .button:hover { transform: translateY(-1px); background: var(--reel-surface-subtle); }
+    .button.primary { border-color: var(--reel-accent); background: var(--reel-accent); color: var(--reel-on-accent); }
+    :focus-visible { outline: 3px solid var(--reel-focus); outline-offset: 3px; }
+    .button.primary:hover { background: var(--reel-accent-hover); }
+    .footnote { margin: 0; color: var(--reel-text-muted); font-size: 12px; line-height: 1.5; text-align: center; }
+    footer { padding: 23px 0 34px; border-top: 1px solid var(--reel-border); color: var(--reel-text-muted); font-size: 13px; text-align: center; }
+    footer a { color: var(--reel-accent); text-decoration: none; }
     @media (max-width: 760px) { .hero { padding: 48px 0 32px; } .cards { grid-template-columns: 1fr; max-width: 500px; margin: 0 auto; } .card { min-height: auto; } .desc { min-height: auto; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; } }
   </style>

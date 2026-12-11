@@ -44,14 +44,14 @@ struct LibraryView: View {
                 Text(meetingVideos
                      ? "Meeting recordings saved on this Mac. Choose a recording to open its notes or transcript."
                      : "Record your screen or camera and share a video link.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             }.frame(maxWidth: .infinity, alignment: .leading).padding([.horizontal, .bottom], 12)
             Divider()
             if filtered.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "video.badge.plus").font(.system(size: 36)).foregroundStyle(.secondary)
+                    Image(systemName: "video.badge.plus").font(ReelTypography.ui(36)).foregroundStyle(ReelPanelPalette.muted)
                     Text(search.isEmpty ? (meetingVideos ? "No meeting recordings saved on this Mac" : "No screen recordings yet") : "No matches")
-                        .font(.headline)
+                        .font(ReelTypography.headline)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -69,7 +69,7 @@ struct LibraryView: View {
         .frame(minWidth: 640, minHeight: 420)
         .sheet(item: $renaming) { r in
             VStack(alignment: .leading, spacing: 12) {
-                Text("Rename recording").font(.headline)
+                Text("Rename recording").font(ReelTypography.headline)
                 TextField("Title", text: $newTitle).frame(width: 360).onSubmit { commitRename(r) }
                 HStack {
                     Spacer()
@@ -87,9 +87,9 @@ struct LibraryView: View {
         }
         .sheet(item: $trimming) { r in
             VStack(alignment: .leading, spacing: 8) {
-                Text("Trim “\(r.title)”").font(.headline)
+                Text("Trim “\(r.title)”").font(ReelTypography.headline)
                 Text("Drag the yellow handles, then click Trim. Viewers only see the trimmed part; the original is kept.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 TrimView(url: model.library.videoURL(for: r), initial: r.trim) { range, cancelled in
                     trimming = nil
                     guard !cancelled else { return }
@@ -149,9 +149,9 @@ private struct LibraryRow: View {
         HStack(spacing: 12) {
             thumbnail
             VStack(alignment: .leading, spacing: 3) {
-                Text(recording.title).font(.headline).lineLimit(1)
+                Text(recording.title).font(ReelTypography.headline).lineLimit(1)
                 Text("\(recording.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(Transcript.timestamp(recording.durationSeconds)) · \(recording.meeting?.audioOnly == true ? "Audio" : recording.mode.label)")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 status
             }
             Spacer()
@@ -257,32 +257,32 @@ private struct LibraryRow: View {
         if recording.hasThumbnail, let img = NSImage(contentsOf: model.library.thumbnailURL(for: recording)) {
             Image(nsImage: img).resizable().aspectRatio(contentMode: .fill).frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 6))
         } else {
-            RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15)).frame(width: 112, height: 63)
-                .overlay(Image(systemName: "video").foregroundStyle(.secondary))
+            RoundedRectangle(cornerRadius: 6).fill(ReelPanelPalette.muted.opacity(0.15)).frame(width: 112, height: 63)
+                .overlay(Image(systemName: "video").foregroundStyle(ReelPanelPalette.muted))
         }
     }
 
     @ViewBuilder private var status: some View {
         if recording.discardRequested == true {
-            Text("Discard pending").font(.caption).foregroundStyle(.secondary)
+            Text("Discard pending").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
         } else if let error = model.captureSaveErrors[recording.id] {
-            Text("Video save incomplete").font(.caption).foregroundStyle(.red).help(error)
+            Text("Video save incomplete").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.danger).help(error)
         } else if recording.captureState == .finalizing {
-            Text("Saving video…").font(.caption).foregroundStyle(.secondary)
+            Text("Saving video…").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
         } else if let p = model.uploadProgress[recording.id] {
-            ProgressView(value: p) { Text("Uploading \(Int(p * 100))%").font(.caption) }.frame(width: 180)
+            ProgressView(value: p) { Text("Uploading \(Int(p * 100))%").font(ReelTypography.caption) }.frame(width: 180)
         } else {
             HStack(spacing: 8) {
                 if recording.access.isProtected { Image(systemName: "lock.fill").help("Password protected") }
                 if let e = recording.access.expiresAt {
-                    Text(e <= Date() ? "Expired" : "Expires \(e.formatted(.relative(presentation: .named)))").foregroundStyle(e <= Date() ? .red : .secondary)
+                    Text(e <= Date() ? "Expired" : "Expires \(e.formatted(.relative(presentation: .named)))").foregroundStyle(e <= Date() ? ReelPanelPalette.danger : ReelPanelPalette.muted)
                 }
-                if let t = recording.trim { Text("Trimmed \(Transcript.timestamp(t.start))–\(Transcript.timestamp(t.end))").foregroundStyle(.secondary) }
-                if let v = recording.viewCount { Text("\(v) view\(v == 1 ? "" : "s")").foregroundStyle(.secondary) }
-                Text(recording.upload.label).foregroundStyle({ if case .failed = recording.upload { return Color.red } else { return Color.secondary } }())
-                Text("Transcript: \(recording.transcriptStatus.rawValue)").foregroundStyle(.secondary)
+                if let t = recording.trim { Text("Trimmed \(Transcript.timestamp(t.start))–\(Transcript.timestamp(t.end))").foregroundStyle(ReelPanelPalette.muted) }
+                if let v = recording.viewCount { Text("\(v) view\(v == 1 ? "" : "s")").foregroundStyle(ReelPanelPalette.muted) }
+                Text(recording.upload.label).foregroundStyle({ if case .failed = recording.upload { return ReelPanelPalette.danger } else { return ReelPanelPalette.muted } }())
+                Text("Transcript: \(recording.transcriptStatus.rawValue)").foregroundStyle(ReelPanelPalette.muted)
             }
-            .font(.caption)
+            .font(ReelTypography.caption)
             .lineLimit(1)
         }
     }

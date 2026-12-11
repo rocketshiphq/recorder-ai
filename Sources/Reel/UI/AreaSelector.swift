@@ -96,7 +96,7 @@ private final class AreaView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.35).setFill()
+        NSColor(ReelPanelPalette.overlay).withAlphaComponent(0.35).setFill()
         bounds.fill()
         if let r = current {
             NSGraphicsContext.current?.compositingOperation = .clear
@@ -104,21 +104,21 @@ private final class AreaView: NSView {
             NSGraphicsContext.current?.compositingOperation = .sourceOver
             let border = NSBezierPath(rect: r.insetBy(dx: -1, dy: -1))
             border.lineWidth = 2
-            NSColor(red: 0.91, green: 0.33, blue: 0.24, alpha: 1).setStroke()
+            NSColor(ReelPanelPalette.Dark.salmon).setStroke()
             border.stroke()
             let label = "\(Int(r.width)) × \(Int(r.height))" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
+            let attrs: [NSAttributedString.Key: Any] = [.font: ReelTypography.appKitMono(12), .foregroundColor: NSColor(ReelPanelPalette.Dark.ivory)]
             let size = label.size(withAttributes: attrs)
             let box = NSRect(x: r.maxX - size.width - 12, y: max(4, r.minY - size.height - 10), width: size.width + 10, height: size.height + 4)
-            NSColor.black.withAlphaComponent(0.75).setFill()
+            NSColor(ReelPanelPalette.overlay).withAlphaComponent(0.75).setFill()
             NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
             label.draw(at: NSPoint(x: box.minX + 5, y: box.minY + 2), withAttributes: attrs)
         } else {
             let hint = "Drag to select the area to record · \(previous == nil ? "" : "Return: previous area · ")Esc: cancel" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: NSColor.white]
+            let attrs: [NSAttributedString.Key: Any] = [.font: ReelTypography.appKit(15, weight: .medium), .foregroundColor: NSColor(ReelPanelPalette.Dark.ivory)]
             let size = hint.size(withAttributes: attrs)
             let box = NSRect(x: bounds.midX - size.width / 2 - 14, y: bounds.midY - size.height / 2 - 8, width: size.width + 28, height: size.height + 16)
-            NSColor.black.withAlphaComponent(0.7).setFill()
+            NSColor(ReelPanelPalette.overlay).withAlphaComponent(0.7).setFill()
             NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
             hint.draw(at: NSPoint(x: box.minX + 14, y: box.minY + 8), withAttributes: attrs)
             if let p = previous, screen.frame.intersects(p) {
@@ -126,7 +126,7 @@ private final class AreaView: NSView {
                 let dash = NSBezierPath(rect: local)
                 dash.setLineDash([6, 4], count: 2, phase: 0)
                 dash.lineWidth = 1.5
-                NSColor.white.withAlphaComponent(0.8).setStroke()
+                NSColor(ReelPanelPalette.Dark.ivory).withAlphaComponent(0.8).setStroke()
                 dash.stroke()
             }
         }

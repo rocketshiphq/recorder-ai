@@ -31,7 +31,7 @@ struct MeetingCalendarsView: View {
         }
         .padding(20)
         .frame(minWidth: 460, idealWidth: 560, minHeight: 360, idealHeight: 420)
-        .tint(mintText)
+        .tint(ReelPanelPalette.salmon)
         .sheet(isPresented: $showCalendarSettings) { calendarSettings }
         .task { await refreshPeriodically() }
         .task(id: model.accountGeneration) {
@@ -49,7 +49,7 @@ struct MeetingCalendarsView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Text("Meetings").font(.title2.weight(.semibold))
+            Text("Meetings").font(ReelTypography.title2.weight(.semibold))
             Spacer()
             if updatingCalendars {
                 ProgressView().controlSize(.small).accessibilityLabel("Refreshing meetings")
@@ -86,15 +86,15 @@ struct MeetingCalendarsView: View {
             : isReady ? "On for this Mac while it’s awake" : joining.visibleCalendarStatus
         return HStack(spacing: 10) {
             Image(systemName: isReady ? "checkmark.circle.fill" : "laptopcomputer")
-                .font(.system(size: 15, weight: .semibold))
+                .font(ReelTypography.ui(15, weight: .semibold))
                 .foregroundStyle(mintText)
                 .frame(width: 34, height: 34)
-                .background(ReelPanelPalette.mint.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
+                .background(ReelPanelPalette.salmon.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Calendar joining on this Mac").font(.subheadline.weight(.semibold))
+                Text("Calendar joining on this Mac").font(ReelTypography.subheadline.weight(.semibold))
                 Text(status)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             Spacer()
             if hasConsent {
@@ -109,7 +109,7 @@ struct MeetingCalendarsView: View {
             }
         }
         .padding(11)
-        .background(ReelPanelPalette.mint.opacity(colorScheme == .dark ? 0.08 : 0.12),
+        .background(ReelPanelPalette.salmon.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -117,14 +117,14 @@ struct MeetingCalendarsView: View {
         let meetings = joining.visibleMeetings.filter { $0.calendarID != "manual" }
         let cloudMeetings = joining.visibleCloudMeetings
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Upcoming").font(.headline).accessibilityAddTraits(.isHeader)
+            Text("Upcoming").font(ReelTypography.headline).accessibilityAddTraits(.isHeader)
             if meetings.isEmpty && cloudMeetings.isEmpty {
                 VStack(spacing: 7) {
-                    Image(systemName: "calendar").font(.title2).foregroundStyle(.secondary)
+                    Image(systemName: "calendar").font(ReelTypography.title2).foregroundStyle(ReelPanelPalette.muted)
                         .accessibilityHidden(true)
-                    Text("No upcoming meetings").font(.subheadline.weight(.medium))
+                    Text("No upcoming meetings").font(ReelTypography.subheadline.weight(.medium))
                     Text(googleCalendarIssue ?? "Check your calendars or use a meeting link.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -133,7 +133,7 @@ struct MeetingCalendarsView: View {
                         ForEach(Array(meetings.enumerated()), id: \.element.id) { index, meeting in
                             if index == 0 || !Calendar.current.isDate(meeting.start, inSameDayAs: meetings[index - 1].start) {
                                 Text(dayLabel(meeting.start))
-                                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    .font(ReelTypography.caption.weight(.semibold)).foregroundStyle(ReelPanelPalette.muted)
                                     .accessibilityAddTraits(.isHeader).padding(.top, index == 0 ? 2 : 8)
                             }
                             meetingRow(meeting)
@@ -143,10 +143,10 @@ struct MeetingCalendarsView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(meeting.title).fontWeight(.medium).lineLimit(1)
                                     Text(meeting.start.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                                 }
                                 Spacer()
-                                Label("Notetaker participant", systemImage: "person.wave.2").font(.caption).foregroundStyle(.secondary)
+                                Label("Notetaker participant", systemImage: "person.wave.2").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                             }
                             .padding(8)
                         }
@@ -175,26 +175,26 @@ struct MeetingCalendarsView: View {
         } label: {
             HStack(spacing: 11) {
                 Text(time)
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(isInProgress ? mintText : .secondary)
+                    .font(ReelTypography.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(isInProgress ? mintText : ReelPanelPalette.muted)
                     .lineLimit(1)
                     .frame(minWidth: 54, alignment: .leading)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(meeting.title).fontWeight(.medium).lineLimit(1)
-                    Text(platformName(meeting.platform)).font(.caption).foregroundStyle(.secondary)
+                    Text(platformName(meeting.platform)).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
                 Spacer(minLength: 2)
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isSelected ? mintText : .secondary)
+                    .font(ReelTypography.caption.weight(.semibold))
+                    .foregroundStyle(isSelected ? mintText : ReelPanelPalette.muted)
                     .opacity(isSelected || isHovered ? 1 : 0.55)
                     .accessibilityHidden(true)
             }
             .padding(.vertical, 7)
             .padding(.horizontal, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isSelected ? ReelPanelPalette.mint.opacity(0.15)
-                        : isHovered ? Color.secondary.opacity(0.09) : .clear,
+            .background(isSelected ? ReelPanelPalette.salmon.opacity(0.15)
+                        : isHovered ? ReelPanelPalette.muted.opacity(0.09) : .clear,
                         in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
@@ -219,7 +219,7 @@ struct MeetingCalendarsView: View {
             }
             if let meeting = joining.selected, meeting.calendarID == "manual" {
                 Label(platformName(meeting.platform) + " link ready", systemImage: "link")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             if let meeting = joining.selected, !joining.hasStandingConsent(for: meeting) {
                 Toggle("Participants have agreed to recording", isOn: $manualConsent)
@@ -244,7 +244,7 @@ struct MeetingCalendarsView: View {
             if joining.busy || joining.selected != nil {
                 if let meeting = joining.selected {
                     MeetingProcessingDisclosure(model: model, manual: meeting.calendarID == "manual")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ReelPanelPalette.muted)
                 }
                 HStack(spacing: 10) {
                     Spacer()
@@ -266,7 +266,7 @@ struct MeetingCalendarsView: View {
                 Button("Open Accessibility Settings") { NSWorkspace.shared.open(url) }
             }
             if !joining.visibleStatus.isEmpty {
-                Text(joining.visibleStatus).font(.caption).foregroundStyle(.secondary)
+                Text(joining.visibleStatus).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -284,7 +284,7 @@ struct MeetingCalendarsView: View {
     private var calendarSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Calendars").font(.title3.weight(.semibold))
+                Text("Calendars").font(ReelTypography.title3.weight(.semibold))
                 Spacer()
                 Button("Done") { showCalendarSettings = false }.keyboardShortcut(.defaultAction)
             }
@@ -293,7 +293,7 @@ struct MeetingCalendarsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("Google Calendar", systemImage: "calendar")
                         if let googleCalendarIssue {
-                            Text(googleCalendarIssue).font(.caption).foregroundStyle(.secondary)
+                            Text(googleCalendarIssue).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                         }
                     }
                     Spacer()
@@ -310,11 +310,11 @@ struct MeetingCalendarsView: View {
             if hasDesktopCalendarAccess {
                 DesktopCalendarPicker(calendars: discovery.calendars)
             } else {
-                Text(discovery.authorizationMessage).font(.caption).foregroundStyle(.secondary)
+                Text(discovery.authorizationMessage).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             Toggle("Remind me when a meeting starts", isOn: $joining.reminders)
             if let calendarActionMessage {
-                Text(calendarActionMessage).font(.caption).foregroundStyle(.secondary)
+                Text(calendarActionMessage).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -413,7 +413,7 @@ struct DesktopCalendarPicker: View {
                         ForEach(accountIDs, id: \.self) { accountID in
                             if let group = groups[accountID], let account = group.first {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(account.accountName).font(.subheadline.weight(.semibold))
+                                    Text(account.accountName).font(ReelTypography.subheadline.weight(.semibold))
                                         .accessibilityAddTraits(.isHeader)
                                     ForEach(group.sorted { ($0.title, $0.id) < ($1.title, $1.id) }) { calendar in
                                         Toggle(calendar.title, isOn: selectionBinding(for: calendar.id))
@@ -431,7 +431,7 @@ struct DesktopCalendarPicker: View {
                 Button("Save selection") { joining.saveDesktopCalendarSelection(availableDraft) }
                     .disabled(joining.desktopCalendarSelection == .saved(availableDraft))
                 Text("Save with no calendars checked to skip Apple Calendar.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
         }
         .onChange(of: joining.desktopCalendarSelection, initial: true) { _, selection in

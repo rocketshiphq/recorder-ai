@@ -20,6 +20,8 @@ def organization_config(monkeypatch):
     monkeypatch.setenv('REEL_FIREBASE_PROJECT', 'demo-reel')
     monkeypatch.setenv('REEL_ORGANIZATION_DOMAIN', 'northwind.example')
     monkeypatch.delenv('REEL_SPEECH_ALLOWED_DOMAIN', raising=False)
+    monkeypatch.delenv('OPENAI_TRANSCRIPTION_MODEL', raising=False)
+    monkeypatch.delenv('OPENAI_TRANSCRIPTION_MODEL_FILE', raising=False)
 
 
 def wav(channels=1, width=2, rate=16000):
@@ -62,12 +64,48 @@ def test_transcription_protocol_and_auth(setup):
     assert transcribe(client).status_code == 403
     claims['email'] = 'owner@example.com'
     response = transcribe(client, title='Planning', previous_text='Earlier discussion', keywords='["Reel", "Alice"]')
-    assert response.json == {'text': 'Hello', 'languages': [{'code': 'en'}], 'engine': 'OpenAI gpt-transcribe', 'duration_seconds': 1.0}
+    assert response.json == {'text': 'Hello', 'languages': [{'code': 'en'}], 'engine': 'OpenAI gpt-transcribe', 'model': 'gpt-transcribe', 'duration_seconds': 1.0}
     body = requests[0].content
     assert b'name="languages[]"' in body and b'name="keywords[]"' in body
     assert b'Earlier discussion' in body and b'name="language"' not in body
     assert requests[0].headers['authorization'] == 'Bearer secret-test'
     assert response.headers['Cache-Control'] == 'no-store'
+
+
+def test_transcription_model_rotation_preserves_legacy_engine(setup, monkeypatch, tmp_path):
+    client, _, requests = setup
+    model_file = tmp_path / 'model'
+    monkeypatch.setenv('OPENAI_TRANSCRIPTION_MODEL_FILE', str(model_file))
+    monkeypatch.setenv('OPENAI_TRANSCRIPTION_MODEL', 'standalone-model')
+
+    for model in ('configured-model-v1', 'configured-model-v2'):
+        replacement = tmp_path / 'next-model'
+        replacement.write_text(model + '\n')
+        replacement.replace(model_file)
+        response = transcribe(client)
+        assert response.status_code == 200
+        assert response.json['engine'] == 'OpenAI gpt-transcribe'
+        assert response.json['model'] == model
+        assert f'name="model"\r\n\r\n{model}\r\n'.encode() in requests[-1].content
+
+    monkeypatch.delenv('OPENAI_TRANSCRIPTION_MODEL_FILE')
+    response = transcribe(client)
+    assert response.json['model'] == 'standalone-model'
+    assert b'name="model"\r\n\r\nstandalone-model\r\n' in requests[-1].content
+
+
+@pytest.mark.parametrize('bad_config', [None, '', 'embedded\nnewline', 'x' * 129, b'\xff'])
+def test_bad_transcription_model_file_returns_service_error(setup, monkeypatch, tmp_path, bad_config):
+    client, _, requests = setup
+    model_file = tmp_path / 'model'
+    if isinstance(bad_config, bytes):
+        model_file.write_bytes(bad_config)
+    elif bad_config is not None:
+        model_file.write_text(bad_config)
+    monkeypatch.setenv('OPENAI_TRANSCRIPTION_MODEL_FILE', str(model_file))
+    monkeypatch.setenv('OPENAI_TRANSCRIPTION_MODEL', 'standalone-model')
+    assert transcribe(client).status_code == 503
+    assert not requests
 
 
 @pytest.mark.parametrize('audio', [b'bad', wav(channels=2), wav(width=1), wav(rate=8000), wav()[:-10]])
@@ -172,7 +210,7 @@ def test_in_process_transcription_function(monkeypatch):
         requests.append(req)
         return httpx.Response(200, json={'text': 'Hello', 'languages': [{'code': 'en'}]})
     result = transcribe_audio(wav(), 'en', 'Planning', ['Reel'], 'Earlier', httpx.MockTransport(handler))
-    assert result == {'text': 'Hello', 'languages': [{'code': 'en'}], 'engine': 'OpenAI gpt-transcribe', 'duration_seconds': 1.0}
+    assert result == {'text': 'Hello', 'languages': [{'code': 'en'}], 'engine': 'OpenAI gpt-transcribe', 'model': 'gpt-transcribe', 'duration_seconds': 1.0}
     assert b'Earlier' in requests[0].content and b'name="keywords[]"' in requests[0].content
     with pytest.raises(SpeechError, match='Invalid transcription context'):
         transcribe_audio(wav(), 'xx')

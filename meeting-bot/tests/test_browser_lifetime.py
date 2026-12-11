@@ -16,15 +16,20 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         await self.execute_with_configured_bot_state()
 
     async def test_failed_google_preflight_logs_stage_without_snapshot_or_provider_entry(self):
-        await self.execute_with_configured_bot_state(preflight_failure=True)
+        await self.execute_with_configured_bot_state(preflight_url="https://meet.google.com/abc-defg-hij")
 
     async def test_meet_uses_same_host_chrome_profile_before_joining(self):
         await self.execute_with_configured_bot_state(local_profile=True)
 
     async def test_same_host_profile_stops_before_meet_if_sign_in_is_required(self):
-        await self.execute_with_configured_bot_state(local_profile=True, preflight_failure=True)
+        await self.execute_with_configured_bot_state(
+            local_profile=True, preflight_url="https://accounts.google.com/v3/signin/identifier")
 
-    async def execute_with_configured_bot_state(self, *, preflight_failure=False, local_profile=False):
+    async def test_same_host_profile_recovers_before_provider_entry(self):
+        await self.execute_with_configured_bot_state(local_profile=True, retry_navigation=True)
+
+    async def execute_with_configured_bot_state(self, *, preflight_url=None, local_profile=False,
+                                                retry_navigation=False):
         state = {'cookies': [{'name': 'SID', 'value': 'synthetic-test-only', 'domain': '.google.com',
                              'path': '/', 'expires': 2_000_000_000, 'httpOnly': True,
                              'secure': True, 'sameSite': 'None'}], 'origins': []}
@@ -36,9 +41,8 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         client.bucket.return_value.blob.return_value = blob
         page, context, browser, playwright = [MagicMock() for _ in range(4)]
         # A preflight failure can land on any URL, even a meeting-looking page.
-        page.url = ('https://meet.google.com/abc-defg-hij' if preflight_failure
-                    else 'https://myaccount.google.com/')
-        page.goto = AsyncMock()
+        page.url = preflight_url or 'https://myaccount.google.com/'
+        page.goto = AsyncMock(side_effect=[TimeoutError('private URL'), None] if retry_navigation else None)
         page.wait_for_selector = AsyncMock()
         account = MagicMock()
         account.get_attribute = AsyncMock(return_value='Google Account: Reel Notetaker (reel-notetaker@northwind.example)')
@@ -103,16 +107,19 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         else:
             self.assertEqual(browser.new_context.await_args.kwargs.get('storage_state'), state)
             blob.download_as_bytes.assert_called_once_with(if_generation_match=7, timeout=30)
-        if preflight_failure:
+        if preflight_url:
             run.diagnostic.assert_not_awaited()
             join.assert_not_awaited()
-            run.callback.assert_awaited_once_with('failed', detail='human_action_required', artifacts={})
+            detail = 'google_auth_sign_in_required' if local_profile else 'google_auth_unexpected_page'
+            run.callback.assert_awaited_once_with('failed', detail=detail, artifacts={})
             logged = json.loads(printed.call_args.args[0])
             self.assertEqual(logged['stage'], 'google_auth')
             self.assertEqual(logged['detail'], 'human_action_required')
+            self.assertEqual(logged['auth_code'], detail)
         else:
+            join.assert_awaited_once()
             self.assertTrue(join.await_args.kwargs.get('authenticated_google'))
-        page.goto.assert_awaited_once()
+        self.assertEqual(page.goto.await_count, 2 if retry_navigation else 1)
 
     async def test_navigation_timeout_inspects_same_live_page_without_renavigation(self):
         page = MagicMock()

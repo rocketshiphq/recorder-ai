@@ -78,12 +78,19 @@ def validate_payload(p, callback_origin):
     return p
 
 
-def admission_decision(*, denied=False, blocked=False, waiting=False, in_call=False, consent_gate=False, elapsed=0, timeout=300):
+PROVIDER_ACTION_CODES = {
+    'provider_sign_in_required', 'provider_verification_required',
+    'provider_automation_blocked', 'provider_notes_consent_required',
+}
+
+
+def admission_decision(*, denied=False, blocked=False, waiting=False, in_call=False, consent_gate=False,
+                       block_reason=None, elapsed=0, timeout=300):
     # Failures and waiting room outrank controls that also appear in some lobbies.
     if denied:
         return 'denied'
     if blocked or consent_gate:
-        return 'human_action_required'
+        return block_reason if block_reason in PROVIDER_ACTION_CODES else 'human_action_required'
     if elapsed >= timeout:
         return 'admission_timeout'
     if waiting:

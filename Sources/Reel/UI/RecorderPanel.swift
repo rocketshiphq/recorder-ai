@@ -32,6 +32,7 @@ struct RecorderPanel: View {
     @State private var micAccess = Permissions.status(.audio)
     @State private var needsScreenAccess = false
     @StateObject private var micLevel = MicLevelMonitor()
+    @Environment(\.colorScheme) private var colorScheme
 
     private var s: ReelSettings {
         guard !desktop else { return model.effectiveSettings() }
@@ -107,7 +108,9 @@ struct RecorderPanel: View {
     }
 
     private let recorderInk = ReelPanelPalette.ink
-    private let recorderAccent = ReelPanelPalette.mint
+    private var recorderAccent: Color { desktop ? ReelPanelPalette.Dark.salmon : ReelPanelPalette.salmon }
+    private var recorderNeutralText: Color { desktop ? ReelPanelPalette.Dark.ivory : ReelPanelPalette.ivory }
+    private var recorderAccentText: Color { desktop ? ReelPanelPalette.Dark.salmon : ReelPanelPalette.accentText(in: colorScheme) }
 
     private var desktopControls: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -129,11 +132,11 @@ struct RecorderPanel: View {
                 recorderOptions
                 Button(action: startDesktopRecording) {
                     Label("Record", systemImage: "record.circle.fill")
-                        .font(.callout.weight(.bold))
+                        .font(ReelTypography.callout.weight(.bold))
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 13)
                         .frame(height: 40)
-                        .foregroundStyle(recorderInk)
+                        .foregroundStyle(ReelPanelPalette.onAccent)
                         .background(recorderAccent, in: RoundedRectangle(cornerRadius: 9))
                 }
                 .buttonStyle(.plain)
@@ -144,7 +147,7 @@ struct RecorderPanel: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
 
-            Divider().overlay(.white.opacity(0.1))
+            Divider().overlay(ReelPanelPalette.ivory.opacity(0.1))
             HStack(spacing: 12) {
                 sourceControls
                 Spacer(minLength: 0)
@@ -157,33 +160,33 @@ struct RecorderPanel: View {
                         .accessibilityLabel("Microphone input level")
                 }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .font(ReelTypography.caption)
+            .foregroundStyle(ReelPanelPalette.muted)
             .padding(.horizontal, 16)
             .frame(minHeight: 36)
 
             if let notice = tabRecorderNotice {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: openingBrowserTab ? "arrow.up.right.square" : "exclamationmark.circle")
-                        .foregroundStyle(openingBrowserTab ? Color.secondary : Color.orange)
+                        .foregroundStyle(openingBrowserTab ? ReelPanelPalette.muted : ReelPanelPalette.warning)
                     Text(notice.message).fixedSize(horizontal: false, vertical: true)
                     Button("Copy tab recorder link") { copyTabRecorderLink(notice.url) }
                         .buttonStyle(.link)
                         .fixedSize()
                 }
-                .font(.caption)
+                .font(ReelTypography.caption)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
             } else if let selectionError {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(ReelPanelPalette.warning)
                     Text(selectionError).fixedSize(horizontal: false, vertical: true)
                     if needsScreenAccess {
                         Button("Open Screen Recording Settings") { Permissions.openSettings("Privacy_ScreenCapture") }
                             .buttonStyle(.link)
                     }
                 }
-                .font(.caption)
+                .font(ReelTypography.caption)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 10)
             }
@@ -201,19 +204,19 @@ struct RecorderPanel: View {
                 let selected = s.mode == mode
                 Button { chooseMode(mode) } label: {
                     Label(modeTitle(mode), systemImage: modeSymbol(mode))
-                        .font(.caption.weight(.semibold))
+                        .font(ReelTypography.caption.weight(.semibold))
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .frame(height: 34)
-                        .foregroundStyle(selected ? recorderAccent : Color.white.opacity(0.78))
-                        .background(selected ? Color.white.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                        .foregroundStyle(selected ? recorderAccentText : recorderNeutralText.opacity(0.78))
+                        .background(selected ? ReelPanelPalette.ivory.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 if mode == .window, let url = CloudConfig.default.browserTabRecorderURL(for: s, isSignedIn: model.account != nil) {
                     Button { openBrowserTabRecorder(url) } label: {
                         Label("Tab", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
+                            .font(ReelTypography.caption.weight(.semibold))
                             .padding(.horizontal, 6)
                             .frame(height: 34)
                     }
@@ -225,7 +228,7 @@ struct RecorderPanel: View {
             }
         }
         .padding(3)
-        .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+        .background(ReelPanelPalette.overlay.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Capture mode")
     }
@@ -301,9 +304,9 @@ struct RecorderPanel: View {
         Button(action: action) {
             Label(title, systemImage: symbol)
                 .labelStyle(.iconOnly)
-                .font(.system(size: 16, weight: .medium))
+                .font(ReelTypography.ui(16, weight: .medium))
                 .frame(width: 33, height: 36)
-                .foregroundStyle(active ? recorderAccent : Color.white.opacity(0.68))
+                .foregroundStyle(active ? recorderAccentText : recorderNeutralText.opacity(0.68))
                 .background(active ? recorderAccent.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
@@ -479,8 +482,8 @@ struct RecorderPanel: View {
                 let app = selectedWindow.owningApplication?.applicationName ?? "App"
                 let title = selectedWindow.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled window"
                 Label("\(app) — \(title)", systemImage: "macwindow")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .font(ReelTypography.callout.weight(.medium))
+                    .foregroundStyle(ReelPanelPalette.onDanger)
                     .lineLimit(1)
                     .help("Records the full \(app) window “\(title)”, including tabs you switch to.")
                 Menu("Change window…") {
@@ -638,8 +641,8 @@ struct RecorderPanel: View {
             Text(Self.meetingCaptureDescription(microphone: model.meetingMicrophoneEnabled))
             MeetingProcessingDisclosure(model: model, manual: true)
         }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(ReelTypography.callout)
+            .foregroundStyle(ReelPanelPalette.muted)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -666,13 +669,13 @@ struct RecorderPanel: View {
         Button { start(nil, nil) } label: {
             HStack(spacing: 8) {
                 Image(systemName: "record.circle")
-                Text("Record meeting").font(.headline)
+                Text("Record meeting").font(ReelTypography.headline)
                 Spacer()
             }
             .padding(.horizontal, 16)
             .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(.white)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.red))
+            .foregroundStyle(ReelPanelPalette.ivory)
+            .background(RoundedRectangle(cornerRadius: 10).fill(ReelPanelPalette.danger))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -681,11 +684,11 @@ struct RecorderPanel: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: "record.circle.fill").font(.system(size: 22)).foregroundStyle(.red)
-            Text(ReelProduct.current.displayName).font(.title3.weight(.semibold))
+            Image(systemName: "record.circle.fill").font(ReelTypography.ui(22)).foregroundStyle(ReelPanelPalette.danger)
+            Text(ReelProduct.current.displayName).font(ReelTypography.title3.weight(.semibold))
             Spacer()
             if let account = model.account {
-                Text(account.displayName ?? account.email).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(account.displayName ?? account.email).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted).lineLimit(1)
             } else if !ProductOwnership.localOnlyNotetaker {
                 Button("Sign in", action: signIn).controlSize(.small)
             }
@@ -694,27 +697,27 @@ struct RecorderPanel: View {
 
     private var cameraPreview: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.85))
+            RoundedRectangle(cornerRadius: 12).fill(ReelPanelPalette.overlay.opacity(0.85))
             if cameraOn, let previewSession {
                 CameraPreviewView(session: previewSession, processed: processedFrame)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
             } else {
                 VStack(spacing: 8) {
-                    Image(systemName: "video.slash").font(.system(size: 26))
+                    Image(systemName: "video.slash").font(ReelTypography.ui(26))
                     if cameraOn {
                         if [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video)) {
-                            Text("Camera access is off").font(.callout)
+                            Text("Camera access is off").font(ReelTypography.callout)
                         } else {
-                            Text(devices?.cameras.isEmpty == true ? "No camera found" : "Starting camera…").font(.callout)
+                            Text(devices?.cameras.isEmpty == true ? "No camera found" : "Starting camera…").font(ReelTypography.callout)
                         }
                     } else {
-                        Text("Camera is off").font(.callout)
+                        Text("Camera is off").font(ReelTypography.callout)
                         Button("Turn camera on") { setCamera(selectedCamera?.id) }
                             .controlSize(.small)
                             .disabled(devices == nil)
                     }
                 }
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(ReelPanelPalette.Dark.ivory.opacity(0.75))
             }
         }
         .frame(height: desktop ? 110 : 186)
@@ -734,7 +737,7 @@ struct RecorderPanel: View {
             }
 
         }
-        .font(.callout)
+        .font(ReelTypography.callout)
     }
 
     // MARK: Actions
@@ -867,8 +870,8 @@ private struct LevelMeter: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
-                Capsule().fill(level > 0.85 ? Color.orange : Color.green)
+                Capsule().fill(ReelPanelPalette.ivory.opacity(0.1))
+                Capsule().fill(level > 0.85 ? ReelPanelPalette.warning : ReelPanelPalette.live)
                     .frame(width: max(2, geo.size.width * level))
             }
         }

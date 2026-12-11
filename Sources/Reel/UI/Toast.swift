@@ -23,7 +23,7 @@ enum Toast {
             panel = p
             return p
         }()
-        let view = NSHostingView(rootView: ToastView(text: text, isError: isError))
+        let view = NSHostingView(rootView: ToastView(text: text, isError: isError).reelBrandedFloatingSurface())
         let size = view.fittingSize
         p.contentView = view
         let screen = NSScreen.main ?? NSScreen.screens[0]
@@ -44,11 +44,11 @@ private struct ToastView: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? Color.yellow : Color.green)
-            Text(text).font(.system(size: 13, weight: .medium)).foregroundStyle(.white).lineLimit(3).frame(maxWidth: 380, alignment: .leading)
+                .foregroundStyle(isError ? ReelPanelPalette.Dark.warning : ReelPanelPalette.Dark.live)
+            Text(text).font(ReelTypography.ui(13, weight: .medium)).foregroundStyle(ReelPanelPalette.Dark.ivory).lineLimit(3).frame(maxWidth: 380, alignment: .leading)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.85)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(ReelPanelPalette.Dark.deepest.opacity(0.85)))
         .fixedSize()
     }
 }

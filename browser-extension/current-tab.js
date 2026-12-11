@@ -162,7 +162,7 @@
       if (!recorderURL) return status(capture);
       const helper = await getTab(capture?.helperTabId);
       if (helper?.url === recorderURL && (!helper.pendingUrl || helper.pendingUrl === recorderURL)) await activate(helper);
-      else await api.tabs.create({ url: new URL('/record?source=tab#local-recordings', recordURL).href, active: true });
+      else await api.tabs.create({ url: new URL('?source=tab#local-recordings', recordURL).href, active: true });
       return status(capture);
     }
 

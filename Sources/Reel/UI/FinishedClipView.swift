@@ -73,8 +73,8 @@ struct FinishedClipCard: View {
                 if let thumbnailURL, let image = NSImage(contentsOf: thumbnailURL) {
                     Image(nsImage: image).resizable().scaledToFill()
                 } else {
-                    ReelPanelPalette.mint.opacity(0.13)
-                        .overlay(Image(systemName: "video.fill").foregroundStyle(ReelPanelPalette.mint))
+                    ReelPanelPalette.Dark.salmon.opacity(0.13)
+                        .overlay(Image(systemName: "video.fill").foregroundStyle(ReelPanelPalette.Dark.salmon))
                 }
             }
             .frame(width: 64, height: 45)
@@ -83,15 +83,15 @@ struct FinishedClipCard: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(status)
-                    .font(.headline)
+                    .font(ReelTypography.headline)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 if let title {
-                    Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(title)
+                    Text(title).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.Dark.muted).lineLimit(1).help(title)
                 }
                 if let manualCopyURL {
                     Text(manualCopyURL.absoluteString)
-                        .font(.caption).textSelection(.enabled)
+                        .font(ReelTypography.caption).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Button("Show in library", action: showLibrary)
@@ -101,8 +101,8 @@ struct FinishedClipCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: dismiss) {
-                Image(systemName: "xmark").font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary).frame(width: 22, height: 22)
+                Image(systemName: "xmark").font(ReelTypography.caption.weight(.semibold))
+                    .foregroundStyle(ReelPanelPalette.Dark.muted).frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss recording notification")
@@ -110,8 +110,8 @@ struct FinishedClipCard: View {
         }
         .padding(14)
         .frame(width: 358)
-        .background(ReelPanelPalette.ink, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.16)))
+        .background(ReelPanelPalette.Dark.panel, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(ReelPanelPalette.Dark.ivory.opacity(0.16)))
         .environment(\.colorScheme, .dark)
     }
 }

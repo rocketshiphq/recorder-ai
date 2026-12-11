@@ -26,14 +26,14 @@ struct SettingsView: View {
                     Text(model.autoStartAttendedCalls
                          ? "When you join Google Meet in Safari, Chrome, or Edge, you have 5 seconds to skip. Other audible tabs in the same browser may be included. No video is captured."
                          : "When you join Google Meet in Safari, Chrome, or Edge, choose Start Notetaker to record on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
                 Section("Meeting transcription") {
                     Toggle("Transcribe meetings on this Mac", isOn: $model.onDeviceMeetingTranscription)
                     Text("Applies to new meetings recorded on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     MeetingProcessingDisclosure(model: model)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
             }
             Section("Recording") {
@@ -83,7 +83,7 @@ struct SettingsView: View {
                         LabeledContent("Background image") {
                             HStack {
                                 Text(model.settings.backgroundImagePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Warm gradient")
-                                    .foregroundStyle(.secondary).lineLimit(1)
+                                    .foregroundStyle(ReelPanelPalette.muted).lineLimit(1)
                                 Button("Choose…") { chooseBackground() }
                                 if model.settings.backgroundImagePath != nil {
                                     Button("Default") {
@@ -126,12 +126,12 @@ struct SettingsView: View {
                     Text(isNotetaker
                          ? "Sign in with your organization’s Google account to access shared meeting notes and cloud transcription."
                          : "Sign in with your organization’s Google account to upload recordings and get share links. Without it, recordings stay on this Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     Button("Sign in with Google…") { Task { await model.signIn(useWorkspace: false) } }
                 } else {
                     Text(isNotetaker
                          ? "Recordings stay on this Mac."
-                         : "Cloud sharing is not configured. Recordings stay on this Mac.").font(.caption)
+                         : "Cloud sharing is not configured. Recordings stay on this Mac.").font(ReelTypography.caption)
                 }
                 if !isNotetaker {
                     Toggle("Upload automatically when I stop", isOn: $model.settings.autoUpload)
@@ -148,7 +148,7 @@ struct SettingsView: View {
             }
             Section("General") {
                 ForEach(isNotetaker ? ShortcutAction.allCases.filter(\.onlyWhileRecording) : ShortcutAction.allCases, id: \.self) { ShortcutRecorderRow(model: model, action: $0) }
-                Text("Pause, cancel and drawing shortcuts only work while recording.").font(.caption).foregroundStyle(.secondary)
+                Text("Pause, cancel and drawing shortcuts only work while recording.").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 Toggle("Open at login", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, on in
                         do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
@@ -162,7 +162,7 @@ struct SettingsView: View {
                 if isNotetaker {
                     LabeledContent("Accessibility") {
                         if permissions["accessibility"] == "granted" {
-                            Text("granted").foregroundStyle(.green)
+                            Text("granted").foregroundStyle(ReelPanelPalette.live)
                         } else {
                             Button("Allow call detection") { Permissions.requestCallDetection() }
                         }
@@ -213,7 +213,7 @@ struct SettingsView: View {
     private func permissionRow(_ name: String, _ status: String?, pane: String) -> some View {
         LabeledContent(name) {
             HStack {
-                Text(status ?? "unknown").foregroundStyle(status == "granted" ? .green : .orange)
+                Text(status ?? "unknown").foregroundStyle(status == "granted" ? ReelPanelPalette.live : ReelPanelPalette.warning)
                 if status != "granted" { Button("Open Settings") { Permissions.openSettings(pane) } }
             }
         }

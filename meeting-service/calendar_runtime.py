@@ -35,8 +35,11 @@ CLOUD_QUEUE_EXPIRED = "meet_worker_queue_expired"
 CLOUD_QUEUE_EXPIRED_DETAIL = "Notetaker could not start before the Google Meet entry window closed."
 CLOUD_QUEUE_PENDING_DETAIL = "Waiting for the Google Meet worker to become available."
 GCE_OVERFLOW_GRACE = timedelta(seconds=60)
+GCE_QUEUE_WAIT_WARNING = timedelta(minutes=3)
 GCE_ACTIVE_KEY = "gce-team-queue/active"
 GCE_INSTANCE_PATH = r"projects/[a-z][a-z0-9-]+/zones/[a-z0-9-]+/instances/[a-z][a-z0-9-]+"
+PROVIDER_ACTION_CODES = {"provider_sign_in_required", "provider_verification_required",
+                         "provider_automation_blocked", "provider_notes_consent_required"}
 CLOUD_FAILURE_CODES = {
     "startup": {"entry_authorization_failed", "media_start_failed", "media_start_timeout", "display_unavailable", "browser_launch_failed",
                 "browser_launch_timeout", "context_create_failed", "context_create_timeout",
@@ -44,7 +47,9 @@ CLOUD_FAILURE_CODES = {
     "lobby_timeout": {"admission_timeout", "admission_unconfirmed"},
     "lobby_denied": {"denied"},
     "auth": {"google_auth_profile_invalid", "google_auth_profile_unavailable", "google_auth_account_mismatch",
-             "google_auth_failed", "google_auth_timeout", "human_action_required"},
+             "google_auth_failed", "google_auth_timeout", "human_action_required",
+             "google_auth_sign_in_required", "google_auth_unexpected_page",
+             "google_auth_navigation_unavailable", "google_auth_indicator_unavailable", *PROVIDER_ACTION_CODES},
     "capture_interrupted": {"media_stalled", "meeting_access_lost", "meeting_connection_lost", "recorder_exited",
                             "recorder_start_failed", "recording_start_failed", "recording_start_timeout",
                             "recording_monitor_failed", "recording_monitor_timeout", "execution_stopped"},
@@ -322,20 +327,42 @@ def reconcile_gce_team_queue(store):
                 or not current_gce_entry_target(store, record, execution, timeout=1)):
             continue
         now = datetime.now(UTC)
-        expired = now >= datetime.fromisoformat(record["entry_deadline"])
+        entry_deadline = datetime.fromisoformat(record["entry_deadline"])
+        expired = now >= entry_deadline
+        try:
+            wait = now - datetime.fromisoformat(record.get("created_at"))
+        except (TypeError, ValueError):
+            wait = timedelta(0)
+        delayed = not expired and wait >= GCE_QUEUE_WAIT_WARNING
         can_overflow = (len(busy_rooms) == 1 and not wake_overflow and record.get("gce_room")
-                        and record["gce_room"] != busy_rooms[0]
-                        and now - datetime.fromisoformat(record["created_at"]) >= GCE_OVERFLOW_GRACE)
-        if wake and not expired and not can_overflow:
+                        and record["gce_room"] != busy_rooms[0] and wait >= GCE_OVERFLOW_GRACE)
+        if wake and not expired and not can_overflow and not delayed:
             continue
         lock = storage_client.bucket(record["output_bucket"]).blob(record["output_prefix"] + "execution.lock")
         if lock.exists(timeout=1, retry=None):
             continue
+        if delayed:
+            checked_at = datetime.now(UTC)
+            try:
+                opens_at = datetime.fromisoformat(record.get("started_at")) - timedelta(seconds=ENTRY_LEAD_SECONDS)
+                window_open = opens_at <= checked_at < entry_deadline
+            except (TypeError, ValueError):
+                window_open = False
+            if window_open:
+                remaining = entry_deadline - checked_at
+                logging.getLogger(__name__).warning(
+                    "Meet queue entry delayed execution=%s wait_seconds=%d remaining_seconds=%d overflow_configured=%s",
+                    execution, wait.total_seconds(), remaining.total_seconds(), bool(overflow),
+                )
         if expired:
             record.update(status="failed", failure=CLOUD_QUEUE_EXPIRED_DETAIL,
                           failure_category="startup", failure_code=CLOUD_QUEUE_EXPIRED,
                           stop_reason="startup", failed_at=now.isoformat())
             store.cas(key, record, generation, timeout=1)
+            logging.getLogger(__name__).warning(
+                "Meet queue entry expired execution=%s entry_deadline=%s overflow_configured=%s",
+                execution, record["entry_deadline"], bool(overflow),
+            )
             sync_bot_event_status(store, record, execution, "failed", timeout=1)
         else:
             wake = wake or execution
@@ -2132,7 +2159,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 for category, codes in CLOUD_FAILURE_CODES.items():
                     if detail in codes:
                         record["failure_category"] = category
-                        if detail == CLOUD_QUEUE_EXPIRED:
+                        if category == "auth" or detail == CLOUD_QUEUE_EXPIRED:
                             record["failure_code"] = detail
                         break
         if status == "completed":
@@ -2142,8 +2169,11 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             record["stop_reason"] = record.get("failure_category", "unknown")
             record.setdefault("failed_at", datetime.now(UTC).isoformat())
         store.cas(key, record, generation)
-        if status == "failed" and record.get("gce_pilot") is True and record.get("failure_category") == "auth":
-            print(json.dumps({"severity": "ERROR", "status": "failure_detected", "stage": "google_auth", "worker": "gce", "detail": detail}), flush=True)
+        code = record.get("failure_code")
+        if status == "failed" and record.get("gce_pilot") is True and code in CLOUD_FAILURE_CODES["auth"]:
+            stage = "provider_admission" if code in PROVIDER_ACTION_CODES else "google_auth"
+            print(json.dumps({"severity": "ERROR", "status": "failure_detected", "stage": stage,
+                              "worker": "gce", "execution_id": execution, "detail": code}), flush=True)
         sync_bot_event_status(store, record, execution, status)
         if status in {"awaiting_admission", "joined", "recording", "completed", "failed"}:
             try:

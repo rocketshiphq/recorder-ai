@@ -348,6 +348,56 @@ def test_team_reconciliation_wakes_only_for_live_unclaimed_work(team, change):
         assert record["status"] == "requesting_entry"
 
 
+@pytest.mark.parametrize("case", ["live", "live_with_overflow", "young", "expired", "claimed", "revoked",
+                                  "missing_created_at", "invalid_created_at", "pre_entry", "unknown_opening"])
+def test_eligible_meet_queue_wait_warning(team, monkeypatch, caplog, case):
+    team.session.status = "RUNNING"
+    team.dispatch(team.owner, team.event)
+    payload = team.calls[0][2]
+    execution = payload["execution_id"]
+    key = "executions/" + execution
+    record, generation = team.store.load(key)
+    now = datetime.now(UTC)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(runtime, "datetime", FixedClock)
+    record["created_at"] = (now - timedelta(seconds=179 if case == "young" else 180)).isoformat()
+    record["entry_deadline"] = (now + timedelta(seconds=0 if case == "expired" else 240)).isoformat()
+    if case == "missing_created_at":
+        record.pop("created_at")
+    if case == "invalid_created_at":
+        record["created_at"] = "invalid"
+    if case in {"live", "pre_entry"}:
+        record["started_at"] = (now + timedelta(seconds=21 if case == "pre_entry" else 20)).isoformat()
+    if case == "unknown_opening":
+        record.pop("started_at")
+    team.store.cas(key, record, generation)
+    if case == "claimed":
+        team.claimed.add(payload["output_prefix"] + "execution.lock")
+    if case == "revoked":
+        state, state_generation = team.store.load(team.key)
+        state["config"]["enabled"] = False
+        team.store.cas(team.key, state, state_generation)
+    if case == "live_with_overflow":
+        monkeypatch.setenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE", team.instance + "-secondary")
+
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(team.store))
+
+    warnings = [message for message in caplog.messages if "Meet queue entry delayed" in message]
+    if case in {"live", "live_with_overflow"}:
+        assert warnings == [f"Meet queue entry delayed execution={execution} wait_seconds=180 "
+                            f"remaining_seconds=240 overflow_configured={case == 'live_with_overflow'}"]
+        assert team.store.load(key)[0]["status"] == "requesting_entry"
+    else:
+        assert not warnings
+        if case in {"missing_created_at", "invalid_created_at"}:
+            assert [call[0] for call in team.calls][-1] == "get"
+
+
 @pytest.fixture
 def overflow(team, monkeypatch):
     base = "https://compute.googleapis.com/compute/v1/"
@@ -440,6 +490,28 @@ def test_overflow_never_starts_without_distinct_waiting_and_active_work(overflow
             assert overflow.request("/internal/bot/status", waiting, status="failed", sequence=1, detail="denied").status_code == 200
     runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
     assert all(call[1] != overflow.secondary_url + "/start" for call in overflow.calls if call[0] == "post")
+
+
+def test_overlapping_room_expires_with_a_warning_when_overflow_is_disabled(overflow, monkeypatch, caplog):
+    monkeypatch.delenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE")
+    overflow.track_primary()
+    waiting, _ = overflow.queue_second()
+    key = "executions/" + waiting["execution_id"]
+
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    record, generation = overflow.store.load(key)
+    assert record["status"] == "requesting_entry"
+    record["entry_deadline"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    overflow.store.cas(key, record, generation)
+
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    failed, _ = overflow.store.load(key)
+    assert failed["failure_code"] == runtime.CLOUD_QUEUE_EXPIRED
+    assert not [call for call in overflow.calls if call[0] == "post"]
+    assert (f"execution={waiting['execution_id']} entry_deadline={record['entry_deadline']} "
+            "overflow_configured=False") in caplog.text
+    assert waiting["meeting_url"] not in caplog.text
+    assert waiting["callback_token"] not in caplog.text
 
 
 def test_overflow_does_not_wake_after_busy_recording_finishes(overflow):

@@ -36,8 +36,8 @@ struct MeetingSetupView: View {
 
                     if !setup.status.isEmpty {
                         Text(setup.status)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(ReelTypography.callout)
+                            .foregroundStyle(ReelPanelPalette.muted)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("meetingSetup.status")
                     }
@@ -64,13 +64,13 @@ struct MeetingSetupView: View {
             HStack(alignment: .firstTextBaseline) {
                 Label(showResult ? (setup.enabled ? "Calendar joining enabled on this Mac" : "Calendar joining paused on this Mac") : step.title,
                       systemImage: showResult ? "checkmark.circle" : step.icon)
-                    .font(.title2.weight(.semibold))
+                    .font(ReelTypography.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !showResult {
                     Text("\(index + 1) of \(steps.count)")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(ReelTypography.callout.monospacedDigit())
+                        .foregroundStyle(ReelPanelPalette.muted)
                         .accessibilityLabel("Step \(index + 1) of \(steps.count)")
                 }
             }
@@ -82,7 +82,7 @@ struct MeetingSetupView: View {
             Text(setup.enabled
                  ? "This Mac will try to open and record eligible meetings from your selected calendars in Chrome at their start time. Keep \(ReelProduct.current.displayName) open and this Mac awake."
                  : "Resume calendar joining for this Mac in Calendar settings.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ReelPanelPalette.muted)
             HStack {
                 if setup.enabled {
                     Button("Pause joining on this Mac") {
@@ -133,18 +133,18 @@ struct MeetingSetupView: View {
         VStack(alignment: .leading, spacing: 16) {
             if accountModel.account == nil {
                 Text("Sign in to turn on automatic joining. You can record an open call from Meetings at any time.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Button("Sign in with Google") { Task { _ = await accountModel.signIn() } }
             }
             if let url = CloudConfig.default.notetakerCalendarURL {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Google Calendar", systemImage: "calendar").font(.headline)
+                        Label("Google Calendar", systemImage: "calendar").font(ReelTypography.headline)
                         if setup.googleCalendarIDs.isEmpty {
-                            Text("Connect and select calendars online.").font(.caption).foregroundStyle(.secondary)
+                            Text("Connect and select calendars online.").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                         } else {
                             Label("\(setup.googleCalendarIDs.count) selected", systemImage: "checkmark.circle.fill")
-                                .font(.caption).foregroundStyle(.green)
+                                .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.live)
                         }
                     }
                     Spacer()
@@ -155,11 +155,11 @@ struct MeetingSetupView: View {
             }
             DisclosureGroup("Add another calendar", isExpanded: $showAppleCalendars) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Apple Calendar").font(.headline)
+                    Text("Apple Calendar").font(ReelTypography.headline)
                     if setup.calendarAccessAllowed && !setup.calendars.isEmpty {
                         DesktopCalendarPicker(calendars: setup.calendars).disabled(setup.busy)
                     } else if setup.calendarAccessAllowed {
-                        Text("Add an account to Apple Calendar, then refresh.").font(.callout).foregroundStyle(.secondary)
+                        Text("Add an account to Apple Calendar, then refresh.").font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                     } else if setup.calendarNeedsSettings {
                         Button("Open calendar privacy settings") { setup.openSettings("Privacy_Calendars") }
                     } else {
@@ -180,12 +180,12 @@ struct MeetingSetupView: View {
     private var permissions: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Screen & System Audio Recording", systemImage: "macwindow").font(.headline)
+                Label("Screen & System Audio Recording", systemImage: "macwindow").font(ReelTypography.headline)
                 Spacer()
                 if setup.screenCaptureVerified { ready("Access granted") }
             }
             if !setup.screenCaptureVerified {
-                Text("Allow the meeting window and its audio to be recorded.").font(.callout).foregroundStyle(.secondary)
+                Text("Allow the meeting window and its audio to be recorded.").font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 HStack {
                     Button("Check access", action: setup.checkScreenRecording).disabled(setup.busy)
                     Button("Open System Settings") { setup.openSettings("Privacy_ScreenCapture") }
@@ -195,7 +195,7 @@ struct MeetingSetupView: View {
             }
             Divider()
             HStack {
-                Label("Accessibility", systemImage: "accessibility").font(.headline)
+                Label("Accessibility", systemImage: "accessibility").font(ReelTypography.headline)
                 Spacer()
                 if setup.accessibilityAllowed {
                     ready("Access granted")
@@ -205,7 +205,7 @@ struct MeetingSetupView: View {
             }
             Divider()
             HStack {
-                Label("Google Chrome", systemImage: "globe").font(.headline)
+                Label("Google Chrome", systemImage: "globe").font(ReelTypography.headline)
                 Spacer()
                 if setup.chromeAvailable {
                     ready("Browser controls ready")
@@ -216,19 +216,19 @@ struct MeetingSetupView: View {
                 }
             }
             Text("Use the Chrome profile you sign in to meetings with. Return here after opening Chrome to check its controls.")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
         }
     }
 
     private func ready(_ title: String) -> some View {
-        Label(title, systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.green)
+        Label(title, systemImage: "checkmark.circle.fill").font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.live)
     }
 
     private var review: some View {
         VStack(alignment: .leading, spacing: 14) {
             if accountModel.account == nil { requirement("Sign in to turn on automatic joining", step: 0) }
             if !setup.readiness.isReady {
-                Text("Finish setup").font(.headline)
+                Text("Finish setup").font(ReelTypography.headline)
                 if setup.googleCalendarIDs.isEmpty && (!setup.calendarAccessAllowed || setup.selectedCalendarCount == 0) {
                     requirement("Connect a calendar", step: 0)
                 }
@@ -247,8 +247,8 @@ struct MeetingSetupView: View {
                 MeetingProcessingDisclosure(model: accountModel)
                 Text("This Mac will try to open and record eligible calendar meetings in Chrome. Skip individual meetings in Upcoming. Keep the app open and this Mac awake. Cloud notetaker joining is managed in Google Calendar settings.")
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(ReelTypography.callout)
+            .foregroundStyle(ReelPanelPalette.muted)
             .fixedSize(horizontal: false, vertical: true)
         }
     }

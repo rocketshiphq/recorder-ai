@@ -4,7 +4,7 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261207-windows-recovery";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261210-brand";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
 import * as C from "./reel/core.js?v=20261204-tab-share";
 import * as store from "./reel/store.js?v=20261204-tab-share";
@@ -18,7 +18,7 @@ import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pic
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
 import { createPreview } from "./reel/preview.js?v=20261029-windows1";
-import { openBubble, pipSupported } from "./reel/pip.js?v=20261204-tab-controls";
+import { openBubble, pipSupported } from "./reel/pip.js?v=20261210-brand";
 import { createCameraEffect, effectsSupported, preloadEffects } from "./reel/effects.js";
 
 const $ = (id) => document.getElementById(id);
@@ -92,7 +92,7 @@ function toast(text, isError = false) {
 function notify(title, body, url) {
   if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
   try {
-    const n = new Notification(title, { body: url ? body + "\n" + url : body, icon: new URL("./favicon.svg", import.meta.url).href });
+    const n = new Notification(title, { body: url ? body + "\n" + url : body, icon: new URL("./favicon.svg?v=20261210-brand", import.meta.url).href });
     n.onclick = () => { window.focus(); n.close(); };
   } catch {}
 }
@@ -1752,8 +1752,14 @@ function updateRecordingKind() {
   $("recorder-home").href = tab ? "#setup" : recorderHome;
   if (auth) $("sign-in").hidden = tab || !!user;
   const previous = $("previous-browser-recordings");
-  previous.hidden = meeting || !organization || new URL(organization.webBase).origin === location.origin;
-  if (!previous.hidden) previous.href = new URL("/record#local-recordings", organization.webBase);
+  previous.hidden = (meeting && location.hash !== "#local-recordings") || !organization || new URL(organization.webBase).origin === location.origin;
+  if (!previous.hidden) {
+    const recoveryPath = document.querySelector('meta[name="reel-legacy-capture-url"]')?.content === "/record-local"
+      ? "/record-local" : "/record";
+    const recoveryURL = new URL(recoveryPath, organization.webBase);
+    recoveryURL.hash = "local-recordings";
+    previous.href = recoveryURL.href;
+  }
   $("last").hidden = meeting || dismissedReceipt || (!receiptRecording && !$("last-link").textContent);
   if (meeting) loadDeliveryInvites();
 }

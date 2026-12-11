@@ -87,11 +87,11 @@ private final class CanvasView: NSView {
         let state = store.drawingState
         if state.isActive {
             // A faint tint shows that drawing mode is on (not recorded: this window is excluded).
-            NSColor(red: 0.91, green: 0.33, blue: 0.24, alpha: 0.04).setFill()
+            NSColor(ReelPanelPalette.Dark.salmon).withAlphaComponent(0.04).setFill()
             bounds.fill()
             let border = NSBezierPath(rect: bounds.insetBy(dx: 2, dy: 2))
             border.lineWidth = 4
-            NSColor(red: 0.91, green: 0.33, blue: 0.24, alpha: 0.6).setStroke()
+            NSColor(ReelPanelPalette.Dark.salmon).withAlphaComponent(0.6).setStroke()
             border.stroke()
         }
         for stroke in state.visibleStrokes {

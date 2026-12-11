@@ -1,0 +1,123 @@
+@font-face {
+  font-family: "Open Sans";
+  src: url("./fonts/OpenSans-Variable.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 300 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Spectral;
+  src: url("./fonts/Spectral-Regular.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Spectral;
+  src: url("./fonts/Spectral-SemiBold.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("./fonts/IBMPlexMono-Regular.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+/* Fixed media tokens keep controls legible over video. */
+:root {
+  color-scheme: light;
+  --reel-ivory: #f5f2ec;
+  --reel-ink: #0d1b3e;
+  --reel-night: #080b13;
+  --reel-navy: #121a2b;
+  --reel-accent-light: #b33c28;
+  --reel-accent-dark: #ff8067;
+
+  --reel-font-ui: "Open Sans", system-ui, sans-serif;
+  --reel-font-heading: Spectral, Georgia, serif;
+  --reel-font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  font-family: var(--reel-font-ui);
+  accent-color: var(--reel-accent);
+
+  --reel-canvas: var(--reel-ivory);
+  --reel-surface: #fff;
+  --reel-surface-subtle: #f0ede7;
+  --reel-text: var(--reel-ink);
+  --reel-text-muted: #3d4a6a;
+  --reel-border: #d9d5ce;
+  --reel-boundary: #718099;
+
+  --reel-accent: var(--reel-accent-light);
+  --reel-accent-hover: #912f1f;
+  --reel-on-accent: #fff;
+  --reel-accent-soft: #fce8e1;
+  --reel-accent-border: #dfa597;
+  --reel-focus: var(--reel-accent);
+
+  --reel-recording: #ac3036;
+  --reel-on-recording: #fff;
+  --reel-danger: #a12b20;
+  --reel-danger-soft: #fce7e5;
+  --reel-success: #19634d;
+  --reel-success-soft: #e3f3eb;
+  --reel-warning: #744700;
+  --reel-warning-soft: #fff3d6;
+  --reel-warning-indicator: #d98b0c;
+  --reel-info: #384b77;
+  --reel-info-soft: #e8ecf5;
+
+  --reel-media-black: #000;
+  --reel-media-canvas: var(--reel-night);
+  --reel-media-surface: var(--reel-navy);
+  --reel-media-text: #f5f3ef;
+  --reel-media-text-muted: #b8c2d2;
+  --reel-media-accent: var(--reel-accent-dark);
+  --reel-media-action: var(--reel-accent-light);
+  --reel-media-ink: var(--reel-ink);
+  --reel-shadow-color: var(--reel-night);
+}
+
+:where(h1, h2, h3, h4, h5, h6) {
+  font-family: var(--reel-font-heading);
+  font-weight: 600;
+}
+
+:where(code, kbd, pre, samp) { font-family: var(--reel-font-mono); }
+:where(button, input, select, textarea, optgroup) { font-family: inherit; }
+:where(a) { color: var(--reel-accent); }
+:where(:focus-visible) { outline: 3px solid var(--reel-focus); outline-offset: 3px; }
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+
+    --reel-canvas: var(--reel-night);
+    --reel-surface: var(--reel-navy);
+    --reel-surface-subtle: #222c41;
+    --reel-text: var(--reel-media-text);
+    --reel-text-muted: var(--reel-media-text-muted);
+    --reel-border: #394558;
+
+    --reel-accent: var(--reel-accent-dark);
+    --reel-accent-hover: #ffa08d;
+    --reel-on-accent: var(--reel-ink);
+    --reel-accent-soft: #402720;
+    --reel-accent-border: #995849;
+
+    --reel-danger: #ff9a89;
+    --reel-danger-soft: #432429;
+    --reel-success: #9cddc3;
+    --reel-success-soft: #1c3d34;
+    --reel-warning: #ffdb93;
+    --reel-warning-soft: #3b2b15;
+    --reel-info: #c1d0f0;
+    --reel-info-soft: #273853;
+  }
+}

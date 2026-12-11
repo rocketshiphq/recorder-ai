@@ -56,13 +56,13 @@ final class AttendedMeetingPrompt {
         panel.onClose = skip
         let visible = screen.visibleFrame
         let content = NSHostingView(rootView: MeetingPromptView(
-            title: title, width: min(374, visible.width - 32), countdown: countdown,
+            title: title, width: min(418, visible.width - 24), countdown: countdown,
             allowsAutoStartOptIn: allowsAutoStartOptIn, sharesRecording: sharesRecording, record: record,
             skip: skip, enableAutoStart: enableAutoStart
         ))
         panel.contentView = content
         let size = content.fittingSize
-        panel.setFrame(NSRect(x: visible.maxX - size.width - 16, y: visible.maxY - size.height - 16,
+        panel.setFrame(NSRect(x: (visible.midX - size.width / 2).rounded(), y: visible.minY + 8,
                               width: size.width, height: size.height), display: false)
 
         self.panel = panel
@@ -140,63 +140,141 @@ private struct MeetingPromptView: View {
     let skip: () -> Void
     let enableAutoStart: () -> Void
 
+    private let cardColor = ReelPanelPalette.MeetingPrompt.panel
+    private let borderColor = ReelPanelPalette.MeetingPrompt.boundary
+    private let actionColor = ReelPanelPalette.MeetingPrompt.salmon
+    private let mutedText = ReelPanelPalette.MeetingPrompt.muted
+    private var actionTitle: String { countdown.secondsRemaining == nil ? "Start notes" : "Record now" }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Label("Meeting detected", systemImage: "waveform")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 8)
-                Button(action: skip) {
-                    Image(systemName: "xmark").font(.callout.weight(.semibold))
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Close and skip this call")
-                .help("Close and skip this call")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "video.fill")
+                    .font(ReelTypography.ui(12, weight: .semibold))
+                    .foregroundStyle(ReelPanelPalette.MeetingPrompt.salmon)
+                    .accessibilityHidden(true)
+                meetingDetails
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                actions
             }
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-                .help(title)
+            .frame(minHeight: 50)
             if sharesRecording {
                 Text("Invitees get the summary. Verified attendees can get the audio.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-
-            actions
-
-            if countdown.secondsRemaining == nil, allowsAutoStartOptIn {
-                VStack(alignment: .leading, spacing: 4) {
-                    Button("Turn on auto-start", action: enableAutoStart)
-                        .buttonStyle(.link)
-                        .font(.callout)
-                }
+                    .font(ReelTypography.caption)
+                    .foregroundStyle(mutedText)
             }
         }
-        .padding(14)
-        .frame(width: width, alignment: .leading)
+        .padding(.leading, 15)
+        .padding(.trailing, 10)
+        .padding(.vertical, 15)
+        .frame(width: width - 8, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
+        .background(cardColor, in: RoundedRectangle(cornerRadius: 16))
         .overlay {
-            RoundedRectangle(cornerRadius: 13)
-                .strokeBorder(Color(nsColor: .separatorColor))
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(borderColor, lineWidth: 1.5)
                 .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 10)
+        .overlay(alignment: .topLeading) {
+            Button(action: skip) {
+                Image(systemName: "xmark")
+                    .font(ReelTypography.ui(9, weight: .medium))
+                    .foregroundStyle(mutedText)
+                    .frame(width: 23, height: 23)
+                    .background(cardColor, in: Circle())
+                    .overlay { Circle().strokeBorder(borderColor) }
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Skip this call")
+            .help("Skip this call")
+            .padding(.top, 1)
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var meetingDetails: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(ReelTypography.ui(13, weight: .medium))
+                .foregroundStyle(ReelPanelPalette.MeetingPrompt.ivory)
+                .lineLimit(1)
+                .help(title)
+            HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(ReelPanelPalette.MeetingPrompt.live)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                if let seconds = countdown.secondsRemaining {
+                    Text("Recording in \(seconds)s")
+                        .monospacedDigit()
+                        .accessibilityLabel("Recording in \(seconds) seconds")
+                } else {
+                    Text("Now")
+                }
+            }
+            .font(ReelTypography.ui(12))
+            .foregroundStyle(mutedText)
+            .lineLimit(1)
         }
     }
 
-    @ViewBuilder private var actions: some View {
-        HStack {
-            if let seconds = countdown.secondsRemaining {
-                Text("Recording in \(seconds)s")
-                    .monospacedDigit()
-                    .accessibilityLabel("Recording in \(seconds) seconds")
+    private var actions: some View {
+        HStack(spacing: 0) {
+            Button(action: record) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .font(ReelTypography.ui(12, weight: .semibold))
+                        .foregroundStyle(actionColor)
+                        .frame(width: 24, height: 24)
+                        .background(ReelPanelPalette.MeetingPrompt.deepest, in: RoundedRectangle(cornerRadius: 6))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(actionTitle)
+                            .font(ReelTypography.ui(12, weight: .semibold))
+                        Text(countdown.secondsRemaining == nil ? "for this meeting" : "& take notes")
+                            .font(ReelTypography.ui(10, weight: .medium))
+                            .foregroundStyle(ReelPanelPalette.MeetingPrompt.navyInk.opacity(0.78))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 9)
+                .frame(width: 135, height: 50)
+                .contentShape(Rectangle())
             }
-            Spacer()
-            Button("Skip", action: skip)
-            Button(countdown.secondsRemaining == nil ? "Start notes" : "Record now", action: record)
-                .buttonStyle(ReelProminentButtonStyle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(actionTitle)
+            Rectangle()
+                .fill(ReelPanelPalette.MeetingPrompt.boundary.opacity(0.7))
+                .frame(width: 1, height: 48)
+                .accessibilityHidden(true)
+            Menu {
+                if countdown.secondsRemaining == nil, allowsAutoStartOptIn {
+                    Button("Turn on auto-start", action: enableAutoStart)
+                }
+                Button("Skip this call", action: skip)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(ReelTypography.ui(12, weight: .semibold))
+                    .frame(width: 28, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 29, height: 48)
+            .accessibilityLabel("Recording options")
+            .help("Recording options")
         }
+        .foregroundStyle(ReelPanelPalette.MeetingPrompt.navyInk)
+        .background(actionColor, in: RoundedRectangle(cornerRadius: 9))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(ReelPanelPalette.MeetingPrompt.boundary.opacity(0.55), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .environment(\.colorScheme, .light)
+        .fixedSize()
     }
 }

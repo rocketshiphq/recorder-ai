@@ -224,7 +224,7 @@ enum WindowPicker {
                         .focused($searching)
                         .onSubmit { if let selected { choose(selected) } }
                     Text("Reel records the whole window, including any tabs you switch to.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 }
                 .padding(12)
                 List(selection: $selectedID) {
@@ -270,7 +270,7 @@ enum WindowPicker {
         var body: some View {
             HStack(spacing: 12) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(.quaternary)
+                    RoundedRectangle(cornerRadius: 6).fill(ReelPanelPalette.boundary.opacity(0.28))
                     if let preview {
                         Image(nsImage: preview).resizable().scaledToFit()
                     } else if let icon = item.icon {
@@ -282,10 +282,10 @@ enum WindowPicker {
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title.isEmpty ? "Untitled window" : item.title)
-                        .font(.headline).lineLimit(2)
-                    Text(item.app).font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.headline).lineLimit(2)
+                    Text(item.app).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     Text("\(Int(item.window.frame.width))×\(Int(item.window.frame.height))\(item.window.isOnScreen ? "" : " · Not on current desktop")")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption.monospacedDigit()).foregroundStyle(ReelPanelPalette.muted)
                 }
                 Spacer(minLength: 0)
             }
@@ -441,24 +441,24 @@ private final class DesktopPickerView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.24).setFill()
+        NSColor(ReelPanelPalette.overlay).withAlphaComponent(0.24).setFill()
         bounds.fill(using: .copy)
         if let (_, frame) = target {
             // Keep the highlighted interior clickable. Fully transparent pixels
             // send the mouse-down to the underlying application instead.
-            NSColor.systemMint.withAlphaComponent(0.08).setFill()
+            NSColor(ReelPanelPalette.Dark.salmon).withAlphaComponent(0.08).setFill()
             frame.fill(using: .copy)
-            NSColor.systemMint.setStroke()
+            NSColor(ReelPanelPalette.Dark.salmon).setStroke()
             let outline = NSBezierPath(roundedRect: frame.insetBy(dx: 2, dy: 2), xRadius: 8, yRadius: 8)
             outline.lineWidth = 4
             outline.stroke()
         }
         let label = "Click a window to select it  ·  Esc to cancel" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.white]
+        let attrs: [NSAttributedString.Key: Any] = [.font: ReelTypography.appKit(15, weight: .semibold), .foregroundColor: NSColor(ReelPanelPalette.Dark.ivory)]
         let size = label.size(withAttributes: attrs)
         let badge = NSRect(x: bounds.midX - size.width / 2 - 16, y: bounds.maxY - size.height - 60,
                            width: size.width + 32, height: size.height + 18)
-        NSColor.black.withAlphaComponent(0.85).setFill()
+        NSColor(ReelPanelPalette.overlay).withAlphaComponent(0.85).setFill()
         NSBezierPath(roundedRect: badge, xRadius: 8, yRadius: 8).fill()
         label.draw(at: NSPoint(x: badge.minX + 16, y: badge.minY + 9), withAttributes: attrs)
     }

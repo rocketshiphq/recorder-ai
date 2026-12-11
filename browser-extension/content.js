@@ -1,5 +1,5 @@
 (() => {
-  const { recordURL } = globalThis.ReelExtension;
+  const { meetingPage, recordURL } = globalThis.ReelExtension;
   if (!recordURL) return;
   const { parseMeetingURL, shouldPrompt } = globalThis.MeetingParser;
   let meeting = parseMeetingURL(location.href);
@@ -36,6 +36,7 @@
     const windows = /^Win/.test(navigator.platform);
     const recovery = (mac || windows) && joined && roomState?.failure && roomState.id;
     const key = recovery ? 'reel-meeting-recovery:' + recovery : dismissedKey;
+    if (mac && !recovery) { previous?.remove(); return; }
     if ((!recovery && (roomState?.managed || roomState?.failure || !shouldPrompt(meeting, { activelyJoined: joined }))) || sessionStorage.getItem(key)) {
       previous?.remove(); return;
     }
@@ -47,16 +48,12 @@
     banner.dataset.view = view;
     banner.setAttribute('role', 'dialog');
     banner.setAttribute('aria-label', 'Notetaker AI meeting prompt');
-    banner.style.cssText = 'position:fixed;z-index:2147483647;right:20px;bottom:20px;max-width:360px;padding:14px 16px;background:#202124;color:#fff;border:1px solid #5f6368;border-radius:12px;box-shadow:0 4px 18px #0005;font:14px/1.4 system-ui,sans-serif;';
     const text = document.createElement('span');
     text.textContent = recovery
       ? (roomState.failure === 'lobby_denied' ? 'Notetaker AI was denied entry.' : 'No response from host.')
       : 'Meeting detected';
-    text.style.cssText = 'display:block;margin-bottom:10px;';
-    const buttonStyle = 'border:0;border-radius:7px;padding:7px 12px;margin-right:8px;cursor:pointer;font:inherit;';
     const allow = document.createElement('button');
     allow.textContent = recovery ? (mac ? 'Take notes on this Mac' : 'Take notes on this PC') : meeting.provider === 'zoom' ? 'Open Notetaker AI' : 'Ask to join';
-    allow.style.cssText = `${buttonStyle}background:#8ab4f8;color:#202124;`;
     allow.addEventListener('click', () => {
       // Pass the exact accepted URL, including a provider's valid query/passcode.
       sessionStorage.setItem(key, '1');
@@ -66,12 +63,11 @@
         banner.remove(); return;
       }
       const request = encodeURIComponent(JSON.stringify({ provider: meeting.provider, url: meeting.url }));
-      window.open(`${recordURL.href}#meeting-request=${request}`, '_blank', 'noopener');
+      window.open(`${meetingPage(recordURL).href}#meeting-request=${request}`, '_blank', 'noopener');
       banner.remove();
     });
     const later = document.createElement('button');
     later.textContent = 'Not now';
-    later.style.cssText = `${buttonStyle}background:#3c4043;color:#fff;`;
     later.addEventListener('click', () => {
       sessionStorage.setItem(key, '1');
       if (recovery) void chrome.runtime.sendMessage({ type: 'REEL_ROOM_STATE', attending: true, dismissedId: recovery }).catch(() => {});

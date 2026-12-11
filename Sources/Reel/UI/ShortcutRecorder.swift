@@ -26,9 +26,9 @@ struct ShortcutRecorderRow: View {
                 }
             }
             if let message {
-                Text(message).font(.caption).foregroundStyle(messageIsError ? Color.red : Color.orange)
+                Text(message).font(ReelTypography.caption).foregroundStyle(messageIsError ? ReelPanelPalette.danger : ReelPanelPalette.warning)
             } else if let e = HotKeys.shared.registrationErrors[action] {
-                Text(e).font(.caption).foregroundStyle(.red)
+                Text(e).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.danger)
             }
         }
         .onDisappear { stop() }

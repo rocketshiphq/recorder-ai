@@ -32,17 +32,17 @@ struct ScheduledMeetingSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Text("Calendar settings").font(.largeTitle.weight(.semibold))
+                Text("Calendar settings").font(ReelTypography.largeTitle.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("Scheduled meetings").font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    Text("Scheduled meetings").font(ReelTypography.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     ForEach(ScheduledMeetingMode.allCases) { mode in
                         modeButton(mode)
                     }
                     selectionActions
                     if currentMode == .automatic, choice != .manual { automaticAvailability }
                     if let message {
-                        Text(message).font(.callout).foregroundStyle(.secondary)
+                        Text(message).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -50,9 +50,9 @@ struct ScheduledMeetingSettingsView: View {
                 connectedCalendars
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Calls you open yourself").font(.headline)
+                    Text("Calls you open yourself").font(ReelTypography.headline)
                     Text("Automatic notes for calls you join are managed in Call detection.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ReelPanelPalette.muted)
                     Button("Open Call Detection Settings…") { (NSApp.delegate as? AppDelegate)?.showSettings() }
                 }
             }
@@ -90,23 +90,23 @@ struct ScheduledMeetingSettingsView: View {
         } label: {
             HStack(alignment: .top, spacing: 11) {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(selected ? ReelPanelPalette.salmon : ReelPanelPalette.muted)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text(mode.title).font(.headline)
+                        Text(mode.title).font(ReelTypography.headline)
                         Spacer()
                         if currentMode == mode {
-                            Text("Current").font(.caption).foregroundStyle(.secondary)
+                            Text("Current").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                         }
                     }
-                    Text(mode.explanation).font(.callout).foregroundStyle(.secondary)
+                    Text(mode.explanation).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.07),
+            .background(selected ? ReelPanelPalette.salmon.opacity(0.10) : ReelPanelPalette.muted.opacity(0.07),
                         in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
         }
@@ -123,7 +123,7 @@ struct ScheduledMeetingSettingsView: View {
         if !settingsChecked {
             if choice == .manual, macEnabled {
                 Text("You can pause this Mac now. Refresh to check whether the cloud will still join.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Button("Pause on This Mac") {
                     (NSApp.delegate as? AppDelegate)?.dismissMacJoiningSetup()
                     joining.setAutomaticJoining(false)
@@ -143,7 +143,7 @@ struct ScheduledMeetingSettingsView: View {
                     .disabled(refreshing || saving || (!canSetUpMac && !attested) || model.isBusy)
                 } else {
                     Text("Sign in and connect a calendar to set up automatic notes.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 }
             case .manual:
                 Button("Use Manual Start") { Task { await saveManual() } }
@@ -163,18 +163,18 @@ struct ScheduledMeetingSettingsView: View {
         if settingsChecked {
             if joining.needsGoogleConsentForLocalPriority {
                 Text("Finish Mac setup to confirm recording for the selected Google calendars.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Button("Finish Mac Setup…") { (NSApp.delegate as? AppDelegate)?.showMacJoiningSetup() }
                     .disabled(saving || model.isBusy)
             } else if joining.localAutomationAvailable {
                 Text("This Mac is ready to join in Chrome.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             } else if macEnabled {
                 Text("This Mac isn’t ready to join right now. Check Chrome and Notetaker’s recording permissions.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             } else {
                 Text("Automatic joining on this Mac isn’t set up.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 if canSetUpMac {
                     Button(joining.hasStandingConsentForCurrentScope ? "Resume on This Mac" : "Finish Mac Setup…") {
                         if joining.hasStandingConsentForCurrentScope { joining.setAutomaticJoining(true) }
@@ -186,10 +186,10 @@ struct ScheduledMeetingSettingsView: View {
                 Text(cloud?.capabilities.desktopLocalFirst == true
                      ? "Cloud fallback is ready for supported calls on your selected Google calendars."
                      : "Cloud Notetaker is set to join supported calls on your selected Google calendars.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             } else {
                 Text(cloudApproved ? "Cloud fallback is currently unavailable." : "Cloud fallback isn’t set up.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 if !cloudApproved && cloud?.canEnableCloud == true {
                     if addingFallback {
                         cloudConsent
@@ -206,7 +206,7 @@ struct ScheduledMeetingSettingsView: View {
 
     @ViewBuilder private var connectedCalendars: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Connected calendars").font(.headline)
+            Text("Connected calendars").font(ReelTypography.headline)
             if let url = CloudConfig.default.notetakerCalendarURL {
                 HStack {
                     Label("Google Calendar", systemImage: "calendar")
@@ -220,7 +220,7 @@ struct ScheduledMeetingSettingsView: View {
                 }
                 if settingsChecked, cloud?.config?.enabled == true {
                     Link("Review individual Google Calendar meetings online…", destination: url)
-                        .font(.callout)
+                        .font(ReelTypography.callout)
                 }
             }
             HStack {
@@ -254,7 +254,7 @@ struct ScheduledMeetingSettingsView: View {
                 DesktopCalendarPicker(calendars: discovery.calendars)
                     .disabled(saving)
             } else {
-                Text(discovery.authorizationMessage).font(.caption).foregroundStyle(.secondary)
+                Text(discovery.authorizationMessage).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             Toggle("Remind me when a meeting starts", isOn: $joining.reminders)
         }

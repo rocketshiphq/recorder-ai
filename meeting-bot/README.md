@@ -68,6 +68,19 @@ attention, wait for the worker to exit, reopen the same profile manually,
 complete sign-in, and quit Chrome before the next run. Other meeting providers
 continue to use a separate guest browser.
 
+The worker retries an unavailable Google Account page or account indicator once
+before entry. Check the execution's auth failure code if verification stops.
+`google_auth_sign_in_required` means Chrome reached the Google sign-in service.
+`google_auth_account_mismatch` means the visible account indicator could not
+establish one matching account. The navigation and indicator failure codes
+identify browser verification failures without saving account-page content.
+
+After account verification, a meeting can still request sign-in, human
+verification, or consent to another note taker, or disallow automated entry.
+The worker reports a separate `provider_admission` diagnosis and stops.
+Use the failure code to identify which provider control needs the workspace
+operator or meeting host. The worker leaves these controls to the provider.
+
 ### Cloud worker state object
 
 Set the worker's `BOT_GOOGLE_AUTH_STATE_URI` to a private `gs://BUCKET/reel-bot-auth/google/…` JSON object and set `BOT_GOOGLE_ACCOUNT_EMAIL` to the matching, dedicated Workspace account. The object contains `schema_version: 1`, `account_email` and a Playwright `storage_state` with cookies and origins. The worker reads a fixed object generation, restores state and checks a visible matching Google account indicator before requesting entry. Missing, expired or mismatched state stops the run. Protect this state as a credential.

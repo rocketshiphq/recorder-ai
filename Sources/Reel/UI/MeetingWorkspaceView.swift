@@ -19,8 +19,12 @@ struct MeetingWorkspaceView: View {
     @State private var transcriptSelected = false
     @State private var justFinishedID: String?
     @State private var readerFocused = false
-    @State private var refreshing = false
+    @State private var refreshGeneration: UInt64?
+    @State private var notesAccountGeneration: UInt64?
     @State private var lastRefresh: Date?
+
+    private var refreshing: Bool { refreshGeneration == model.accountGeneration }
+    private var workspaceWindow: NSWindow? { (NSApp.delegate as? AppDelegate)?.workspaceWindow }
 
     enum Selection: Hashable { case upcoming(String), cloud(String), local(String), shared(String) }
     private struct UpcomingCall: Identifiable {
@@ -125,8 +129,8 @@ struct MeetingWorkspaceView: View {
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .tint(colorScheme == .dark ? .teal : Color(red: 0.08, green: 0.38, blue: 0.36))
+        .background(ReelPanelPalette.panel)
+        .tint(ReelPanelPalette.salmon)
         .sheet(isPresented: $joining.showsMeetingLinkEntry) {
             MeetingLinkEntryView(model: model, joining: joining)
         }
@@ -137,10 +141,21 @@ struct MeetingWorkspaceView: View {
             if model.account == nil { sharedOnly = false }
             lastRefresh = nil
             notes.reset()
+            notesAccountGeneration = model.accountGeneration
             await refresh()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) }
+                catch { return }
+                await refreshVisibleNotes()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             detectionAllowed = ActiveMeetingDetector.accessibilityAvailable
+            Task { await refreshVisibleNotes() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+            guard let window = notification.object as? NSWindow, window === workspaceWindow else { return }
+            Task { await refreshVisibleNotes() }
         }
         .onChange(of: currentMeeting?.id, initial: true) { previous, id in
             justFinishedID = id == nil ? previous : nil
@@ -171,7 +186,7 @@ struct MeetingWorkspaceView: View {
                     if !sharedOnly, let currentMeeting {
                         currentMeetingSection(currentMeeting)
                     } else if !sharedOnly && model.phase != .idle {
-                        Text(phaseLabel).font(.callout).foregroundStyle(.secondary)
+                        Text(phaseLabel).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                     }
                     if model.account != nil || (ReelProduct.current == .notetaker && !sharedOnly) { historySection }
                     if model.account == nil {
@@ -188,9 +203,9 @@ struct MeetingWorkspaceView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 9) {
-                Image(systemName: "waveform.circle.fill").font(.system(size: 30)).foregroundStyle(.tint)
+                Image(systemName: "waveform.circle.fill").font(ReelTypography.ui(30)).foregroundStyle(ReelPanelPalette.salmon)
                 Text(ReelProduct.current.displayName)
-                    .font(.system(size: 16, weight: .semibold, design: .rounded))
+                    .font(ReelTypography.ui(16, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.75)
             }.padding(.vertical, 22).padding(.horizontal, 10)
             sidebarButton("Meetings", symbol: "rectangle.stack", selected: !sharedOnly && !model.showsWorkspaceCalendarSettings) {
@@ -218,10 +233,10 @@ struct MeetingWorkspaceView: View {
             if let account = model.account {
                 Label {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(account.displayName ?? "Your account").font(.callout.weight(.medium))
-                        Text(account.email).font(.caption2).foregroundStyle(.secondary)
+                        Text(account.displayName ?? "Your account").font(ReelTypography.callout.weight(.medium))
+                        Text(account.email).font(ReelTypography.caption2).foregroundStyle(ReelPanelPalette.muted)
                     }.lineLimit(1)
-                } icon: { Image(systemName: "person.crop.circle").font(.title2) }
+                } icon: { Image(systemName: "person.crop.circle").font(ReelTypography.title2) }
                 .padding(10)
             }
             HStack(spacing: 4) {
@@ -232,14 +247,14 @@ struct MeetingWorkspaceView: View {
             }
         }
         .padding(12)
-        .background(Color.primary.opacity(0.025))
+        .background(ReelPanelPalette.ivory.opacity(0.025))
     }
 
     private func sidebarButton(_ title: String, symbol: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol).font(.callout.weight(selected ? .semibold : .regular))
+            Label(title, systemImage: symbol).font(ReelTypography.callout.weight(selected ? .semibold : .regular))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 11)
-                .background(selected ? Color.accentColor.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .background(selected ? ReelPanelPalette.salmon.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
@@ -247,7 +262,7 @@ struct MeetingWorkspaceView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(sharedOnly ? "Shared with me" : "Meetings").font(.title2.weight(.semibold))
+                Text(sharedOnly ? "Shared with me" : "Meetings").font(ReelTypography.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if refreshing { ProgressView().controlSize(.small).accessibilityLabel("Refreshing meetings") }
@@ -273,39 +288,39 @@ struct MeetingWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(RecorderPanel.meetingCaptureDescription(microphone: model.meetingMicrophoneEnabled))
                     MeetingProcessingDisclosure(model: model, manual: true)
-                }.font(.caption).foregroundStyle(.secondary)
+                }.font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
             HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass").foregroundStyle(ReelPanelPalette.muted)
                 TextField("Search meetings", text: $search).textFieldStyle(.plain)
                 if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
-            }.padding(10).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+            }.padding(10).background(ReelPanelPalette.ivory.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
         }
     }
 
     private func currentMeetingSection(_ recording: Recording) -> some View {
         let id = Selection.local(recording.id)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Current meeting").font(.headline).accessibilityAddTraits(.isHeader)
+            Text("Current meeting").font(ReelTypography.headline).accessibilityAddTraits(.isHeader)
             Button { selectedMeeting = id } label: {
                 HStack(spacing: 12) {
                     Image(systemName: model.phase == .paused ? "pause.circle.fill" : "record.circle.fill")
-                        .foregroundStyle(model.phase == .paused ? .orange : .red).font(.title2)
+                        .foregroundStyle(model.phase == .paused ? ReelPanelPalette.warning : ReelPanelPalette.danger).font(ReelTypography.title2)
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(recording.title).font(.callout.weight(.medium)).lineLimit(2)
+                        Text(recording.title).font(ReelTypography.callout.weight(.medium)).lineLimit(2)
                         HStack(spacing: 4) {
                             Text(phaseLabel)
                             if model.phase != .finishing {
                                 Text("·").accessibilityHidden(true)
                                 recordingTimer
                             }
-                        }.font(.caption).foregroundStyle(.secondary)
+                        }.font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     }
                     Spacer(minLength: 0)
                 }
                 .padding(12)
-                .background(selection == id ? Color.accentColor.opacity(0.13) : Color.primary.opacity(0.035),
+                .background(selection == id ? ReelPanelPalette.salmon.opacity(0.13) : ReelPanelPalette.ivory.opacity(0.035),
                             in: RoundedRectangle(cornerRadius: 10))
                 .contentShape(Rectangle())
             }
@@ -328,17 +343,17 @@ struct MeetingWorkspaceView: View {
         let subtitle = [platform.map(platformName), "Audio only", "On this Mac"].compactMap { $0 }.joined(separator: " · ")
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text(phaseLabel).font(.callout.weight(.semibold)).foregroundStyle(.tint)
-                Text(recording.title).font(.largeTitle.weight(.semibold)).textSelection(.enabled).accessibilityAddTraits(.isHeader)
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                Text(phaseLabel).font(ReelTypography.callout.weight(.semibold)).foregroundStyle(ReelPanelPalette.salmon)
+                Text(recording.title).font(ReelTypography.largeTitle.weight(.semibold)).textSelection(.enabled).accessibilityAddTraits(.isHeader)
+                Text(subtitle).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Divider()
                 if model.phase == .finishing {
                     ProgressView("Saving your audio…")
                 } else {
-                    Text("Taking notes on this Mac").font(.headline)
-                    recordingTimer.font(.title3)
+                    Text("Taking notes on this Mac").font(ReelTypography.headline)
+                    recordingTimer.font(ReelTypography.title3)
                     if let warning = model.recordingWindowFocus?.warning {
-                        Text(warning).font(.callout).foregroundStyle(.secondary)
+                        Text(warning).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                     }
                     HStack {
                         Button(model.phase == .paused ? "Resume" : "Pause") { RecorderController.shared.pauseResume() }
@@ -368,7 +383,7 @@ struct MeetingWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             ProgressView(joining.visibleStatus.isEmpty ? "Opening meeting…" : joining.visibleStatus)
                 .controlSize(.small)
-                .font(.callout)
+                .font(ReelTypography.callout)
             if let url = joining.accessibilitySettingsURL {
                 Button("Open Accessibility Settings") { NSWorkspace.shared.open(url) }
             }
@@ -376,35 +391,35 @@ struct MeetingWorkspaceView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+        .background(ReelPanelPalette.ivory.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var upcomingSection: some View {
         let upcoming = upcoming
         let selection = selection
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Upcoming").font(.headline).accessibilityAddTraits(.isHeader)
+            Text("Upcoming").font(ReelTypography.headline).accessibilityAddTraits(.isHeader)
             ForEach(showAllUpcoming ? upcoming : Array(upcoming.prefix(4))) { meeting in
                 Button { selectedMeeting = meeting.id } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: meeting.symbol).font(.title3).foregroundStyle(.tint).frame(width: 34)
+                        Image(systemName: meeting.symbol).font(ReelTypography.title3).foregroundStyle(ReelPanelPalette.salmon).frame(width: 34)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(meeting.title).font(.callout.weight(.medium)).lineLimit(2)
+                            Text(meeting.title).font(ReelTypography.callout.weight(.medium)).lineLimit(2)
                             Text("\(Self.dayLabel(meeting.start)) · \(meeting.start.formatted(date: .omitted, time: .shortened)) · \(platformName(meeting.platform))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Text(meeting.status).font(.caption).foregroundStyle(.secondary)
+                                .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
+                            Text(meeting.status).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                         }
                         Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right").font(ReelTypography.caption2).foregroundStyle(ReelPanelPalette.muted.opacity(0.8))
                     }.padding(14)
-                        .background(selection == meeting.id ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
+                        .background(selection == meeting.id ? ReelPanelPalette.salmon.opacity(0.1) : ReelPanelPalette.ivory.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                     .accessibilityAddTraits(selection == meeting.id ? .isSelected : [])
             }
             if upcoming.count > 4 {
                 Button(showAllUpcoming ? "Show fewer meetings" : "Show all \(upcoming.count) meetings") { showAllUpcoming.toggle() }
-                    .buttonStyle(.link).font(.caption)
+                    .buttonStyle(.link).font(ReelTypography.caption)
             }
         }
     }
@@ -415,42 +430,42 @@ struct MeetingWorkspaceView: View {
         let days = Array(Set(displayedHistory.map { Calendar.current.startOfDay(for: $0.date) })).sorted(by: >)
         return VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Recent notes").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("Recent notes").font(ReelTypography.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if notes.loading { ProgressView().controlSize(.small) }
             }
             if let error = notes.error {
                 HStack {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
+                    Text(error).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                     Spacer()
                     Button("Retry") { Task { await notes.refresh() } }.controlSize(.small).disabled(notes.loading)
                 }
             }
             if history.isEmpty && !notes.loading {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(search.isEmpty ? (model.account == nil ? "No local meetings yet" : "Your meeting notes will appear here") : "No matching meetings").font(.callout.weight(.medium))
+                    Text(search.isEmpty ? (model.account == nil ? "No local meetings yet" : "Your meeting notes will appear here") : "No matching meetings").font(ReelTypography.callout.weight(.medium))
                     Text(search.isEmpty ? (model.account == nil ? "Choose Record to save an open call on this Mac." : "Recorded calls and notes shared with your organization account stay together here.") : "Try another meeting title.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }.padding(.vertical, 24)
             }
             ForEach(days, id: \.self) { day in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(Self.dayLabel(day)).font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(Self.dayLabel(day)).font(ReelTypography.callout.weight(.semibold)).foregroundStyle(ReelPanelPalette.muted)
                         .accessibilityAddTraits(.isHeader).padding(.bottom, 4)
                     ForEach(displayedHistory.filter { Calendar.current.isDate($0.date, inSameDayAs: day) }) { call in
                         Button { selectedMeeting = call.id } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: call.shared ? "person.2" : "text.document")
-                                    .foregroundStyle(selection == call.id ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(selection == call.id ? ReelPanelPalette.salmon : ReelPanelPalette.muted)
                                     .frame(width: 22).accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(call.title).font(.callout.weight(.medium)).lineLimit(2)
+                                    Text(call.title).font(ReelTypography.callout.weight(.medium)).lineLimit(2)
                                     Text("\(call.date.formatted(date: .omitted, time: .shortened)) · \(Self.duration(call.duration)) · \(call.status)")
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                        .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted).lineLimit(2)
                                 }
                                 Spacer(minLength: 0)
                             }.padding(10)
-                                .background(selection == call.id ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                                .background(selection == call.id ? ReelPanelPalette.salmon.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 9))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                             .accessibilityAddTraits(selection == call.id ? .isSelected : [])
@@ -459,7 +474,7 @@ struct MeetingWorkspaceView: View {
             }
             if !sharedOnly && search.isEmpty && history.count > 5 {
                 Button(showAllHistory ? "Show fewer notes" : "Show all recent notes") { showAllHistory.toggle() }
-                    .buttonStyle(.link).font(.caption)
+                    .buttonStyle(.link).font(ReelTypography.caption)
             }
             if notes.nextCursor != nil && (showAllHistory || sharedOnly || !search.isEmpty || history.count <= 5) {
                 Button("Load older calls") { Task { await notes.loadMore() } }.disabled(notes.loading)
@@ -562,12 +577,12 @@ struct MeetingWorkspaceView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 upcomingHeading(meeting.title, date: meeting.start, platform: meeting.platform, id: .upcoming(meeting.id))
-                Label(status.status, systemImage: "macbook").font(.headline)
-                Text(status.description).font(.callout).foregroundStyle(.secondary)
+                Label(status.status, systemImage: "macbook").font(ReelTypography.headline)
+                Text(status.description).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 Button("Review calendar settings") { model.showsWorkspaceCalendarSettings = true }
                 people(meeting.attendeeEmails, title: "CALENDAR INVITEES")
                 MeetingProcessingDisclosure(model: model, manual: meeting.calendarID == "manual")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 Button("Record open call", systemImage: "record.circle") { recordOpenCall(meeting) }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.isBusy || joining.busy)
@@ -577,9 +592,9 @@ struct MeetingWorkspaceView: View {
                         get: { !joining.isSkipped(meeting) },
                         set: { joining.setSkipped(!$0, for: meeting) }))
                 }
-                Text("Join and record").font(.headline)
+                Text("Join and record").font(ReelTypography.headline)
                 Text("Opens the call in Chrome and records it on this Mac. The host may need to admit you.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 DisclosureGroup("Recording options") {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle("Record sound from my microphone", isOn: $model.meetingMicrophoneEnabled)
@@ -600,8 +615,8 @@ struct MeetingWorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 upcomingHeading(meeting.title, date: meeting.start, platform: meeting.platform, id: .cloud(meeting.id))
-                Label(cloudStatus(meeting), systemImage: "person.wave.2").font(.headline)
-                Text(cloudJoiningDescription(meeting)).font(.callout).foregroundStyle(.secondary)
+                Label(cloudStatus(meeting), systemImage: "person.wave.2").font(ReelTypography.headline)
+                Text(cloudJoiningDescription(meeting)).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 TimelineView(.periodic(from: .now, by: 15)) { context in
                     if meeting.permitsLocalFallback(at: context.date), !model.isBusy, !joining.busy {
                         Button("Take notes on this Mac", systemImage: "record.circle") { recordCloudFailure(meeting.id) }
@@ -618,7 +633,7 @@ struct MeetingWorkspaceView: View {
         VStack(alignment: .leading, spacing: 8) {
             if search.isEmpty && id == upcoming.first?.id {
                 Text(date <= Date() ? "On the calendar now" : "Up next")
-                    .font(.callout.weight(.semibold)).foregroundStyle(.tint)
+                    .font(ReelTypography.callout.weight(.semibold)).foregroundStyle(ReelPanelPalette.salmon)
             }
             detailHeading(title, date: date, subtitle: platformName(platform))
         }
@@ -677,7 +692,7 @@ struct MeetingWorkspaceView: View {
                     ProgressView("Loading transcript…")
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(notes.detailError ?? "Transcript is unavailable.").foregroundStyle(.secondary)
+                        Text(notes.detailError ?? "Transcript is unavailable.").foregroundStyle(ReelPanelPalette.muted)
                         Button("Retry") { Task { await notes.loadDetail(id: meeting.id) } }
                     }
                 }
@@ -689,23 +704,28 @@ struct MeetingWorkspaceView: View {
 
     private var signInPrompt: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Your meetings, privately organized").font(.title3.weight(.semibold))
-            Text("Record an open call on this Mac, or sign in to connect a calendar and see shared notes.").foregroundStyle(.secondary)
+            Text("Your meetings, privately organized").font(ReelTypography.title3.weight(.semibold))
+            Text("Record an open call on this Mac, or sign in to connect a calendar and see shared notes.").foregroundStyle(ReelPanelPalette.muted)
             Button("Sign in with Google") { Task { await model.signIn() } }.buttonStyle(.borderedProminent)
         }.padding(.vertical, 28)
     }
 
-    private func refresh() async {
+    private func refreshVisibleNotes() async {
+        guard let window = workspaceWindow, window.isVisible, !window.isMiniaturized else { return }
+        await refresh(includeCalendar: false)
+    }
+
+    private func refresh(includeCalendar: Bool = true) async {
         let accountGeneration = model.accountGeneration
-        refreshing = true
-        defer { if accountGeneration == model.accountGeneration { refreshing = false } }
+        guard !Task.isCancelled, notesAccountGeneration == accountGeneration, !refreshing, !notes.loading else { return }
+        refreshGeneration = accountGeneration
+        defer { if refreshGeneration == accountGeneration { refreshGeneration = nil } }
         model.reloadLibrary()
         if model.account == nil && ReelProduct.current == .notetaker {
-            notes.reset()
             lastRefresh = Date()
             return
         }
-        async let calendar: Void = joining.refresh()
+        async let calendar: Void = includeCalendar ? joining.refresh() : ()
         await notes.refresh()
         await calendar
         if accountGeneration == model.accountGeneration, !Task.isCancelled, notes.error == nil {
@@ -766,7 +786,7 @@ private struct MeetingLinkEntryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Join by link").font(.title2.weight(.semibold))
+            Text("Join by link").font(ReelTypography.title2.weight(.semibold))
             TextField("Paste a meeting link", text: $input)
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Meeting link")
@@ -775,17 +795,17 @@ private struct MeetingLinkEntryView: View {
                 .onChange(of: input) { _, _ in consent = false; submitted = false }
             if !input.isEmpty && link == nil {
                 Text("Use a direct Google Meet, Zoom, or Microsoft Teams link.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ReelPanelPalette.muted)
             } else {
                 Text("Opens Google Meet, Zoom, or Microsoft Teams in Chrome on this Mac.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ReelPanelPalette.muted)
             }
             MeetingProcessingDisclosure(model: model, manual: true)
-                .font(.caption).foregroundStyle(.secondary)
+                .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             Toggle("Participants have agreed to recording", isOn: $consent)
                 .disabled(link == nil || joining.busy)
             if submitted && !joining.visibleStatus.isEmpty {
-                Text(joining.visibleStatus).font(.callout)
+                Text(joining.visibleStatus).font(ReelTypography.callout)
                 if let url = joining.accessibilitySettingsURL {
                     Button("Open Accessibility Settings") { NSWorkspace.shared.open(url) }
                 }
@@ -823,9 +843,9 @@ private struct MeetingLinkEntryView: View {
 
 private func detailHeading(_ title: String, date: Date, subtitle: String) -> some View {
     VStack(alignment: .leading, spacing: 10) {
-        Text(title).font(.title2.weight(.semibold)).textSelection(.enabled)
-        Text(date.formatted(date: .abbreviated, time: .shortened)).font(.callout).foregroundStyle(.secondary)
-        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+        Text(title).font(ReelTypography.title2.weight(.semibold)).textSelection(.enabled)
+        Text(date.formatted(date: .abbreviated, time: .shortened)).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
+        Text(subtitle).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
     }
 }
 
@@ -839,14 +859,14 @@ private struct MeetingPeople: View {
     @State private var expanded = false
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            if emails.isEmpty { Text("No invitee details available").font(.caption).foregroundStyle(.secondary) }
+            Text(title).font(ReelTypography.caption.weight(.semibold)).foregroundStyle(ReelPanelPalette.muted)
+            if emails.isEmpty { Text("No invitee details available").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted) }
             ForEach(expanded ? emails : Array(emails.prefix(5)), id: \.self) { email in
-                Label(email, systemImage: "person.crop.circle").font(.caption).textSelection(.enabled)
+                Label(email, systemImage: "person.crop.circle").font(ReelTypography.caption).textSelection(.enabled)
             }
             if emails.count > 5 {
                 Button(expanded ? "Show fewer" : "Show \(emails.count - 5) more") { expanded.toggle() }
-                    .buttonStyle(.link).font(.caption)
+                    .buttonStyle(.link).font(ReelTypography.caption)
             }
         }
     }
@@ -890,12 +910,12 @@ private struct LocalMeetingDetail: View {
 
     @ViewBuilder private var continuationActions: some View {
         if let reason = recording.meeting?.captureStopReason {
-            Text(reason.label).font(.callout).foregroundStyle(.secondary)
+            Text(reason.label).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
         }
         if let gaps = recording.meeting?.captureGaps {
             ForEach(Array(gaps.enumerated()), id: \.offset) { _, gap in
                 Text("Recording gap at \(Transcript.timestamp(gap.mediaOffsetSeconds)) · \(Transcript.timestamp(gap.resumedAt.timeIntervalSince(gap.interruptedAt))) not recorded")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
         }
         if !model.isBusy,
@@ -912,22 +932,22 @@ private struct LocalMeetingDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(statusText)
-                    .font(.callout.weight(.semibold)).foregroundStyle(.tint)
-                Text(recording.title).font(.largeTitle.weight(.semibold))
+                    .font(ReelTypography.callout.weight(.semibold)).foregroundStyle(ReelPanelPalette.salmon)
+                Text(recording.title).font(ReelTypography.largeTitle.weight(.semibold))
                     .textSelection(.enabled).accessibilityAddTraits(.isHeader)
                 if recording.meeting?.audioOnly == true {
-                    Text("Audio only · On this Mac").font(.callout).foregroundStyle(.secondary)
+                    Text("Audio only · On this Mac").font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 }
                 continuationActions
                 Divider()
                 if let saveError {
-                    Text(saveError).foregroundStyle(.secondary)
+                    Text(saveError).foregroundStyle(ReelPanelPalette.muted)
                     Button("Show recording files") { NSWorkspace.shared.open(model.library.folder(for: recording)) }
                 } else if savingAudio {
                     ProgressView("Saving your audio…")
                 } else {
-                    Text("Your audio is saved").font(.headline)
-                    Text("The transcript and summary will appear here when ready.").foregroundStyle(.secondary)
+                    Text("Your audio is saved").font(ReelTypography.headline)
+                    Text("The transcript and summary will appear here when ready.").foregroundStyle(ReelPanelPalette.muted)
                     Button("Show recording files") { NSWorkspace.shared.open(model.library.folder(for: recording)) }
                 }
             }
@@ -946,27 +966,27 @@ private struct LocalMeetingDetail: View {
                       transcriptSelected: $transcriptSelected, focused: $readerFocused) {
             VStack(alignment: .leading, spacing: 20) {
                 Label(statusText, systemImage: recording.meeting?.deliveryStatus == .confirmed ? "checkmark.circle" : "clock")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 continuationActions
                 if recording.usesOnDeviceMeetingTranscription && (transcriptSelected || recording.summary == nil) {
                     Text(recording.transcriptStatus == .ready && !transcript.isEmpty
                          ? transcript : LocalMeetingTranscript.text(for: recording, in: model))
-                        .font(.system(size: 15)).lineSpacing(5).textSelection(.enabled)
+                        .font(ReelTypography.ui(15)).lineSpacing(5).textSelection(.enabled)
                 } else if recording.meeting?.deliveryStatus == .noSpeech {
-                    Text("No speech was detected. The recording is saved, but no notes were sent.").foregroundStyle(.secondary)
+                    Text("No speech was detected. The recording is saved, but no notes were sent.").foregroundStyle(ReelPanelPalette.muted)
                 } else if transcriptSelected {
                     Text(transcript.isEmpty ? "Transcript is not ready yet." : transcript)
-                        .font(.system(size: 15)).lineSpacing(5).textSelection(.enabled)
+                        .font(ReelTypography.ui(15)).lineSpacing(5).textSelection(.enabled)
                 } else if recording.meeting?.needsContentReview == true {
                     Text("Automatic notes delivery is paused. Review the saved transcript and recording; reprocess the recording if speech was missed.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ReelPanelPalette.muted)
                 } else if let summary = recording.summary {
                     MeetingSummaryContent(summary: summary)
                 } else if model.account != nil {
-                    Text("Notes will appear here after transcription finishes.").foregroundStyle(.secondary)
+                    Text("Notes will appear here after transcription finishes.").foregroundStyle(ReelPanelPalette.muted)
                 }
-                if !recording.usesOnDeviceMeetingTranscription, model.account != nil, let error = recording.meeting?.deliveryError { Text(error).font(.caption).foregroundStyle(.secondary) }
-                if let copy = recording.meeting?.attendeeCopy { Text(copy.statusText).font(.caption).foregroundStyle(.secondary) }
+                if !recording.usesOnDeviceMeetingTranscription, model.account != nil, let error = recording.meeting?.deliveryError { Text(error).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted) }
+                if let copy = recording.meeting?.attendeeCopy { Text(copy.statusText).font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted) }
                 Divider()
                 Button("Show recording files") { NSWorkspace.shared.open(model.library.folder(for: recording)) }
                 if recording.usesOnDeviceMeetingTranscription || model.account == nil {
@@ -984,7 +1004,7 @@ private struct LocalMeetingDetail: View {
                         .disabled(recording.transcriptStatus != .ready || model.account == nil)
                 }
                 if !recording.usesOnDeviceMeetingTranscription, model.account != nil, recording.meeting?.calendarOccurrenceID == nil {
-                    Text("Manual recording: notes are delivered only to the account that recorded it.").font(.caption).foregroundStyle(.secondary)
+                    Text("Manual recording: notes are delivered only to the account that recorded it.").font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
                 }
             }
         }

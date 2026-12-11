@@ -8,7 +8,7 @@ import os
 import re
 import time
 from urllib.parse import urlsplit
-from policy import admission_decision, departure_decision
+from policy import PROVIDER_ACTION_CODES, admission_decision, departure_decision
 try:
     from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 except ImportError:  # Pure unit tests do not install Chromium/Playwright.
@@ -18,7 +18,15 @@ except ImportError:  # Pure unit tests do not install Chromium/Playwright.
     PlaywrightTimeoutError = TimeoutError
 
 DENIED = re.compile(r"denied your request|request to join was denied|weren[’']t allowed to join|not allowed to join|you were denied|you can[’']t join this video call|access denied|entry denied|unable to join|meeting not found|invalid meeting|meeting link is invalid|meeting link expired", re.I)
-BLOCKED = re.compile(r"automated bots aren[’']t allowed|must use zoom rtms|detected you may be a bot|sign in to join|sign in to (?:this|the) meeting|you need to sign in|verify you are human|verify that you|complete the captcha", re.I)
+BLOCK_PATTERNS = {
+    'provider_automation_blocked': re.compile(
+        r"automated bots aren[’']t allowed|must use zoom rtms|detected you may be a bot", re.I),
+    'provider_sign_in_required': re.compile(
+        r"sign in to join|sign in to (?:this|the) meeting|you need to sign in", re.I),
+    'provider_verification_required': re.compile(
+        r"verify you are human|verify that you|complete the captcha", re.I),
+}
+BLOCKED = re.compile('|'.join(pattern.pattern for pattern in BLOCK_PATTERNS.values()), re.I)
 WAITING = {
     'meet': re.compile(r"asking to be let in|join the call when someone lets you|waiting for the host to let you|please wait until a meeting host", re.I),
     'teams': re.compile(r"someone will let you in|you[’']re in the lobby|waiting for someone to let you|waiting to be admitted|wait for someone to admit", re.I),
@@ -135,7 +143,10 @@ async def notes_consent_gate(page):
 async def observe(page, provider):
     text = await body_text(page, ignore_captions=True)
     host = urlsplit(page.url).hostname or ''
-    blocked = bool(BLOCKED.search(text)) or host in {'accounts.google.com', 'login.microsoftonline.com', 'login.live.com'}
+    if host in {'accounts.google.com', 'login.microsoftonline.com', 'login.live.com'}:
+        block_reason = 'provider_sign_in_required'
+    else:
+        block_reason = next((code for code, pattern in BLOCK_PATTERNS.items() if pattern.search(text)), None)
     captcha_selectors = ['iframe[src*="recaptcha"][title*="challenge" i]',
                          'iframe[title*="recaptcha" i][title*="challenge" i]',
                          'iframe[src*="recaptcha"][src*="/bframe"]', '#recaptcha-anchor',
@@ -144,14 +155,18 @@ async def observe(page, provider):
     # A visible checkbox or challenge still requires human verification.
     if provider != 'meet':
         captcha_selectors.append('iframe[title*="reCAPTCHA"]')
-    blocked = blocked or await visible(page, captcha_selectors)
+    if not block_reason and await visible(page, captcha_selectors):
+        block_reason = 'provider_verification_required'
+    blocked = block_reason is not None
     gate = await notes_consent_gate(page)
+    if gate and not block_reason:
+        block_reason = 'provider_notes_consent_required'
     selectors = {
         'meet': ['[data-participant-id]', '[data-self-name]', 'button[aria-label*="Present now"]', 'button[aria-label*="Share screen"]'],
         'teams': ['button#hangup-button', 'button[data-tid="hangup-main-btn"]'],
         'zoom': ['.meeting-app button[aria-label="Leave"]', '#wc-container button[aria-label="Leave"]'],
     }
-    return dict(denied=bool(DENIED.search(text)), blocked=blocked, consent_gate=gate,
+    return dict(denied=bool(DENIED.search(text)), blocked=blocked, consent_gate=gate, block_reason=block_reason,
                 waiting=bool(WAITING[provider].search(text)), in_call=await visible(page, selectors[provider]))
 
 
@@ -254,7 +269,7 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
                     await authorize_entry()
                 await callback('joined')
                 return
-        if verdict in {'denied', 'human_action_required', 'admission_timeout'}:
+        if verdict in {'denied', 'human_action_required', 'admission_timeout', *PROVIDER_ACTION_CODES}:
             if verdict == 'admission_timeout' and last_status != 'awaiting_admission':
                 verdict = 'admission_unconfirmed' if clicked_join else 'join_not_available'
             raise RuntimeError(verdict)

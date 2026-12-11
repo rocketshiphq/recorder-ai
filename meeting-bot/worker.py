@@ -16,9 +16,13 @@ from urllib.request import Request, urlopen
 
 from captions import CAPTIONS_FILENAME, CaptionCapture, write_unavailable
 from captions import MAX_BYTES as MAX_CAPTION_BYTES, SOURCES as CAPTION_SOURCES
-from policy import meeting_url, validate_payload
+from policy import PROVIDER_ACTION_CODES, meeting_url, validate_payload
 
 STOPPED = False
+GOOGLE_AUTH_PREFLIGHT_FAILURES = {
+    'google_auth_sign_in_required', 'google_auth_unexpected_page',
+    'google_auth_navigation_unavailable', 'google_auth_indicator_unavailable',
+}
 SAFE_DETAILS = {
     'denied', 'human_action_required', 'admission_timeout', 'join_not_available',
     'join_page_unavailable', 'admission_unconfirmed', 'execution_stopped', 'entry_authorization_failed',
@@ -32,6 +36,7 @@ SAFE_DETAILS = {
     'media_start_timeout', 'driver_start_timeout', 'browser_launch_timeout', 'context_create_timeout',
     'guest_join_timeout', 'recording_start_timeout', 'recording_monitor_timeout',
     'google_auth_profile_invalid', 'google_auth_profile_unavailable', 'google_auth_account_mismatch',
+    *GOOGLE_AUTH_PREFLIGHT_FAILURES, *PROVIDER_ACTION_CODES,
 }
 DIAGNOSTIC_TEXT = """([url, blockedText, captionRoots, readText]) => {
     if (location.href !== url || !document.body) return null;
@@ -604,8 +609,13 @@ async def execute(run, root):
         else:
             failure = stage + ('_timeout' if isinstance(error, PlaywrightTimeoutError) else '_failed')
         event = {'execution_id': run.p['execution_id'], 'status': 'failure_detected', 'detail': failure}
-        if stage == 'google_auth':
-            event['stage'] = 'google_auth'
+        if stage in {'google_auth_profile', 'google_auth'}:
+            event['stage'] = stage
+        if failure in GOOGLE_AUTH_PREFLIGHT_FAILURES:
+            # Preserve the Cloud Run Job alert filter while reporting the precise code.
+            event.update(detail='human_action_required', auth_code=failure)
+        if failure in PROVIDER_ACTION_CODES:
+            event.update(stage='provider_admission', detail='human_action_required', provider_action_code=failure)
         event.update(failure_metadata(error))
         print(json.dumps(event), flush=True)
     finally:
