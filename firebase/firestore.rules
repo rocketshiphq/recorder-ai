@@ -68,6 +68,13 @@ service cloud.firestore {
         : true /* __ALLOW_LEGACY_WRITES__ */ && !('recordingNonce' in data);
     }
 
+    function legacyCreateAllowed(id) {
+      let owners = {} /* __LEGACY_CREATE_OWNER_HASHES__ */;
+      let share = hashing.sha256(id).toHexString().lower();
+      return id.matches('^r2[0-9a-f]{38}$') || false /* __ALLOW_ANY_LEGACY_CREATE__ */
+        || (share in owners && owners[share] == hashing.sha256(request.auth.uid).toHexString().lower());
+    }
+
     function ownsPersonalNotes(uid) {
       return false /* __ENABLE_PERSONAL_NOTES__ */
         && request.auth != null && request.auth.uid == uid
@@ -176,7 +183,7 @@ service cloud.firestore {
     match /protectedShareRooms/{recording} {
       function ownsNextRoom() {
         let next = request.resource.data;
-        return false /* __REQUIRE_SHARE_GRANT__ */ && isReelUser()
+        return false /* __ALLOW_PROTECTED_ROOM_PUBLISHING__ */ && isReelUser()
           && next.keys().hasOnly(['room', 'ownerUid']) && next.ownerUid == request.auth.uid
           && validRoom(next.room) && next.room.split('-')[0] == recording && isRoomOwner(next.room);
       }
@@ -192,6 +199,7 @@ service cloud.firestore {
       allow get: if (canReadRoom(room) && notExpired(resource.data)) || isOwnerOf(resource.data);
       allow list: if false;
       allow create: if validRoom(room) && isReelUser()
+        && legacyCreateAllowed(room.split('-')[0])
         && request.resource.data.keys().hasOnly(['ownerUid', 'createdAt', 'views', 'expiresAt', 'titleOverride', 'recordingNonce'])
         && validRoomBinding(room, request.resource.data)
         && validTitleOverride(request.resource.data)

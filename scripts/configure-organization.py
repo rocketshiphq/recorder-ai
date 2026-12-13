@@ -97,10 +97,23 @@ def render(source, storage_fragment=None, root=ROOT):
         raise ValueError("invalid protected-share opt-in")
     if protected_rules and not protected_unlock:
         raise ValueError("protectedShareRules requires the protected viewer and publisher")
+    has_legacy_owners = "legacyCreateOwnerHashes" in config
+    legacy_owners = config.get("legacyCreateOwnerHashes", {})
+    hash_pattern = re.compile(r"[a-f0-9]{64}")
+    if not isinstance(legacy_owners, dict) or any(
+        not hash_pattern.fullmatch(share) or not isinstance(owner, str) or not hash_pattern.fullmatch(owner)
+        for share, owner in legacy_owners.items()
+    ):
+        raise ValueError("legacyCreateOwnerHashes must map SHA-256 share ID hashes to SHA-256 owner UID hashes")
+    if is_public and legacy_owners:
+        raise ValueError("public signup does not allow legacyCreateOwnerHashes entries")
+    allow_any_legacy_create = not is_public and not has_legacy_owners
     if protected_unlock:
         service = url(config.get("protectedShareServiceURL"), origin=True)
         if service != client["viewerBase"] or service not in origins:
             raise ValueError("protectedShareServiceURL must use the canonical viewer HTTPS origin in allowedOrigins")
+        if not is_public and not has_legacy_owners:
+            raise ValueError("protectedShareUnlock requires explicit legacyCreateOwnerHashes for organization deployments")
         client["protectedShareUnlock"] = True
         client["protectedShareServiceURL"] = service
         env["REEL_PROTECTED_SHARE_BUCKET"] = client["bucket"]
@@ -116,14 +129,24 @@ def render(source, storage_fragment=None, root=ROOT):
         marker = "false /* __ORGANIZATION_DOMAIN__ */"
         if template.count(marker) != 1:
             raise ValueError(f"missing domain predicate in {name}")
+        owner_marker = "{} /* __LEGACY_CREATE_OWNER_HASHES__ */"
+        if template.count(owner_marker) != 1:
+            raise ValueError(f"missing legacy create owner map in {name}")
         predicate = r"request.auth.token.email.lower().matches('^[^@\\s<>]+@" + domain_pattern + "$')"
         if is_public:
             predicate = "request.auth.token.firebase.sign_in_provider == 'google.com'"
         template = template.replace("false /* __ENABLE_PERSONAL_NOTES__ */", "true" if is_public else "false")
+        if protected_unlock and name == "firestore.rules":
+            publishing_marker = "false /* __ALLOW_PROTECTED_ROOM_PUBLISHING__ */"
+            if template.count(publishing_marker) != 1:
+                raise ValueError("missing protected room publishing predicate in firestore.rules")
+            template = template.replace(publishing_marker, "true")
         if protected_rules:
             template = template.replace("false /* __REQUIRE_SHARE_GRANT__ */", "true")
-        rules[name] = template.replace(marker, predicate).replace(
-            "true /* __ALLOW_LEGACY_WRITES__ */", "false" if is_public else "true")
+        rules[name] = (template.replace(marker, predicate)
+                       .replace(owner_marker, json.dumps(legacy_owners, sort_keys=True))
+                       .replace("false /* __ALLOW_ANY_LEGACY_CREATE__ */", "true" if allow_any_legacy_create else "false")
+                       .replace("true /* __ALLOW_LEGACY_WRITES__ */", "false" if is_public else "true"))
     fragment = storage_fragment.read_text(encoding="utf-8") if storage_fragment else ""
     rules["storage.rules"] = rules["storage.rules"].replace("// __ADDITIONAL_STORAGE_RULES__", fragment)
     cors = json.loads((ROOT / "firebase/cors.json").read_text(encoding="utf-8"))

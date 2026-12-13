@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { deleteApp, initializeApp } from "firebase/app";
 import { connectAuthEmulator, initializeAuth, inMemoryPersistence, signInWithCustomToken } from "firebase/auth";
 import { initializeTestEnvironment, assertFails, assertSucceeds } from "@firebase/rules-unit-testing";
@@ -14,14 +14,22 @@ const id = "syntheticshare0001";
 const key = "a".repeat(32);
 const room = `${id}-${key}`;
 const mediaPath = `reel/v/${id}/k/${key}/video.mp4`;
-const activate = (name) => renderedRules(name).replaceAll("false /* __REQUIRE_SHARE_GRANT__ */", "true");
+const legacyPublicId = "legacypublicshare01";
+const allowedLegacyId = "allowedlegacyshare01";
+const sha256 = value => createHash("sha256").update(value).digest("hex");
+const protectedConfig = {
+  protectedShareUnlock: true,
+  protectedShareServiceURL: "https://record.northwind.example",
+  protectedShareRules: true,
+  legacyCreateOwnerHashes: Object.fromEntries([id, legacyPublicId, allowedLegacyId].map(recording => [sha256(recording), sha256("owner")])),
+};
 let env;
 
 before(async () => {
   env = await initializeTestEnvironment({
     projectId,
-    firestore: { rules: activate("firestore.rules") },
-    storage: { rules: activate("storage.rules") },
+    firestore: { rules: renderedRules("firestore.rules", protectedConfig) },
+    storage: { rules: renderedRules("storage.rules", protectedConfig) },
   });
 });
 after(async () => { await env.cleanup(); });
@@ -160,7 +168,7 @@ test("the activated storage publisher resolves a sparse file only through the ve
 
 
 test("activated metadata writes require a fresh publisher protocol marker and keep existing public shares readable", async () => {
-  const publicId = "legacypublicshare01";
+  const publicId = legacyPublicId;
   const publicMetadata = `reel/v/${publicId}/meta.json`;
   const newKeyed = `reel/v/${publicId}/k/${key}/meta.json`;
   const owner = env.authenticatedContext("owner", { email: "owner@northwind.example", email_verified: true });
@@ -183,4 +191,91 @@ test("activated metadata writes require a fresh publisher protocol marker and ke
   await assertSucceeds(uploadString(keyedRef, "protected", "raw", { customMetadata: { ownerUid: "owner", reelShareProtocol: firstProtocol } }));
   await assertSucceeds(getBytes(ref(anonymousStorage, publicMetadata)));
   await assertFails(getBytes(ref(anonymousStorage, newKeyed)));
+});
+
+test("activated legacy creates require the mapped owner and r2 creates require the bound nonce", async () => {
+  const member = uid => env.authenticatedContext(uid, { email: `${uid}@northwind.example`, email_verified: true });
+  const nonce = "9".repeat(32);
+  const r2Id = "r2" + sha256(`reel-owner-v2:owner:${nonce}`).slice(0, 38);
+  const protocol = "1:" + "c".repeat(32);
+
+  async function check(verify, uid, recording, recordingNonce) {
+    const user = member(uid);
+    const binding = recordingNonce === undefined ? {} : { recordingNonce };
+    for (const suffix of ["", `-${key}`]) {
+      await verify(setDoc(doc(user.firestore(), "videos", recording + suffix), {
+        ownerUid: uid, views: 0, createdAt: Timestamp.now(), ...binding,
+      }));
+      const path = `reel/v/${recording}/${suffix ? `k/${key}/` : ""}meta.json`;
+      await verify(uploadString(ref(user.storage("gs://" + bucket), path), "synthetic", "raw", {
+        customMetadata: { ownerUid: uid, reelShareProtocol: protocol, ...binding },
+      }));
+    }
+  }
+
+  await check(assertFails, "foreign", allowedLegacyId);
+  await check(assertFails, "owner", "unmappedlegacyshare01");
+  await check(assertSucceeds, "owner", allowedLegacyId);
+  await check(assertFails, "foreign", r2Id, nonce);
+  await check(assertFails, "owner", r2Id, "8".repeat(32));
+  await check(assertSucceeds, "owner", r2Id, nonce);
+});
+
+test("the legacy create map does not change existing owner updates or public reads", async () => {
+  const recording = "grandfatheredshare01";
+  const path = `reel/v/${recording}/meta.json`;
+  await env.withSecurityRulesDisabled(async context => {
+    await setDoc(doc(context.firestore(), "videos", recording), { ownerUid: "owner", views: 0, createdAt: Timestamp.now() });
+    await uploadString(ref(context.storage("gs://" + bucket), path), "original", "raw", { customMetadata: { ownerUid: "owner" } });
+  });
+  const owner = env.authenticatedContext("owner", { email: "owner@northwind.example", email_verified: true });
+  const foreign = env.authenticatedContext("foreign", { email: "foreign@northwind.example", email_verified: true });
+  const viewer = env.unauthenticatedContext();
+  const update = { titleOverride: "Edited legacy title" };
+  const metadata = { customMetadata: { ownerUid: "owner", reelShareProtocol: "1:" + "d".repeat(32) } };
+  await assertFails(updateDoc(doc(foreign.firestore(), "videos", recording), update));
+  await assertFails(uploadString(ref(foreign.storage("gs://" + bucket), path), "foreign", "raw", metadata));
+  await assertSucceeds(updateDoc(doc(owner.firestore(), "videos", recording), update));
+  await assertSucceeds(uploadString(ref(owner.storage("gs://" + bucket), path), "updated", "raw", metadata));
+  assert.equal((await getDoc(doc(viewer.firestore(), "videos", recording))).data().titleOverride, update.titleOverride);
+  assert.equal(Buffer.from(await getBytes(ref(viewer.storage("gs://" + bucket), path))).toString(), "updated");
+});
+
+test("the opt-in publisher can stage room pointers before hardening existing reads and writes", async () => {
+  const stageProject = "demo-reel-protected-stage";
+  const stagedConfig = { ...protectedConfig, protectedShareRules: false };
+  const staged = await initializeTestEnvironment({
+    projectId: stageProject,
+    firestore: { rules: renderedRules("firestore.rules", stagedConfig) },
+    storage: { rules: renderedRules("storage.rules", stagedConfig) },
+  });
+  try {
+    const member = uid => staged.authenticatedContext(uid, { email: `${uid}@northwind.example`, email_verified: true });
+    const owner = member("owner");
+    const foreign = member("foreign");
+    const viewer = staged.unauthenticatedContext();
+    const roomData = { ownerUid: "owner", views: 0, createdAt: Timestamp.now() };
+    const ownerDb = owner.firestore();
+    const foreignDb = foreign.firestore();
+    const ownerPointer = doc(ownerDb, "protectedShareRooms", id);
+    const foreignPointer = doc(foreignDb, "protectedShareRooms", id);
+    const ownerStorage = owner.storage(`gs://${stageProject}.appspot.com`);
+    const foreignStorage = foreign.storage(`gs://${stageProject}.appspot.com`);
+    const viewerStorage = viewer.storage(`gs://${stageProject}.appspot.com`);
+
+    await assertFails(setDoc(doc(foreignDb, "videos", room), { ...roomData, ownerUid: "foreign" }));
+    await assertFails(uploadString(ref(foreignStorage, mediaPath), "foreign", "raw", { customMetadata: { ownerUid: "foreign" } }));
+    await assertSucceeds(setDoc(doc(ownerDb, "videos", room), roomData));
+    await assertSucceeds(uploadString(ref(ownerStorage, mediaPath), "existing media", "raw", { customMetadata: { ownerUid: "owner" } }));
+    await assertFails(setDoc(foreignPointer, { room, ownerUid: "foreign" }));
+    await assertSucceeds(setDoc(ownerPointer, { room, ownerUid: "owner" }));
+    await assertSucceeds(getDoc(doc(viewer.firestore(), "videos", room)));
+    assert.equal(Buffer.from(await getBytes(ref(viewerStorage, mediaPath))).toString(), "existing media");
+
+    const nextRoom = `${id}-${"e".repeat(32)}`;
+    await assertSucceeds(setDoc(doc(ownerDb, "videos", nextRoom), roomData));
+    await assertFails(updateDoc(foreignPointer, { room: nextRoom, ownerUid: "foreign" }));
+    await assertSucceeds(updateDoc(ownerPointer, { room: nextRoom }));
+    assert.equal((await getDoc(ownerPointer)).data().room, nextRoom);
+  } finally { await staged.cleanup(); }
 });

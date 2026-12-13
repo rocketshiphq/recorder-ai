@@ -46,6 +46,12 @@ service firebase.storage {
         && id == 'r2' + hashing.sha256('reel-owner-v2:' + request.auth.uid + ':' + nonce)
           .toHexString().lower()[0:38];
     }
+    function legacyCreateAllowed(id) {
+      let owners = {} /* __LEGACY_CREATE_OWNER_HASHES__ */;
+      let share = hashing.sha256(id).toHexString().lower();
+      return id.matches('^r2[0-9a-f]{38}$') || false /* __ALLOW_ANY_LEGACY_CREATE__ */
+        || (share in owners && owners[share] == hashing.sha256(request.auth.uid).toHexString().lower());
+    }
     function validReelWrite(id) {
       return isReelUser()
         && request.resource.size < 5 * 1024 * 1024 * 1024
@@ -65,7 +71,8 @@ service firebase.storage {
     match /reel/v/{videoId}/{file} {
       allow get: if isReelID(videoId) && isReelFile(file) && (notExpired() || isReelOwner());
       allow list: if false;
-      allow create: if (resource == null || isReelOwner()) && isReelID(videoId) && isReelFile(file) && validReelWrite(videoId);
+      allow create: if isReelID(videoId) && isReelFile(file) && validReelWrite(videoId)
+        && ((resource == null && legacyCreateAllowed(videoId)) || isReelOwner());
       allow update: if isReelID(videoId) && isReelFile(file) && isReelOwner() && validReelWrite(videoId);
       allow delete: if isReelOwner();
     }
@@ -73,7 +80,8 @@ service firebase.storage {
       allow get: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file)
         && ((!false /* __REQUIRE_SHARE_GRANT__ */ && notExpired()) || isReelOwner());
       allow list: if false;
-      allow create: if (resource == null || isReelOwner()) && isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && validReelWrite(videoId);
+      allow create: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && validReelWrite(videoId)
+        && ((resource == null && legacyCreateAllowed(videoId)) || isReelOwner());
       allow update: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && isReelOwner() && validReelWrite(videoId);
       allow delete: if isReelOwner();
     }

@@ -60,16 +60,47 @@ class OrganizationConfigurationTests(unittest.TestCase):
             config["protectedShareServiceURL"] = config["viewerBase"]
             config["allowedOrigins"].append(config["viewerBase"])
             source.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "legacyCreateOwnerHashes"):
+                render(source, root=root)
+            config["legacyCreateOwnerHashes"] = {}
+            source.write_text(json.dumps(config))
             render(source, root=root)
             self.assertIn(f"REEL_PROTECTED_SHARE_BUCKET={config['bucket']}", env.read_text())
             self.assertIn(f"REEL_PROTECTED_SHARE_FIRESTORE_DATABASE={config['firestoreDatabase']}", env.read_text())
             self.assertIs(json.loads(browser.read_text())["protectedShareUnlock"], True)
             rules = root / ".reel/firebase/storage.rules"
             self.assertIn("false /* __REQUIRE_SHARE_GRANT__ */", rules.read_text())
+            self.assertNotIn("__ALLOW_PROTECTED_ROOM_PUBLISHING__", (root / ".reel/firebase/firestore.rules").read_text())
             config["protectedShareRules"] = True
+            config.pop("legacyCreateOwnerHashes")
+            source.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "legacyCreateOwnerHashes"):
+                render(source, root=root)
+            config["legacyCreateOwnerHashes"] = {}
             source.write_text(json.dumps(config))
             render(source, root=root)
             self.assertNotIn("__REQUIRE_SHARE_GRANT__", rules.read_text())
+
+    def test_legacy_create_owner_hashes_render_only_into_rules(self):
+        config = json.loads((ROOT / "organization.example.json").read_text())
+        share = hashlib.sha256(b"syntheticshare0001").hexdigest()
+        owner = hashlib.sha256(b"synthetic owner").hexdigest()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            source.write_text(json.dumps(config | {"legacyCreateOwnerHashes": {share: owner}}))
+            render(source, root=root)
+            for name in ("storage.rules", "firestore.rules"):
+                rules = (root / ".reel/firebase" / name).read_text()
+                self.assertIn(f'"{share}": "{owner}"', rules)
+                self.assertNotIn("__LEGACY_CREATE_OWNER_HASHES__", rules)
+            for name in ("web/organization.json", "desktop-windows/organization.json", ".reel/backend.env"):
+                self.assertNotIn(share, (root / name).read_text())
+                self.assertNotIn(owner, (root / name).read_text())
+            for malformed in (None, [], {"syntheticshare0001": owner}, {share: "synthetic owner"}):
+                with self.subTest(malformed=malformed), self.assertRaisesRegex(ValueError, "legacyCreateOwnerHashes"):
+                    source.write_text(json.dumps(config | {"legacyCreateOwnerHashes": malformed}))
+                    render(source, root=root)
 
     def test_second_organization_clients_rules_and_backend_match(self):
         with tempfile.TemporaryDirectory() as temp:
