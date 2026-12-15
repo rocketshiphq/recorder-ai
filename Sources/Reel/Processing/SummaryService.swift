@@ -9,19 +9,20 @@ import FoundationModels
 /// falling back to `FallbackSummarizer` (deterministic, extractive). Nothing leaves the Mac.
 enum SummaryService {
     static func summarize(transcript: ReelCore.Transcript, duration: Double) async -> AISummary {
+        if let note = FallbackSummarizer.shortNote(transcript) { return note }
         if ProcessInfo.processInfo.environment["REEL_SUMMARY_ENGINE"] != "fallback" {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *) {
                 if let ai = await FoundationSummarizer.summarize(transcript: transcript, duration: duration) {
                     let v = ai.validated(duration: duration)
                     if v.title != nil || v.summary != nil {
-                        // Chapters from the model can be sparse; fall back to deterministic ones.
-                        if v.chapters.isEmpty {
-                            return AISummary(title: v.title, summary: v.summary,
-                                             chapters: FallbackSummarizer.chapters(transcript.segments, duration: duration),
-                                             engine: v.engine).validated(duration: duration)
-                        }
-                        return v
+                        // Keep valid model output even if one of the fields is missing.
+                        let fallback = v.title == nil || v.summary == nil
+                            ? FallbackSummarizer.summarize(transcript, duration: duration) : nil
+                        return AISummary(title: v.title ?? fallback?.title, summary: v.summary ?? fallback?.summary,
+                                         chapters: v.chapters.isEmpty
+                                             ? FallbackSummarizer.chapters(transcript.segments, duration: duration) : v.chapters,
+                                         engine: v.engine).validated(duration: duration)
                     }
                 }
             }

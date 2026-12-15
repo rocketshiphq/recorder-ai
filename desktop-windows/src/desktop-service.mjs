@@ -95,7 +95,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
   const activeRecordingOperations=new Map();
   const activeExports=new Map();
   const activeLocalSummaries=new Set();
-  let settingsTail=Promise.resolve(),disposePromise=null;
+  let settingsTail=Promise.resolve(),disposePromise=null, lastSavedRecording=null;
   let calendars=[],meetings=[],calendarOwner=null,routingUnavailable=false,recoveryFailures=[],terminalOutcomes=[],
     recoveryCandidates=new Map(),resumeCandidateMap=new Map(),resumeCandidates=[],activeContinuation=null,
     pendingContinuationClaims=new Set();
@@ -122,6 +122,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     const currentCalendar=calendarOwner===profile?.userID;
     return {configured,profile,outlookAvailable:Boolean(discoverOutlook),calendarAvailable:calendarAvailable(profile),settings:structuredClone(currentSettings),startup:startup?.state() ?? null,calendars:structuredClone(currentCalendar?calendars:[]),
       meetingReminderError:reminderScheduler?.error ?? null,
+      savedRecordingID: lastSavedRecording?.ownerUserID === profile?.userID ? lastSavedRecording?.id ?? null : null,
       meetings:structuredClone(currentCalendar?meetings:[]),
       recoveryFailures:structuredClone(currentCalendar?recoveryFailures.filter(item=>item.eventID!==activeContinuation?.eventID
         && !completedContinuations.has(`${profile?.userID}:${item.eventID}`))
@@ -135,6 +136,15 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
         ? {phase:'idle'} : value ?? {phase:'idle'};})(),error};
   }
   function emit() { if (!closed) onState(state()); }
+  function recordingSaved({ ownerUserID, recording }) {
+    if (closing || closed || auth?.getProfile()?.userID !== ownerUserID) return;
+    const processing = store.getProcessing({ ownerUserID, id: recording.id });
+    lastSavedRecording = processing?.phase === 'failed' ? null : { ownerUserID, id: recording.take?.id ?? recording.id };
+    emit();
+    if (processing?.phase === 'pending' && (processing.meeting?.manual !== true || processing.transcriptionMode === 'local')) {
+      void processor?.process({ ownerUserID, id: recording.id }).catch(() => {});
+    }
+  }
   function invalidate() {
     generation++; settingsRevision++; cache=null; calendarController?.abort(); calendarController=null;
     reminderScheduler?.update({owner:null,reminders:false,meetings:[]});
@@ -259,7 +269,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     const next=auth.getProfile()?.userID ?? null;
     if (owner !== next || ownerEmail !== auth.getProfile()?.email || !calendarAvailable(auth.getProfile())) {
       if (owner !== next && manualCapture?.isActive()) void manualCapture.stop(owner).catch(()=>{});
-      if (owner !== next) manualCapture?.clearCatalog();
+      if (owner !== next) { lastSavedRecording=null; manualCapture?.clearCatalog(); }
       owner=next;ownerEmail=auth.getProfile()?.email ?? null;invalidate();
     }
     // The coordinator independently invalidates on the same auth notification.
@@ -521,6 +531,22 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
           return store.saveSettings({...value,ownerUserID:id,expectedOwnerUserID:id,autoJoin:false,meetingReminders:false});
         });
         settingsTail=write;write.catch(()=>{});await write;
+      } else if (name === 'setLocalTranscription') {
+        const id = requireOwner(payload?.expectedOwnerUserID ?? null);
+        if (typeof payload.enabled !== 'boolean' || Object.keys(payload).some(key => !['expectedOwnerUserID','enabled'].includes(key))) {
+          throw Error('Choose whether to transcribe recordings on this computer.');
+        }
+        const version = generation, revision = settingsRevision;
+        const write = settingsTail.catch(() => {}).then(() => {
+          const isCurrent = version === generation && auth.getProfile()?.userID === id;
+          if (payload.enabled && !isCurrent) return null;
+          const current = store.getSettings(id);
+          return store.saveSettings({ ...current, ownerUserID: id, expectedOwnerUserID: id, localTranscription: payload.enabled });
+        });
+        settingsTail = write;
+        const saved = await write;
+        if (version !== generation || requireOwner() !== id) throw Error('The account changed. Refresh your settings.');
+        if (revision === settingsRevision) { settingsCache = saved; error = null; emit(); }
       } else if(name==='saveSettings' || name==='setCalendarSource') {
         const switching=name==='setCalendarSource';
         let source=settings().calendarSource ?? 'google';
@@ -811,7 +837,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     })().catch(cause=>{closing=false;disposePromise=null;throw cause;});
     return disposePromise;
   }
-  return {state,action,pulse,pollAttended,resetAttended:()=>{
+  return {state,action,pulse,recordingSaved,pollAttended,resetAttended:()=>{
     attendedMonitor?.reset();
     if (coordinator?.isAttendedActive?.() || coordinator?.isAttendedStarting?.()) void coordinator.stop('meeting_uncertain').catch(()=>{});
   },finishContinuation,dispose};

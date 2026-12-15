@@ -60,7 +60,7 @@
     </section>
     <section id="manualWindowCapture" class="card manual-window-card hidden" aria-labelledby="manualWindowTitle">
       <div class="card-heading"><div><p class="eyebrow">LOCAL CAPTURE</p><h2 id="manualWindowTitle">Record a window</h2></div></div>
-      <p id="manualWindowDisclosure" class="meeting-meta">Choose an open app window. Notetaker AI saves its video and computer audio on this device; it does not create or upload meeting notes.</p>
+      <p id="manualWindowDisclosure" class="meeting-meta">Choose an open app window. Its video and computer audio are saved on this device.</p>
       <div class="manual-window-controls">
         <label for="captureWindowSelect">Window</label>
         <select id="captureWindowSelect"><option value="">Refresh windows to choose</option></select>
@@ -70,6 +70,10 @@
       <label class="setting"><input id="captureWindowConsent" type="checkbox"> <span id="captureWindowConsentText">I have permission to record content shown in this window.</span></label>
       <label class="setting"><input id="captureWindowHighlightClicks" type="checkbox" checked> <span>Highlight primary clicks in this window.</span></label>
       <label class="setting"><input id="captureWindowMicrophone" type="checkbox"> <span>Include my microphone</span></label>
+      <label id="captureLocalTranscriptionSetting" class="setting hidden">
+        <input id="captureLocalTranscription" type="checkbox">
+        <span><strong>Transcribe recordings locally with Whisper</strong><small>Automatically create a transcript and summary on this computer after saving. First use downloads about 1.1 GB.</small></span>
+      </label>
       <p id="manualCaptureStatus" class="meeting-meta" role="status" aria-live="polite"></p>
       <button id="startWindowRecording" class="primary" type="button" data-action="startWindowRecording">Start recording</button>
       <button id="setWindowDrawing" class="outline hidden" type="button" data-action="setWindowDrawing" aria-pressed="false">Draw</button>
@@ -81,9 +85,17 @@
       <section id="recordingsCard" class="card recordings-card hidden"><div class="card-heading"><div><p class="eyebrow">RECENT</p><h2>Latest recordings</h2></div><button class="text-button" type="button" data-action="openRecordings">Open recordings folder ↗</button></div><p class="share-disclosure">Anyone with the link can watch the shared video. Choose “Share video and transcript” to include the finished transcript. The attendee list and meeting notes stay private.</p><div id="recordingsList" class="recording-list"></div></section>
       <div id="accountRow" class="account-row hidden"><span id="accountLabel"></span><button id="switchCalendarSource" class="text-button hidden" type="button" data-action="setCalendarSource">Use work calendar from classic Outlook</button><button class="text-button" type="button" data-action="signOut">Sign out</button><button class="text-button" id="disconnectCalendarButton" type="button" data-action="disconnectCalendar">Disconnect calendar</button></div>
   </main>
+  <div id="recordingSaved" class="recording-saved hidden">
+    <span class="recording-saved-icon" aria-hidden="true">✓</span>
+    <div role="status" aria-atomic="true">
+      <h2 id="recordingSavedTitle"></h2>
+      <p id="recordingSavedMessage"></p>
+    </div>
+    <button class="outline" type="button" data-action="dismissRecordingSaved">Dismiss</button>
+  </div>
   <dialog id="manualTranscriptionDialog" class="transcript-dialog" aria-labelledby="manualTranscriptionTitle">
     <h2 id="manualTranscriptionTitle">Transcribe saved recording</h2>
-    <p class="meeting-meta">Choose where transcription runs. Notetaker AI will not create or deliver meeting notes. You can separately choose whether to share the transcript.</p>
+    <p class="meeting-meta">Choose where transcription runs. Your summary is made on this device. Sharing the transcript is a separate choice.</p>
     <label class="setting"><input id="manualTranscriptionLocal" name="manualTranscriptionMode" type="radio" value="local"> <span>On this computer. Audio stays on this device.</span></label>
     <label class="setting"><input id="manualTranscriptionCloud" name="manualTranscriptionMode" type="radio" value="cloud"> <span>Cloud service. Audio is sent to your configured transcription service.</span></label>
     <div class="transcript-heading"><button id="manualTranscriptionCancel" class="outline" type="button" data-action="cancelManualTranscription">Cancel</button><button id="manualTranscriptionConfirm" class="primary" type="button" data-action="confirmManualTranscription">Transcribe</button></div>

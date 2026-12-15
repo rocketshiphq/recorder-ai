@@ -59,7 +59,9 @@ export async function* pcmChunks(info, { startFrame = 0, signal } = {}) {
         count = best;
       }
       check(count > 0, 'Could not create a meeting audio chunk.');
-      yield { startFrame: take.startFrame+start, endFrame: take.startFrame+start+count, audio: wav(bytes.subarray(0, count * 2)) };
+      const samples = bytes.subarray(0, count * 2);
+      yield { startFrame: take.startFrame+start, endFrame: take.startFrame+start+count,
+        audio: wav(samples), hasSignal: samples.some(byte => byte !== 0) };
       start += count;
     }
     } finally { await file.close(); }
@@ -178,9 +180,15 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
         await save(ownerUserID, id, controller, processing);
         for await (const chunk of pcmChunks(info, { startFrame: nextFrame, signal: controller.signal })) {
           requireCurrent(ownerUserID, id, controller);
-          let result,text;
+          let result, text;
+          if (!chunk.hasSignal) {
+            processing = { ...processing, nextFrame: chunk.endFrame, transcribedFrames: chunk.endFrame };
+            await save(ownerUserID, id, controller, processing);
+            continue;
+          }
           if(transcriptionMode==='local'){
-            result=await localTranscribe({ownerUserID,id,samples:await whisperSamples(chunk.audio),language:processing.language??'en',signal:controller.signal});
+            result=await localTranscribe({ownerUserID,id,samples:await whisperSamples(chunk.audio),language:processing.language??'en',signal:controller.signal,
+              background:manualRecording && requestedMode===undefined});
             requireCurrent(ownerUserID,id,controller);
             check(typeof result?.text==='string'&&result.engine==='Whisper large-v3-turbo q8','Local meeting transcription returned an invalid response.');
             text=result.text.trim();
@@ -211,23 +219,16 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
         processing = { ...processing, transcriptComplete: true };
         await save(ownerUserID, id, controller, processing);
       }
-      if (manualRecording) {
-        processing = { ...processing, phase: 'completed', transcriptOnly: true,
-          ...(transcriptionMode === 'local' ? { localOnly: true } : { localOnly: false }),
-          noSpeech: !processing.text?.trim(), error: null };
+      if (manualRecording || transcriptionMode === 'local') {
+        const lastSegment = (processing.segments ?? []).at(-1);
+        const duration = Number.isSafeInteger(processing.transcribedFrames) ? processing.transcribedFrames / RATE
+          : (Number.isFinite(lastSegment?.end) ? Math.max(0, lastSegment.end) : 0);
+        const summary = summarizeLocally(processing.segments ?? [], duration);
+        const hasSummary = Boolean(summary.suggestedTitle || summary.summary || summary.chapters.length);
+        processing = { ...processing, phase: 'completed', localOnly: transcriptionMode === 'local', ...summary,
+          summaryEngine: hasSummary ? 'extractive-local' : null, actionItems: [],
+          ...(manualRecording ? { transcriptOnly: !hasSummary } : {}), noSpeech: !processing.text?.trim(), error: null };
         await save(ownerUserID, id, controller, processing);
-        return processing;
-      }
-      if(transcriptionMode==='local'){
-        const lastSegment=(processing.segments??[]).at(-1);
-        const duration=Number.isSafeInteger(processing.transcribedFrames)?processing.transcribedFrames/RATE:
-          (Number.isFinite(lastSegment?.end)?Math.max(0,lastSegment.end):0);
-        const summary=summarizeLocally(processing.segments??[],duration);
-        const hasSummary=Boolean(summary.suggestedTitle||summary.summary||summary.chapters.length);
-        processing={...processing,phase:'completed',localOnly:true,summary:summary.summary,
-          suggestedTitle:summary.suggestedTitle,chapters:summary.chapters,
-          summaryEngine:hasSummary?'extractive-local':null,actionItems:[],noSpeech:!processing.text?.trim(),error:null};
-        await save(ownerUserID,id,controller,processing);
         return processing;
       }
       if (!processing.text?.trim()) {
@@ -265,8 +266,11 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
   }
   function process({ ownerUserID, id, transcriptionMode } = {}) {
     check(ID.test(id ?? '') && typeof ownerUserID === 'string' && ownerUserID.length > 0, 'Invalid meeting processing owner or recording.');
-    if (snapshot(ownerUserID,id)?.meeting?.manual)
-      check(['local','cloud'].includes(transcriptionMode),'Choose a transcription mode for this recording.');
+    const processing = snapshot(ownerUserID, id);
+    if (processing?.meeting?.manual) {
+      check(['local','cloud'].includes(transcriptionMode) || (transcriptionMode === undefined && processing.transcriptionMode === 'local'),
+        'Choose a transcription mode for this recording.');
+    }
     const key = JSON.stringify([ownerUserID, id]);
     if (jobs.has(key) && !jobs.get(key).controller.signal.aborted) return jobs.get(key).promise;
     const controller = new AbortController();
@@ -288,7 +292,7 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
     const ownerUserID = auth.getProfile()?.userID;
     if (!ownerUserID || disposed) return [];
     const pending = store.listProcessing(ownerUserID).filter(({ processing }) => processing
-      && processing.meeting?.manual !== true
+      && (processing.meeting?.manual !== true || processing.transcriptionMode === 'local')
       && !['completed', 'failed'].includes(processing.phase) && !receiptOK(processing.receipt, allowedEmailDomain));
     return Promise.allSettled(pending.map(({ id }) => process({ ownerUserID, id })));
   }

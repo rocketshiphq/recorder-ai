@@ -15,11 +15,11 @@ const receipt = () => ({ verified: true, page_id: 'page-1', url: 'https://www.no
 const response = (data, status = 200) => ({ ok: status < 300, status, json: async () => data });
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
-async function fixture(t, { frames = 16000, fetcher, mode='cloud', localTranscribe } = {}) {
+async function fixture(t, { frames = 16000, fetcher, mode='cloud', localTranscribe, silent=false } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'reel-processing-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const audioPath = path.join(root, 'audio.pcm'), samples = Buffer.alloc(frames * 2);
-  for (let i = 0; i < frames; i++) samples.writeInt16LE((i % 1000) - 500, i * 2);
+  if (!silent) for (let i = 0; i < frames; i++) samples.writeInt16LE((i % 1000) - 500, i * 2);
   await writeFile(audioPath, samples);
   let processing = initial(), profile = { userID: ownerUserID, email: 'owner@northwind.example' }, tokenProvider = async () => 'firebase-token', tokenCalls=0;
   const listeners = new Set(), calls = [], writes = [], recordingTails = new Map();
@@ -109,18 +109,18 @@ test('persists transcript, summary, verified receipt and authoritative calendar 
   await f.processor.process({ ownerUserID, id }); assert.equal(f.calls.length, 3);
 });
 
-test('manual recordings are transcribed only on request and stop before summary or delivery', async t => {
+test('manual cloud transcription requires a choice and makes summary notes on device', async t => {
   const f=await fixture(t);
   f.set({phase:'pending',title:'Saved window',createdAt:'2026-11-10T09:00:00Z',meeting:{manual:true}});
   assert.deepEqual(await f.processor.resume(),[]);
-  assert.equal(f.calls.length,0,'Pending manual captures are never processed automatically.');
+  assert.equal(f.calls.length,0,'Pending manual captures without a mode are never processed automatically.');
   assert.throws(()=>f.processor.process({ownerUserID,id}),/Choose a transcription mode/);
   assert.equal(f.calls.length,0);
   const result=await f.processor.process({ownerUserID,id,transcriptionMode:'cloud'});
   assert.equal(result.phase,'completed');
-  assert.equal(result.transcriptOnly,true);
+  assert.equal(result.transcriptOnly,false);
   assert.equal(result.text,'Full transcript.');
-  assert.equal(result.summary,undefined);
+  assert.equal(result.summary,'Full transcript.');
   assert.equal(result.receipt,undefined);
   assert.equal(f.calls.length,1);
   assert.match(f.calls[0].url,/\/transcription$/);
@@ -154,8 +154,42 @@ test('local manual transcription needs the signed-in owner but no recap recipien
   f.set({phase:'pending',title:'Saved window',createdAt:'2026-11-10T09:00:00Z',meeting:{manual:true}});
   f.changeOwner(ownerUserID); // same signed-in owner, with no email claim
   const result=await f.processor.process({ownerUserID,id,transcriptionMode:'local'});
-  assert.equal(result.phase,'completed');assert.equal(result.localOnly,true);assert.equal(result.transcriptOnly,true);
+  assert.equal(result.phase,'completed');assert.equal(result.localOnly,true);assert.equal(result.transcriptOnly,false);
   assert.equal(result.receipt,undefined);assert.equal(f.calls.length,0);
+});
+
+test('a saved local window recording resumes automatically and summarizes very short speech',async t=>{
+  const f=await fixture(t,{localTranscribe:async({background})=>{
+    assert.equal(background,true,'Automatic transcription should not focus the inference window.');
+    return {text:'Check, check, check.',chunks:[],language:'en',engine:'Whisper large-v3-turbo q8'};
+  }});
+  f.set({phase:'pending',title:'My edited title',createdAt:'2026-11-10T09:00:00Z',meeting:{manual:true},transcriptionMode:'local'});
+  const [{value:result}]=await f.processor.resume();
+  assert.equal(result.phase,'completed');
+  assert.equal(result.text,'Check, check, check.');
+  assert.equal(result.summary,'The speaker repeated “Check” 3 times.');
+  assert.equal(result.suggestedTitle,'Repeated “Check”');
+  assert.equal(result.title,'My edited title');
+  assert.ok(f.writes.some(processing=>processing.phase==='transcribing'));
+  assert.equal(f.calls.length,0);
+  assert.equal(f.tokenCount(),0);
+});
+
+test('silent saved audio finishes without invoking a transcription model or inventing notes',async t=>{
+  let localCalls=0;
+  const f=await fixture(t,{silent:true,localTranscribe:async()=>{
+    localCalls++;
+    return {text:'An invented sentence.',chunks:[],language:'en',engine:'Whisper large-v3-turbo q8'};
+  }});
+  f.set({phase:'pending',title:'Silent window',createdAt:'2026-11-10T09:00:00Z',meeting:{manual:true},transcriptionMode:'local'});
+  const result=await f.processor.process({ownerUserID,id});
+  assert.equal(result.phase,'completed');
+  assert.equal(result.noSpeech,true);
+  assert.deepEqual(result.segments,[]);
+  assert.equal(result.summary,null);
+  assert.equal(result.suggestedTitle,null);
+  assert.equal(localCalls,0);
+  assert.equal(f.calls.length,0);
 });
 
 test('manual cloud transcription checks the team account before sending audio',async t=>{

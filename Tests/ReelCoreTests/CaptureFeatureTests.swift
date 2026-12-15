@@ -209,6 +209,21 @@ final class CaptureFeatureTests: XCTestCase {
         XCTAssertTrue(a.chapters.isEmpty)   // too short for chapters
     }
 
+    func testShortNoteUsesOnlySpokenWordsAndHandlesRepeatedSpeech() {
+        let repeated = transcript([(0, 0.6, "Check,"), (0.7, 1.8, "check, CHECK.")])
+        let note = FallbackSummarizer.summarize(repeated, duration: 1.8)
+        XCTAssertEqual(note.title, "Check")
+        XCTAssertEqual(note.summary, "“Check” repeated 3 times.")
+        XCTAssertTrue(note.chapters.isEmpty)
+        for text in ["OK", "Yes", "No", "Call Jo tomorrow.", "你好"] {
+            let result = FallbackSummarizer.summarize(transcript([(0, 1, text)]), duration: 1)
+            XCTAssertNotNil(result.title)
+            XCTAssertTrue(result.summary?.contains("“\(text)”") == true)
+        }
+        XCTAssertNil(FallbackSummarizer.shortNote(transcript([(0, 1, " ... ")])))
+        XCTAssertNil(FallbackSummarizer.shortNote(transcript([(0, 3, String(repeating: "go ", count: 13))])))
+    }
+
     func testFallbackChaptersForLongRecordings() {
         var segs: [(Double, Double, String)] = []
         var t = 0.0

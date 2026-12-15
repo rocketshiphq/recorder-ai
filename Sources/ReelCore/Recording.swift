@@ -186,6 +186,14 @@ public struct Recording: Codable, Equatable, Identifiable, Sendable {
         return (upload == .uploaded || (confirmedReadyMetadata && upload == .uploading)) && (playback.hls || playback.mp4)
     }
 
+    public func canResumeLocalMeetingProcessing(owner: String?) -> Bool {
+        guard usesOnDeviceMeetingTranscription, meeting?.resumeTake == nil,
+              captureState == .complete || captureState == .recovered,
+              MeetingWorkspaceHistory.canView(self, ownerUserID: owner) else { return false }
+        return transcriptStatus == .pending ||
+            (transcriptStatus == .ready && (summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
     public func canResumeMeetingProcessing(owner: String, now: Date = Date()) -> Bool {
         guard let meeting, meeting.ownerUserID == owner, meeting.mayAutomaticallyProcess else { return false }
         return (captureState == .complete || captureState == .recovered) && (meeting.deliveryRetryAt ?? .distantPast) <= now

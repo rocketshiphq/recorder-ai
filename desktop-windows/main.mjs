@@ -295,8 +295,7 @@ async function run({triggerOnly=false,triggerToken=null}={}) {
     defaultRenderEndpoint: bridge?.defaultRenderEndpoint,
     samplePrimaryClick: bridge?.samplePrimaryClick,
     openDrawingOverlay: bridge ? options=>createDrawingOverlay({BrowserWindow,origin,getDrawingTarget:bridge.getDrawingTarget},options) : null,
-    onCompleted:({ownerUserID,recording})=>{ const processing=store.getProcessing({ownerUserID,id:recording.id});
-      if (!shutdown && auth?.getProfile()?.userID===ownerUserID && processing?.meeting?.manual!==true && processing?.phase==='pending') void processor.process({ownerUserID,id:recording.id}).catch(()=>{}); },
+    onCompleted: result => { if (!shutdown) service?.recordingSaved(result); },
     onFailure:(_error,{ownerUserID,manual})=>{void service?.action(manual?'stopWindowRecording':'stopRecording',
       {expectedOwnerUserID:ownerUserID,stopReason:'capture_failed'}).catch(()=>{});},
     onSourceEnded:({ownerUserID,manual})=>service?.action(manual?'stopWindowRecording':'stopRecording',

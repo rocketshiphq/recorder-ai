@@ -74,6 +74,22 @@ function verifySeekableFile(bytes) {
   }
 }
 
+test('finished window captures persist automatic local processing only for an opted-in owner', async t => {
+  const { store } = await fixture(t);
+  const settings = { ownerUserID: 'local-owner', expectedOwnerUserID: 'local-owner', autoJoin: false,
+    participantConsent: false, systemAudioConsent: false, meetingReminders: false,
+    localTranscription: true, selection: { useAll: true, ids: [] } };
+  await store.saveSettings(settings);
+  const local = await (await recorded(store, 'local-owner', { manual: true })).finish({ durationSeconds: 9 });
+  const unset = await (await recorded(store, 'other-owner', { manual: true })).finish({ durationSeconds: 9 });
+  assert.equal(local.processing.transcriptionMode, 'local');
+  assert.equal(store.getProcessing({ ownerUserID: 'local-owner', id: local.id }).phase, 'pending');
+  assert.equal(unset.processing.transcriptionMode, undefined);
+  await store.saveSettings({ ...settings, localTranscription: false });
+  const optedOut = await (await recorded(store, 'local-owner', { manual: true })).finish({ durationSeconds: 9 });
+  assert.equal(optedOut.processing.transcriptionMode, undefined);
+});
+
 test('streams exact fragments to an owner-generated path and persists metadata without exposing paths', async t => {
   const { root, store } = await fixture(t);
   const writer = await recorded(store, '../../owner');

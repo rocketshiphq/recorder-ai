@@ -196,6 +196,22 @@ final class Publisher {
             defer { self.transcriptions[id] = nil }
             guard var r = self.model.recording(id: id) else { return }
             if r.usesOnDeviceMeetingTranscription, !MeetingWorkspaceHistory.canView(r, ownerUserID: self.model.account?.userID) { return }
+            if r.usesOnDeviceMeetingTranscription, r.transcriptStatus == .ready {
+                // The app may have exited after saving the transcript but before saving notes.
+                // Never re-run speech recognition or delivery to fill just the missing summary.
+                guard r.canResumeLocalMeetingProcessing(owner: self.model.account?.userID),
+                      let data = try? Data(contentsOf: self.library.transcriptJSONURL(for: r)),
+                      let saved = try? ReelJSON.decoder.decode(Transcript.self, from: data),
+                      saved.id == r.shareID, !saved.segments.isEmpty else { return }
+                await self.summarize(id: id, transcript: saved)
+                return
+            }
+            if r.isMeeting, !r.usesOnDeviceMeetingTranscription, r.meeting?.ownerUserID == nil {
+                // A signed-out, audio-only save has no cloud owner or transcription opt-in.
+                r.transcriptStatus = .none
+                self.model.update(r)
+                return
+            }
             let meetingOwner = r.meeting?.ownerUserID
             let accountGeneration = self.model.accountGeneration
             var transcript: Transcript?
@@ -259,12 +275,11 @@ final class Publisher {
     }
 
     /// Only new recordings or an explicit delivery action enter the automatic queue.
-    func resumeMeetingProcessing() {
+    func resumeMeetingProcessing(includeSavedTranscripts: Bool = true) {
         guard ProductOwnership.ownsMeetings else { return }
-        for r in model.recordings where r.usesOnDeviceMeetingTranscription && r.transcriptStatus == .pending
-            && (r.captureState == .complete || r.captureState == .recovered)
-            && MeetingWorkspaceHistory.canView(r, ownerUserID: model.account?.userID) {
-            transcribe(r)
+        for r in model.recordings where (includeSavedTranscripts || r.transcriptStatus == .pending)
+            && r.canResumeLocalMeetingProcessing(owner: model.account?.userID) {
+            _ = transcribe(r)
         }
         guard let owner = model.account?.userID else { return }
         for r in model.recordings where r.meeting?.attendeeCopy != nil {

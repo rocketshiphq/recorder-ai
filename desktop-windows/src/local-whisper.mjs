@@ -152,8 +152,8 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
     if(currentWindow(event))diagnostic('preload_ready');
   });
   function createWindow(){
-    if(window&&!window.isDestroyed())return Promise.resolve(window);
     if(loading)return loading;
+    if(window&&!window.isDestroyed())return Promise.resolve(window);
     const createdWindow=new BrowserWindow({width:520,height:300,minWidth:420,minHeight:260,show:false,title:'Local on-device AI',
       webPreferences:{preload:fileURLToPath(new URL('../local-ai/preload.cjs',import.meta.url)),sandbox:true,contextIsolation:true,nodeIntegration:false,
         partition:'persist:reel-local-ai',backgroundThrottling:false}});
@@ -172,7 +172,26 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
     });
     contents.on('preload-error',()=>diagnostic('preload_error'));
     contents.on('console-message',details=>{if(details?.level==='error')diagnostic('renderer_console_error');});
-    contents.on('render-process-gone',()=>diagnostic('renderer_process_gone'));
+    contents.on('render-process-gone',()=>{
+      if (window !== createdWindow) return;
+      diagnostic('renderer_process_gone');
+      const message = 'The on-device AI process stopped. Retry transcription or summarization.';
+      rejectRendererStartup(contents, 'renderer_gone_before_ready', message);
+      window = null;
+      if (!createdWindow.isDestroyed()) createdWindow.destroy();
+      if (active?.view === createdWindow) {
+        const job = active;
+        active = null;
+        job.signal?.removeEventListener('abort', job.abort);
+        job.reject(Error(message));
+      }
+      for (const [requestID, probe] of pendingProbes) {
+        if (probe.view !== createdWindow) continue;
+        pendingProbes.delete(requestID);
+        clearTimeout(probe.timer);
+        probe.reject(Error(message));
+      }
+    });
     const session=contents.session,allowedHubRedirects=new Set();
     session.setPermissionRequestHandler((_contents,_permission,callback)=>callback(false));
     session.setPermissionCheckHandler(()=>false);
@@ -229,11 +248,11 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
       rejectRendererStartup(contents,'renderer_startup_timeout','Local inference renderer did not become ready.');
     },15_000)};
     diagnostic('renderer_load_started');
-    loading=contents.loadURL(pageURL).then(async()=>{
-      diagnostic('renderer_document_loaded');
-      await startupReady;
+    const documentLoaded = contents.loadURL(pageURL).then(() => diagnostic('renderer_document_loaded'));
+    loading = Promise.all([documentLoaded, startupReady]).then(() => {
+      check(window === createdWindow && !createdWindow.isDestroyed(), 'The on-device AI window closed during startup.');
       diagnostic('renderer_ready');
-      return window;
+      return createdWindow;
     }).catch(cause=>{
       if(rendererStartup?.contents===contents){clearTimeout(rendererStartup.timer);rendererStartup=null;}
       const safeFailure=safeLoadFailure(cause);
@@ -243,7 +262,7 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
     }).finally(()=>{loading=null;});
     return loading;
   }
-  async function runLocalTask(type,{ownerUserID,id,samples,language='en',text,signal}={}){
+  async function runLocalTask(type,{ownerUserID,id,samples,language='en',text,signal,background=false}={}){
     check(!disposed&&ownerUserID===ownerID()&&ID.test(id??''),'The meeting owner changed.');
     if(type==='transcribe')check(samples instanceof Float32Array&&samples.length>0&&samples.length<=180*16_000,'Meeting audio has an invalid local inference format.');
     else check(type==='summarize'&&typeof text==='string'&&text.trim().length>0&&text.length<=200_000,'Local summary input is invalid.');
@@ -252,15 +271,26 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
     diagnostic(window&&!window.isDestroyed()?'window_reused':'window_create_requested');
     const view=await createWindow();
     check(ownerUserID===ownerID()&&!disposed,'The meeting owner changed.');
-    view.show();view.focus();
+    check(view === window && !view.isDestroyed(), 'The on-device AI window closed. Retry processing.');
+    check(!active, 'Local AI task is already running.');
+    if(signal?.aborted)throw Object.assign(Error('Local AI task was cancelled.'),{name:'AbortError'});
+    if (!background) { view.show(); view.focus(); }
     return new Promise((resolve,reject)=>{
       const requestID=randomUUID();
       const abort=()=>cancelActive();
       const hide=()=>{if(!view.isDestroyed())view.hide();};
-      active={requestID,ownerUserID,id,type,signal,abort,resolve:result=>{hide();resolve(result);},reject:error=>{hide();reject(error);}};
+      const job=active={requestID,ownerUserID,id,type,signal,abort,view,resolve:result=>{hide();resolve(result);},reject:error=>{hide();reject(error);}};
       signal?.addEventListener('abort',abort,{once:true});
-      view.webContents.send('reel-local-ai:task',{type,requestID,...(type==='transcribe'?{samples,language}:{text})});
-      diagnostic('task_sent');
+      try {
+        view.webContents.send('reel-local-ai:task',{type,requestID,...(type==='transcribe'?{samples,language}:{text})});
+        diagnostic('task_sent');
+      } catch (error) {
+        if (active === job) {
+          active = null;
+          signal?.removeEventListener('abort', abort);
+          job.reject(error);
+        }
+      }
     });
   }
   const transcribe=options=>runLocalTask('transcribe',options);
@@ -270,7 +300,7 @@ export function createLocalWhisper({BrowserWindow,ipcMain,origin,ownerID,allowRe
     const view=await createWindow(),requestID=randomUUID();
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{pendingProbes.delete(requestID);diagnostic('renderer_probe_timeout');reject(Error('Local renderer handoff probe timed out.'));},5_000);
-      pendingProbes.set(requestID,{resolve,reject,timer});
+      pendingProbes.set(requestID,{resolve,reject,timer,view});
       diagnostic('renderer_probe_sent');
       view.webContents.send('reel-local-ai:task',{type:'probe',requestID});
     });

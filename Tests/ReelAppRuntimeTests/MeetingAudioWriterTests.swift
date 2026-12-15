@@ -1,9 +1,35 @@
 import AVFoundation
-import ReelCore
+@testable import ReelCore
 import XCTest
 @testable import ReelAppRuntime
 
 final class MeetingAudioWriterTests: XCTestCase {
+    func testSaveConfirmationRequiresDurableAudioAndDistinguishesAnInterruption() {
+        var r = Recording(title: "Private title", createdAt: Date(), durationSeconds: 2.4, width: 0, height: 0,
+                          mode: .window, folderName: "note", meeting: MeetingDetails())
+        XCTAssertEqual(RecorderController.meetingSaveNotice(r, reason: .userStopped),
+                       "Recording saved · 0:02\nNice work getting that down.")
+        XCTAssertEqual(RecorderController.meetingSaveNotice(r, reason: .sourceLost),
+                       "Recording source lost\nSaved 0:02 of audio.")
+        r.captureState = .finalizing
+        XCTAssertNil(RecorderController.meetingSaveNotice(r, reason: .userStopped))
+        r.captureState = .complete
+        r.discardRequested = true
+        XCTAssertNil(RecorderController.meetingSaveNotice(r, reason: .userStopped))
+        r.discardRequested = nil
+        r.durationSeconds = 0
+        XCTAssertNil(RecorderController.meetingSaveNotice(r, reason: .userStopped))
+    }
+
+    func testShortNoteSummaryUsesRecognizedSpeechWithoutWaitingForAModel() async {
+        let t = Transcript(id: nil, title: "Untitled", language: "en", engine: "test", createdAt: Date(),
+                           durationSeconds: 2, segments: [.init(start: 0, end: 2, text: "Check, check, check.")])
+        let note = await SummaryService.summarize(transcript: t, duration: 2)
+        XCTAssertEqual(note.title, "Check")
+        XCTAssertEqual(note.summary, "“Check” repeated 3 times.")
+        XCTAssertEqual(note.engine, "fallback")
+    }
+
     func testMeetingFragmentsAndFinalMediaHaveAnAudioTrackOnly() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

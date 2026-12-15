@@ -5,6 +5,20 @@ import XCTest
 @testable import ReelAppRuntime
 
 final class AttendedMeetingMonitorTests: XCTestCase {
+    func testOnlyTransientBrowserReadFailuresCanTriggerARecheck() {
+        XCTAssertEqual(RecorderController.callAction(.unavailable, recording: true, rechecking: false), .pauseAndRecheck)
+        XCTAssertEqual(RecorderController.callAction(.samePage, recording: false, rechecking: true), .keepState)
+        XCTAssertEqual(RecorderController.callAction(.active, recording: false, rechecking: true), .verifyResume)
+        for observation in [ActiveMeetingDetector.Observation.tabChanged, .ended, .activityUnknown] {
+            XCTAssertEqual(RecorderController.callAction(observation, recording: true, rechecking: false), .requireManualResume)
+            XCTAssertEqual(RecorderController.callAction(observation, recording: false, rechecking: true), .requireManualResume)
+        }
+        // A manual pause remains paused through any number of later browser observations.
+        for observation in [ActiveMeetingDetector.Observation.unavailable, .samePage, .active, .tabChanged] {
+            XCTAssertEqual(RecorderController.callAction(observation, recording: false, rechecking: false), .keepState)
+        }
+    }
+
     @MainActor
     func testPartialScanKeepsConfirmedCallForManualSelectionOnly() throws {
         let call = try MonitorFixture().call()

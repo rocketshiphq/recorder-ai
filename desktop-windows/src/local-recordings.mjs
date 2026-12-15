@@ -12,7 +12,8 @@ const defaults = ownerUserID => ({ ownerUserID, autoJoin: false, participantCons
   systemAudioConsent: false, meetingReminders: false, localTranscription: false, selection: { useAll: true, ids: [] } });
 function localSummaryMetadata(recording) {
   const processing=recording.processing;
-  if(processing?.localOnly!==true||!['extractive-local','flan-t5-small-local','t5-cnn-25k-local'].includes(processing.summaryEngine))return null;
+  if (!(processing?.localOnly === true || processing?.meeting?.manual === true)
+    || !['extractive-local','flan-t5-small-local','t5-cnn-25k-local'].includes(processing.summaryEngine)) return null;
   const plainText=(value,max)=>typeof value==='string'?Array.from(value.replace(/\s+/gu,' ').trim()).slice(0,max).join(''):null;
   const titleSuggestion=plainText(processing.suggestedTitle,90);
   const summary=plainText(processing.summary,700);
@@ -476,7 +477,13 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
           const recording = { id, title, createdAt, durationSeconds, width: videoTrack.width, height: videoTrack.height,
             ...(attendeeCopy ? { attendeeCopies: [{...attendeeCopy, id}] } : {}),
             ...(meeting ? { processing: { title, createdAt, meeting, phase: audioFailure ? 'failed' : 'pending', ...(audioFailure ? { error: 'Meeting audio could not be saved.' } : {}), audioFrames } } : {}) };
-          await mutate(value, state => { state.recordings.push(recording); return state; });
+          await mutate(value, state => {
+            if (meeting?.manual === true && !audioFailure && state.settings?.localTranscription === true) {
+              recording.processing.transcriptionMode = 'local';
+            }
+            state.recordings.push(recording);
+            return state;
+          });
           return { ...recording, path: finalPath, playable: true };
         } catch (error) {
           failure ??= error; await close().catch(() => {});

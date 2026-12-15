@@ -10,6 +10,7 @@ let currentOwner = null;
 let pendingSignIn = null;
 let pendingJoin = false;
 let pendingManualTranscription = null;
+let pendingLocalTranscriptionPreference = null;
 let microphoneMeetingId = null;
 let pendingReminderMeetingID = null;
 let pendingLocalCaptureOpen;
@@ -17,6 +18,7 @@ let pendingContinuationEventID=null;
 let pendingResumeEventID=null;
 let pendingContinuationMicrophone=false;
 let actionError = null;
+let dismissedSaveID = null;
 let transcriptOpening = false;
 const dismissedRecovery = new Set();
 const recoveryText = {
@@ -132,8 +134,8 @@ function consentControls(settings, dashboard) {
     row.append(box,text);wrap.append(row);
   }
   const local=node('label','setting');const localBox=node('input');localBox.type='checkbox';localBox.dataset.setting='localTranscription';localBox.checked=settings.localTranscription;
-  const localText=node('span');localText.append(node('strong','','Transcribe meetings locally with Whisper'));
-    localText.append(node('small','','Keep the recording and notes on this computer. First use downloads about 1.1 GB. After that, the cached model works offline. Notetaker AI creates deterministic extractive notes from the transcript and preserves the meeting title. Notetaker AI never falls back to cloud transcription.'));
+  const localText=node('span');localText.append(node('strong','','Transcribe recordings locally with Whisper'));
+  localText.append(node('small','','Automatically transcribe new meetings and window recordings on this computer. Short notes are pulled from the transcript and the recording title is preserved. First use downloads about 1.1 GB. The cached model works offline. Notetaker AI never falls back to cloud transcription.'));
   local.append(localBox,localText);wrap.append(local);
   if (dashboard) {
     const divider=node('div','divider'); wrap.append(divider);
@@ -196,7 +198,8 @@ function renderManualWindowCapture(signedIn) {
   byId('manualWindowTitle').textContent=resuming?'Resume this local meeting note':continuation?'Continue recording locally':'Record a window';
   byId('manualWindowDisclosure').textContent=resuming||continuation
     ? 'Choose the meeting window that is already joined on this PC. Reel records only the window you select and its computer sound. It will not open or join a meeting, add a participant, or send another admission request. The app cannot identify a meeting from a window title, so review the preview before recording.'
-    : 'Choose an open app window. Notetaker AI saves its video and computer audio on this device; it does not create or upload meeting notes.';
+    : 'Choose an open app window. Its video and computer audio are saved on this device.'
+      + (snapshot?.settings?.localTranscription === true ? ' Transcription and a short summary run on this device after saving.' : ' You can choose transcription after saving.');
   byId('captureWindowConsentText').textContent=resuming||continuation
     ? 'Participants agreed to local recording, and I selected the window showing the meeting already joined on this PC.'
     : 'I have permission to record content shown in this window.';
@@ -210,6 +213,11 @@ function renderManualWindowCapture(signedIn) {
   if(signedIn && selected?.preview) { preview.src=selected.preview; preview.classList.remove('hidden'); }
   else { preview.src=''; preview.classList.add('hidden'); }
   const busy=['starting','capturing','paused','saving'].includes(capture.phase);
+  const preferenceVisible = signedIn && !calendarReady();
+  const preference = byId('captureLocalTranscription');
+  byId('captureLocalTranscriptionSetting').classList.toggle('hidden', !preferenceVisible);
+  preference.checked = pendingLocalTranscriptionPreference?.enabled ?? (snapshot?.settings?.localTranscription === true);
+  preference.disabled = !preferenceVisible || busy || Boolean(pendingLocalTranscriptionPreference);
   byId('refreshCaptureWindows').disabled=!signedIn || busy;
   select.disabled=!signedIn || busy || !choices.length;
   byId('captureWindowMicrophone').disabled=!signedIn || busy;
@@ -222,7 +230,7 @@ function renderManualWindowCapture(signedIn) {
   byId('resumeWindowRecording').classList.toggle('hidden',capture.phase!=='paused');
   byId('captureWindowConsent').disabled=!signedIn || busy;
   byId('startWindowRecording').classList.toggle('hidden',['capturing','paused','saving'].includes(capture.phase));
-  byId('startWindowRecording').disabled=!signedIn || busy || !select.value || !byId('captureWindowConsent').checked;
+  byId('startWindowRecording').disabled=!signedIn || busy || Boolean(pendingLocalTranscriptionPreference) || !select.value || !byId('captureWindowConsent').checked;
   byId('startWindowRecording').textContent=resuming?'Add a take to this note':continuation?'Continue on this PC':'Start recording';
   byId('restartWindowRecording').classList.toggle('hidden',capture.canRestart !== true);
   byId('stopWindowRecording').classList.toggle('hidden',!['starting','capturing','paused','saving'].includes(capture.phase));
@@ -395,10 +403,10 @@ function renderRecordings() {
         ? `Exports only Take ${takeNumber} as “${recording.title || 'Recording'} - Take ${takeNumber}”. The original note stays unchanged.`
         : 'Exports a separate MP4. The original stays unchanged.'),startLabel,endLabel,trim); left.append(trimControls);
     }
-    if(recording.manualRecording && recording.processing?.transcriptReady !== true) {
+    if(recording.manualRecording && (recording.processing?.phase === 'failed'
+      || (recording.processing?.phase === 'pending' && !recording.processing.transcriptionMode))) {
       const transcribe=node('button','',recording.processing?.phase==='failed'?'Retry transcription':'Transcribe recording…');
       transcribe.type='button'; transcribe.dataset.action='transcribeManualRecording'; transcribe.dataset.recordingId=recording.id; left.append(transcribe);
-      left.append(node('div','recording-meta','Transcription starts only when you choose it. Notetaker AI will not create or deliver meeting notes.'));
     }
     for (const copy of recording.attendeeCopies ?? []) {
       const labels = {
@@ -428,14 +436,17 @@ function renderRecordings() {
         }
       }
       const labels=recording.manualRecording
-        ? {pending:'Saved on this computer. Transcribe when ready.',transcribing:recording.processing.transcriptionMode==='local'?'Transcribing locally':'Transcribing',completed:recording.processing.noSpeech?'No speech detected':'Transcript saved. No recap or email was created.',failed:'Transcription failed'}
+        ? {pending:recording.processing.transcriptionMode==='local'?'Queued for local transcription':'Saved on this computer. Transcribe when ready.',
+          transcribing:recording.processing.transcriptionMode==='local'?'Transcribing locally…':'Transcribing…',
+          completed:recording.processing.localSummary?.summary?'Transcript and summary saved':'Transcript saved',failed:'Transcription failed'}
         : {pending:'Waiting to process',transcribing:recording.processing.transcriptionMode==='local'?'Transcribing locally':'Transcribing',summarizing:'Creating notes',delivering:'Delivering notes',completed:recording.processing.localOnly?(recording.processing.localSummary?'Transcript and local extractive notes saved on this computer. No cloud summary or delivery.':'Transcript saved on this computer. No cloud summary or delivery.'):'Notes delivered',failed:'Processing failed'};
       left.append(node('div','recording-meta', recording.processing.noSpeech ? 'No speech detected' : (labels[recording.processing.phase] ?? 'Processing')));
-      const localSummary=recording.processing.localOnly?recording.processing.localSummary:null;
+      const localSummary=recording.processing.localSummary;
       if(localSummary) {
         const details=node('details','local-extractive-summary');
-        details.append(node('summary','',localSummary.source==='on-device-ai'?'On-device AI summary':'Local extractive notes (not AI-generated)'));
-        if(localSummary.suggestedTitle) details.append(node('div','recording-meta',`Suggested title (not applied): ${localSummary.suggestedTitle}`));
+        if (recording.manualRecording) details.open = true;
+        details.append(node('summary','',localSummary.source==='on-device-ai'?'On-device AI summary':'Summary'));
+        if(localSummary.suggestedTitle) details.append(node('div','recording-meta',`Suggested title · ${localSummary.suggestedTitle}`));
         if(localSummary.summary) details.append(node('p','recording-summary',localSummary.summary));
         if(localSummary.chapters?.length) {
           const chapterList=node('ol','recording-chapters');
@@ -522,6 +533,14 @@ function render() {
   const signedIn = snapshot?.configured !== false && Boolean(snapshot?.profile?.userID);
   const dashboard = signedIn && calendarReady() && consented;
   const phase = snapshot?.status?.phase;
+  const savedID = signedIn && snapshot?.savedRecordingID;
+  const showSaved = Boolean(savedID && savedID !== dismissedSaveID);
+  byId('recordingSaved').classList.toggle('hidden', !showSaved);
+  const savedTitle = byId('recordingSavedTitle'), savedMessage = byId('recordingSavedMessage');
+  const title = showSaved ? 'Recording saved' : '';
+  const message = showSaved ? 'Nice work getting that down.' : '';
+  if (savedTitle.textContent !== title) savedTitle.textContent = title;
+  if (savedMessage.textContent !== message) savedMessage.textContent = message;
   byId('manualMeeting').classList.toggle('hidden', !signedIn);
   byId('joinMeetingLink').disabled = joinBusy();
   byId('manualMeetingStatus').classList.toggle('hidden', !signedIn || dashboard || !phase || phase === 'idle');
@@ -553,12 +572,17 @@ function applySnapshot(next, expectedGeneration = null) {
     if (transcriptDialog.open) transcriptDialog.close();
     clearTimeout(saveTimer); saveTimer=null; saving=false; localSettings=null; renderGeneration++;
     pendingSignIn=null;
+    pendingLocalTranscriptionPreference=null;
     pendingJoin=false;
     microphoneMeetingId=null;
     pendingReminderMeetingID=null;
     clearMeetingLink();
     actionError=null;
     currentOwner=owner;
+  }
+  if (next.savedRecordingID && next.savedRecordingID === snapshot?.savedRecordingID
+      && [next.manualCapture?.phase, next.status?.phase].some(phase => ['starting','capturing'].includes(phase))) {
+    dismissedSaveID = next.savedRecordingID;
   }
   snapshot=next;
   if(['starting','capturing','paused','saving','completed'].includes(next.manualCapture?.phase)) {
@@ -678,6 +702,11 @@ document.addEventListener('click', event=>{
   }
   if(action==='playRecording'||action==='revealRecording'||action==='copyTranscript') { perform(action,{id:target.dataset.recordingId,
     ...(action==='playRecording'&&target.dataset.takeId?{takeID:target.dataset.takeId}:{}),expectedOwnerUserID:snapshot?.profile?.userID}); return; }
+  if (action === 'dismissRecordingSaved') {
+    dismissedSaveID = snapshot?.savedRecordingID;
+    render();
+    return;
+  }
   if(action==='transcribeManualRecording') {
     const recording=(snapshot.recordings??[]).find(item=>item.id===target.dataset.recordingId);
     if(!recording?.manualRecording) return;
@@ -820,6 +849,18 @@ async function startMeeting(action, payload) {
   }
 }
 document.addEventListener('change', event => {
+  if (event.target.id === 'captureLocalTranscription') {
+    const ownerUserID = snapshot?.profile?.userID;
+    if (!ownerUserID || calendarReady() || event.target.disabled || pendingLocalTranscriptionPreference) return;
+    const request = pendingLocalTranscriptionPreference = { enabled: event.target.checked };
+    render();
+    void perform('setLocalTranscription', { expectedOwnerUserID: ownerUserID, enabled: request.enabled }).finally(() => {
+      if (pendingLocalTranscriptionPreference !== request) return;
+      pendingLocalTranscriptionPreference = null;
+      render();
+    });
+    return;
+  }
   if (event.target.id==='captureWindowSelect' || event.target.id==='captureWindowConsent')
     renderManualWindowCapture(Boolean(snapshot?.profile?.userID));
   if (event.target.matches('[data-microphone-meeting-id]')) {

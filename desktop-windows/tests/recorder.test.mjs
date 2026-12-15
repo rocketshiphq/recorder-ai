@@ -12,7 +12,7 @@ const args = signal => ({ hwnd: '123', pid: 42, ownerUserID: 'owner', meeting: {
   systemAudio: true, microphone: false, signal });
 
 function fixture(options = {}) {
-  const windows = [], handlers = new Map(), calls = [], failures = [], sourceEnds = [];
+  const windows = [], handlers = new Map(), calls = [], failures = [], sourceEnds = [], completions = [];
   class BrowserWindow extends EventEmitter {
     constructor(settings) {
       super(); this.settings = settings; this.destroyed = false;
@@ -41,6 +41,7 @@ function fixture(options = {}) {
     origin: 'http://127.0.0.1:45123', defaultRenderEndpoint: options.defaultRenderEndpoint, samplePrimaryClick: options.samplePrimaryClick,
     openDrawingOverlay: options.openDrawingOverlay,
     onFailure: error => failures.push(error),
+    onCompleted: result => completions.push(result),
     onSourceEnded: () => { sourceEnds.push('ended'); return options.onSourceEnded?.(); } });
   const controller = new AbortController();
   const requestArgs = options.requestArgs ? options.requestArgs(controller.signal)
@@ -56,9 +57,25 @@ function fixture(options = {}) {
   const ready = () => status({ type: 'ready', info: { video: 'avc1.640028', audio: 'mp4a.40.2' } });
   const init = () => packet({ kind: 'init', bytes: new Uint8Array([1]) });
   const fragment = index => packet({ kind: 'fragment', index, duration: 4, bytes: new Uint8Array([2]) });
-  return { recorder, windows, calls, failures, sourceEnds, writer, start, controller, invoke, status, packet, ready, init, fragment };
+  return { recorder, windows, calls, failures, sourceEnds, completions, writer, start, controller, invoke, status, packet, ready, init, fragment };
 }
 async function running(f) { await settle(); await f.ready(); await f.init(); await f.fragment(1); return f.start; }
+
+test('the hidden recorder continues taking packets when the app loses focus or is minimized', async () => {
+  const f = fixture(), handle = await running(f), captureWindow = f.windows[0];
+  assert.equal(captureWindow.settings.show, false);
+  assert.equal(captureWindow.settings.webPreferences.backgroundThrottling, false);
+  captureWindow.emit('blur');
+  captureWindow.emit('minimize');
+  await f.fragment(2);
+  assert.deepEqual(f.failures, []);
+  assert.deepEqual(f.completions, []);
+  const stop = f.recorder.stop(handle);
+  await f.status({ type: 'done', duration: 8, segments: 2 });
+  assert.equal((await stop).playable, true);
+  assert.equal(f.completions.length, 1);
+  assert.equal(f.completions[0].ownerUserID, 'owner');
+});
 
 test('manual window captures save a pending transcript checkpoint without starting processing',async()=>{
   const f=fixture({sources:[{id:'window:123:0',name:'Chrome'}],requestArgs:signal=>({hwnd:'123',manual:true,title:'Chrome',sourceName:'Chrome',meeting:{manual:true},ownerUserID:'owner',

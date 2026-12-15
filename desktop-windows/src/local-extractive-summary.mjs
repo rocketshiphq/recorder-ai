@@ -14,7 +14,7 @@ const noSummary = () => ({ suggestedTitle: null, summary: null, chapters: [] });
 function cleanText(value, max) {
   if (typeof value !== 'string') return null;
   let text = value.replace(/\s+/gu, ' ').trim().replace(/^["“”'*#]+|["“”'*#]+$/gu, '').trim();
-  if ([...text].length < 3) return null;
+  if (!text) return null;
   const chars = [...text];
   if (chars.length > max) text = chars.slice(0, max - 1).join('').trimEnd() + '…';
   return text;
@@ -107,6 +107,18 @@ export function summarizeLocally(segments, duration) {
   const items = sentences(safeSegments);
   if (!items.length) return noSummary();
 
+  const shortPhrase = safeSegments.map(segment => segment.text).join(' ');
+  const shortTokens = shortPhrase.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? [];
+  if (!shortTokens.length) return noSummary();
+  if (shortTokens.length <= 12 && shortPhrase.length <= 100) {
+    const [first] = shortTokens;
+    if (shortTokens.length > 1 && shortTokens.every(word => word.toLowerCase() === first.toLowerCase())) {
+      return { suggestedTitle: `Repeated “${cleanText(first, 77)}”`,
+        summary: cleanText(`The speaker repeated “${first}” ${shortTokens.length} times.`, 420), chapters: [] };
+    }
+    return { suggestedTitle: cleanText(headline(shortPhrase, 9) ?? shortPhrase, 90), summary: cleanText(shortPhrase, 420), chapters: [] };
+  }
+
   const frequency = new Map();
   for (const item of items) {
     for (const word of words(item.text)) if (!STOPWORDS.has(word) && [...word].length > 2) {
@@ -130,7 +142,7 @@ export function summarizeLocally(segments, duration) {
     if ([...summary].length + [...sentence].length > 420) break;
     summary += (summary ? ' ' : '') + sentence;
   }
-  summary = [...summary].length < 10 ? null : cleanText(summary, 700);
+  summary = cleanText(summary, 700) || cleanText(shortPhrase, 420);
 
   const safeChapters = chapters(safeSegments, duration).sort((left, right) => left.start - right.start)
     .reduce((result, chapter) => {

@@ -2,6 +2,34 @@ import XCTest
 @testable import ReelCore
 
 final class MeetingTests: XCTestCase {
+    func testLocalNotesResumeOnlyUnfinishedWorkForTheRecordingOwner() {
+        var r = sample(meeting: MeetingDetails(ownerUserID: "owner"))
+        r.meeting?.deliveryStatus = .onDeviceOnly
+        r.transcriptStatus = .pending
+        XCTAssertTrue(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        r.transcriptStatus = .ready
+        XCTAssertTrue(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "another"))
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: nil))
+        r.summary = "An existing summary"
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        r.summary = nil
+        r.captureState = .finalizing
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        r.captureState = .recovered
+        XCTAssertTrue(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        r.discardRequested = true
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        r.discardRequested = nil
+        for status in [Recording.TranscriptStatus.none, .failed] {
+            r.transcriptStatus = status
+            XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "owner"))
+        }
+        r.transcriptStatus = .ready
+        r.meeting?.deliveryStatus = .pending
+        XCTAssertFalse(r.canResumeLocalMeetingProcessing(owner: "owner"))
+    }
+
     func testReviewHoldSurvivesPersistenceWithoutLosingTranscriptOrCachedEnvelope() throws {
         var recording = sample(meeting: MeetingDetails(ownerUserID: "owner"))
         recording.transcriptStatus = .ready

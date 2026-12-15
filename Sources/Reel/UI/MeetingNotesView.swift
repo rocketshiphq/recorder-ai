@@ -13,6 +13,9 @@ struct MeetingNotesView: View {
     private var transcript: String {
         guard let current else { return "Recording removed." }
         if current.usesOnDeviceMeetingTranscription { return LocalMeetingTranscript.text(for: current, in: model) }
+        if current.meeting?.ownerUserID == nil, current.transcriptStatus == .none {
+            return LocalMeetingTranscript.audioOnlyMessage
+        }
         return (try? String(contentsOf: model.library.transcriptTextURL(for: current), encoding: .utf8)) ?? "Transcript is not ready yet."
     }
 
@@ -44,7 +47,7 @@ struct MeetingNotesView: View {
                 if !receipt.pageID.isEmpty, let url = URL(string: receipt.url) { Link("Open Notion notes", destination: url) }
             } else if current?.meeting?.needsContentReview == true {
                 Text("Recording and transcript saved. No new notes were sent.").font(ReelTypography.caption)
-            } else if let current, current.meeting?.deliveryStatus == nil {
+            } else if let current, current.meeting?.deliveryStatus == nil || current.meeting?.ownerUserID == nil {
                 Text("This recording has no automatic notes delivery.").font(ReelTypography.caption)
             } else if current?.meeting?.deliveryStatus == .noSpeech {
                 Text("No speech was detected. The recording is saved. No notes were sent.").font(ReelTypography.caption)
@@ -60,9 +63,11 @@ struct MeetingNotesView: View {
                 Button("Show local files") { if let current { NSWorkspace.shared.open(model.library.folder(for: current)) } }
                 Spacer()
                 if let current, current.usesOnDeviceMeetingTranscription {
-                    if current.transcriptStatus == .failed {
+                    if current.transcriptStatus == .failed || current.transcriptStatus == .none {
                         Button("Retry transcription") { Publisher.shared.transcribeByUser(current) }
                     }
+                } else if current?.meeting?.ownerUserID == nil {
+                    if let current { Button("Play recording") { NSWorkspace.shared.open(model.library.videoURL(for: current)) } }
                 } else if current?.meeting?.needsContentReview == true {
                     Button("Reprocess recording") { if let current { Publisher.shared.transcribeByUser(current) } }
                         .disabled(model.account == nil || current?.transcriptStatus == .pending)
@@ -107,12 +112,15 @@ struct MeetingProcessingDisclosure: View {
     var manual = false
 
     var body: some View {
-        if ReelProduct.current == .notetaker, model.onDeviceMeetingTranscription {
+        if manual, ReelProduct.current == .notetaker, model.account == nil {
+            Toggle("Transcribe meetings on this Mac", isOn: $model.onDeviceMeetingTranscription)
+            Text(model.onDeviceMeetingTranscription
+                 ? "New recordings get a private transcript and summary on this Mac."
+                 : "Only audio will be saved.")
+        } else if ReelProduct.current == .notetaker, model.onDeviceMeetingTranscription {
             Text("Meeting audio, transcript and notes stay on this Mac. Notion notes and email recaps are off for these recordings.")
-        } else if ProductOwnership.localOnlyNotetaker {
-            Text("Only meeting audio is saved on this Mac. Turn on on-device transcription in Settings to get a transcript.")
-        } else if model.account == nil {
-            Text("Only meeting audio is saved on this Mac. Cloud transcription and notes require signing in.")
+        } else if ProductOwnership.localOnlyNotetaker || model.account == nil {
+            Text("Only audio will be saved. Turn on “Transcribe meetings on this Mac” in Settings for automatic transcripts and summaries.")
         } else if manual {
             Text("Meeting audio is sent to OpenAI for transcription and notes. Notes are saved in private Calls in Notion and the recap goes to your signed-in account.")
         } else {
@@ -123,6 +131,8 @@ struct MeetingProcessingDisclosure: View {
 
 @MainActor
 enum LocalMeetingTranscript {
+    static let audioOnlyMessage = "Audio saved on this Mac. Turn on “Transcribe meetings on this Mac” for automatic notes on future recordings."
+
     static func text(for recording: Recording, in model: AppModel) -> String {
         if recording.captureState == .recording || recording.captureState == .finalizing {
             return "Transcription starts after the recording is saved."

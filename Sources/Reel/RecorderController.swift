@@ -643,6 +643,21 @@ final class RecorderController {
         }
     }
 
+    enum CallAction { case keepState, pauseAndRecheck, requireManualResume, verifyResume }
+
+    /// Only a temporary failure to read the browser can recover automatically.
+    /// A user pause or a different tab must never be treated as a temporary failure.
+    nonisolated static func callAction(_ observation: ActiveMeetingDetector.Observation,
+                                       recording: Bool, rechecking: Bool) -> CallAction {
+        switch observation {
+        case .unavailable: return recording ? .pauseAndRecheck : .keepState
+        case .samePage: return .keepState
+        case .active: return !recording && rechecking ? .verifyResume : .keepState
+        case .tabChanged, .ended, .activityUnknown:
+            return recording || rechecking ? .requireManualResume : .keepState
+        }
+    }
+
     private func watchOpenMeeting(_ target: ActiveMeeting, recordingID: String) {
         openMeetingWatch?.cancel()
         openMeetingWatch = Task { [weak self] in
@@ -668,7 +683,31 @@ final class RecorderController {
                       self.model.phase == .recording || self.model.phase == .paused else { return }
                 if checkActivity { nextActivityCheck = .now.advanced(by: .seconds(2)) }
                 if observation == .samePage { continue }
-                if observation != .active { self.pauseForUnverifiedSource(recordingID: recordingID) }
+                switch Self.callAction(observation, recording: self.model.phase == .recording,
+                                       rechecking: self.model.recordingWindowFocus == .recheckingMeeting) {
+                case .keepState: break
+                case .pauseAndRecheck:
+                    self.pauseForUnverifiedSource(recordingID: recordingID, rechecking: true)
+                case .requireManualResume:
+                    self.pauseForUnverifiedSource(recordingID: recordingID)
+                case .verifyResume:
+                    let verified = await ActiveMeetingDetector.revalidate(target, requireActiveAtEnd: true)
+                    guard !Task.isCancelled, self.currentRecordingID == recordingID,
+                          self.model.phase == .paused, self.model.recordingWindowFocus == .recheckingMeeting else { return }
+                    guard verified, let capture = self.openMeetingCapture, let session = self.session,
+                          capture.accountGeneration == self.model.accountGeneration,
+                          capture.attendedAuthorization?() != false, ActiveMeetingDetector.accessibilityAvailable,
+                          capture.continuationClaim == nil || (capture.calendar?.end ?? .distantPast) > Date(),
+                          self.sourceInterruptedAt != nil, self.persistSourceGap(session) else {
+                        self.pauseForUnverifiedSource(recordingID: recordingID)
+                        continue
+                    }
+                    self.model.recordingWindowFocus = nil
+                    session.resume()
+                    self.model.phase = .recording
+                    Sound.play(.start)
+                    Toast.show("Original call verified. Recording resumed.")
+                }
                 let active: Bool? = observation == .active ? true : observation == .ended ? false : nil
                 if let reason = watchdog.stopReason(active: active, now: Date()) {
                     Toast.show(reason == .callEnded ? "The call ended. Saving your recording."
@@ -685,14 +724,17 @@ final class RecorderController {
         verifyCalendarCapture = verify
     }
 
-    func pauseForUnverifiedSource(recordingID: String) {
-        guard currentRecordingID == recordingID, model.phase == .recording else { return }
-        sourceInterruptedAt = Date()
-        session?.pause()
-        model.phase = .paused
-        model.recordingWindowFocus = .meetingTabChanged
-        Sound.play(.pause)
-        Toast.show("Recording paused. Return to the original call tab, then resume.", isError: true)
+    func pauseForUnverifiedSource(recordingID: String, rechecking: Bool = false) {
+        guard currentRecordingID == recordingID else { return }
+        if model.phase == .recording {
+            sourceInterruptedAt = Date()
+            session?.pause()
+            model.phase = .paused
+            Sound.play(.pause)
+        } else if model.phase != .paused || model.recordingWindowFocus != .recheckingMeeting { return }
+        model.recordingWindowFocus = rechecking ? .recheckingMeeting : .meetingTabChanged
+        Toast.show(rechecking ? "Audio paused. Checking the original call before resuming."
+                   : "Recording paused. Return to the original call tab, then resume.", isError: true)
     }
 
     private func withVerifiedOpenMeeting(_ target: ActiveMeeting, failure: String, action: @escaping () -> Void) {
@@ -859,6 +901,10 @@ final class RecorderController {
             return
         }
         captureLeases[recording.id] = nil
+        if !headless, model.accountGeneration == accountGeneration,
+           let notice = Self.meetingSaveNotice(saved, reason: meetingReason) {
+            Toast.show(notice, isError: meetingReason.isInterruption)
+        }
         if let continuationClaim { await continuationClaim.release(reason: meetingReason) }
         if let explicitlyRecordedCalendar {
             Task { await MeetingJoinCoordinator.shared.reportLocalCaptureEnd(explicitlyRecordedCalendar, owner: saved.meeting?.ownerUserID,
@@ -878,11 +924,19 @@ final class RecorderController {
                 if let published = model.recording(id: saved.id), published.hasReadyShareLink() { onPlayable(published) }
             }
             markStopShareFailed(saved.id)
-        } else {
+        } else if !saved.isMeeting {
             Notifier.post(title: "Recording saved", body: saved.title, url: nil)
         }
         await transcription.value
         finished?(model.recording(id: recording.id))
+    }
+
+    nonisolated static func meetingSaveNotice(_ saved: Recording, reason: MeetingStopReason) -> String? {
+        guard saved.isMeeting, saved.captureState == .complete, saved.discardRequested != true,
+              saved.durationSeconds.isFinite, saved.durationSeconds > 0 else { return nil }
+        let duration = Transcript.timestamp(saved.durationSeconds)
+        if reason.isInterruption { return "\(reason.label)\nSaved \(duration) of audio." }
+        return "Recording saved · \(duration)\nNice work getting that down."
     }
 
     /// Runs on the Stop action before the task that drains and finalizes media.

@@ -7,7 +7,7 @@ import os
 @MainActor
 enum WindowActivation {
     enum Result: Equatable {
-        case activated, accessibilityRequired, unavailable, cancelled, meetingTabChanged, meetingEnded
+        case activated, accessibilityRequired, unavailable, cancelled, recheckingMeeting, meetingTabChanged, meetingEnded
 
         var warning: String? {
             switch self {
@@ -15,6 +15,7 @@ enum WindowActivation {
             // cannot raise that window. Focus is helpful for interacting with the target,
             // but it is not a requirement for recording.
             case .unavailable: nil
+            case .recheckingMeeting: "Paused while verifying the original call"
             case .meetingTabChanged: "Return to the original call tab, then resume"
             case .meetingEnded: "The call ended. Saving the recording shortly"
             case .activated, .accessibilityRequired, .cancelled: nil

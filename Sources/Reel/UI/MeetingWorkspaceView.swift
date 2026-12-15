@@ -972,6 +972,8 @@ private struct LocalMeetingDetail: View {
                     Text(recording.transcriptStatus == .ready && !transcript.isEmpty
                          ? transcript : LocalMeetingTranscript.text(for: recording, in: model))
                         .font(ReelTypography.ui(15)).lineSpacing(5).textSelection(.enabled)
+                } else if model.account == nil, recording.meeting?.ownerUserID == nil, recording.transcriptStatus == .none {
+                    Text(LocalMeetingTranscript.audioOnlyMessage).foregroundStyle(ReelPanelPalette.muted)
                 } else if recording.meeting?.deliveryStatus == .noSpeech {
                     Text("No speech was detected. The recording is saved, but no notes were sent.").foregroundStyle(ReelPanelPalette.muted)
                 } else if transcriptSelected {
@@ -993,7 +995,7 @@ private struct LocalMeetingDetail: View {
                     if FileManager.default.fileExists(atPath: model.library.videoURL(for: recording).path) {
                         Button("Play recording") { NSWorkspace.shared.open(model.library.videoURL(for: recording)) }
                     }
-                    if recording.usesOnDeviceMeetingTranscription, recording.transcriptStatus == .failed {
+                    if recording.usesOnDeviceMeetingTranscription, recording.transcriptStatus == .failed || recording.transcriptStatus == .none {
                         Button("Retry transcription") { Publisher.shared.transcribeByUser(recording) }
                     }
                 } else if recording.meeting?.needsContentReview == true {

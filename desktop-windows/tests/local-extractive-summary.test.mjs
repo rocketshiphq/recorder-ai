@@ -33,10 +33,21 @@ test('long transcripts split extractive chapters at the nearest long pauses', ()
   assert.ok(result.chapters.every(chapter => chapter.start < time && chapter.title.length <= 60));
 });
 
-test('empty, too-short, or oversized input creates no summary', () => {
+test('empty, punctuation-only, or oversized input creates no summary', () => {
   assert.deepEqual(summarizeLocally([], 10), { suggestedTitle: null, summary: null, chapters: [] });
-  assert.equal(summarizeLocally([{ start: 0, end: 1, text: 'Hi.' }], 1).summary, null);
+  assert.equal(summarizeLocally([{ start: 0, end: 1, text: '…' }], 1).summary, null);
   assert.throws(() => summarizeLocally([], Infinity), /invalid/u);
   assert.deepEqual(summarizeLocally(Array(50_001).fill({ start: 0, end: 0, text: 'x' }), 1),
     { suggestedTitle: null, summary: null, chapters: [] });
+});
+
+test('short speech yields a grounded summary and a concise title for repetition', () => {
+  assert.deepEqual(summarizeLocally([{ start: 0, end: 1, text: 'Check, check, check.' }], 1), {
+    suggestedTitle: 'Repeated “Check”', summary: 'The speaker repeated “Check” 3 times.', chapters: []
+  });
+  for (const text of ['Hi.', 'A B C D.', 'OK']) {
+    const note = summarizeLocally([{ start: 0, end: 1, text }], 1);
+    assert.equal(note.summary, text);
+    assert.ok(note.suggestedTitle);
+  }
 });

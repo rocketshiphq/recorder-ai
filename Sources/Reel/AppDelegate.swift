@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             MeetingJoinCoordinator.shared.updateBackgroundMonitoring()
         }
         meetingDeliveryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-            MainActor.assumeIsolated { Publisher.shared.resumeMeetingProcessing() }
+            MainActor.assumeIsolated { Publisher.shared.resumeMeetingProcessing(includeSavedTranscripts: false) }
         }
         Updater.shared.start()
         // The global record shortcut belongs to Reel Recorder.

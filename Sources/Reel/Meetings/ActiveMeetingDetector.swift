@@ -144,17 +144,17 @@ enum ActiveMeetingDetector {
         return await revalidate(meeting)
     }
 
-    static func revalidate(_ meeting: ActiveMeeting) async -> Bool {
+    static func revalidate(_ meeting: ActiveMeeting, requireActiveAtEnd: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return false }
         let valid: Bool = await withCheckedContinuation { continuation in
             observationQueue.async {
-                continuation.resume(returning: confirmsCaptureSource(meeting))
+                continuation.resume(returning: confirmsCaptureSource(meeting, requireActiveAtEnd: requireActiveAtEnd))
             }
         }
         return !Task.isCancelled && valid
     }
 
-    private nonisolated static func confirmsCaptureSource(_ meeting: ActiveMeeting) -> Bool {
+    private nonisolated static func confirmsCaptureSource(_ meeting: ActiveMeeting, requireActiveAtEnd: Bool) -> Bool {
         let attended = meeting.attendedPage != nil
         let initial = observation(of: meeting, checkActivity: !attended)
         guard initial == (attended ? .samePage : .active) else { return false }
@@ -165,7 +165,8 @@ enum ActiveMeetingDetector {
             let matches = mappedWindows(pid: meeting.browserPID, deadline: deadline, verifyTitles: true)
             guard matches.contains(where: { $0.id == meeting.windowID && CFEqual($0.window, meeting.window) }) else { return false }
         }
-        return observation(of: meeting, checkActivity: attended) == (attended ? .active : .samePage)
+        let checkActivity = attended || requireActiveAtEnd
+        return observation(of: meeting, checkActivity: checkActivity) == (checkActivity ? .active : .samePage)
     }
 
     static func stillShowsCall(_ meeting: ActiveMeeting) async -> Bool {
@@ -340,7 +341,7 @@ enum ActiveMeetingDetector {
             let (node, depth) = queue[index]
             index += 1
             AXUIElementSetMessagingTimeout(node, 0.1)
-            guard let role = LocalMeetingJoin.attribute(node, kAXRoleAttribute) as? String else { return .activityUnknown }
+            guard let role = LocalMeetingJoin.attribute(node, kAXRoleAttribute) as? String else { return .unavailable }
             // Spoken words in Meet's live caption region cannot attest to the call's status.
             if attendedOnly, role == kAXGroupRole,
                LocalMeetingJoin.string(node, kAXSubroleAttribute) == "AXLandmarkRegion",
@@ -371,12 +372,15 @@ enum ActiveMeetingDetector {
                 }
             }
             if attendedOnly, attended.isBlocked { return .ended }
-            guard let children = LocalMeetingJoin.checkedChildren(node), attendedOnly || children.count <= 200,
+            guard let children = LocalMeetingJoin.checkedChildren(node) else { return .unavailable }
+            guard attendedOnly || children.count <= 200,
                   queue.count + children.count <= nodeLimit, depth < 25 || children.isEmpty else { return .activityUnknown }
             queue.append(contentsOf: children.map { ($0, depth + 1) })
         }
-        if attendedOnly, index == queue.count, Date() < deadline, attended.isJoined { return .active }
-        return index == queue.count && departure ? .ended : .activityUnknown
+        if index == queue.count, departure { return .ended }
+        guard index == queue.count, Date() < deadline else { return .unavailable }
+        if attendedOnly, attended.isJoined { return .active }
+        return .activityUnknown
     }
 
     private nonisolated static func displayTitle(page: AXUIElement, tab: AXUIElement, link: MeetingLink) -> String {

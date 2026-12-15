@@ -99,7 +99,26 @@ public enum FallbackSummarizer {
         return h.prefix(1).uppercased() + h.dropFirst()
     }
 
+    /// There is too little context to infer a topic for a short voice note.
+    /// Keep the words (including "yes" and "no") instead of stripping fillers.
+    public static func shortNote(_ transcript: Transcript) -> AISummary? {
+        guard transcript.text.prefix(101).count <= 100 else { return nil }
+        let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = text.split(whereSeparator: \.isWhitespace).map {
+            $0.trimmingCharacters(in: .punctuationCharacters)
+        }.filter { !$0.isEmpty }
+        guard let first = words.first, words.count <= 12 else { return nil }
+        let repeated = words.count > 1 && words.allSatisfy { $0.caseInsensitiveCompare(first) == .orderedSame }
+        let title = repeated ? first : text.trimmingCharacters(in: .punctuationCharacters)
+        let quote = "“\(text)”"
+        let recap = repeated ? "“\(first)” repeated \(words.count) times."
+            : (quote.count < 10 ? "Recorded \(quote)." : quote)
+        return AISummary(title: title.count < 3 ? "Note · \(title)" : title,
+                         summary: recap, chapters: [], engine: "fallback").validated(duration: transcript.durationSeconds)
+    }
+
     public static func summarize(_ transcript: Transcript, duration: Double) -> AISummary {
+        if let note = shortNote(transcript) { return note }
         let sents = sentences(transcript.segments)
         guard !sents.isEmpty else { return AISummary(title: nil, summary: nil, chapters: [], engine: "fallback") }
         var freq: [String: Int] = [:]

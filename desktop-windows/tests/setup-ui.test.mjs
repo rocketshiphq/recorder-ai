@@ -14,6 +14,7 @@ test('the dashboard can retry a saved recording through the restricted preload',
   vm.runInNewContext(preload, { require: () => electron });
   const recording = { id: 'saved-meeting', expectedOwnerUserID: 'owner-a' };
   await api.action('retryProcessing', recording);
+  await api.action('setLocalTranscription', { expectedOwnerUserID: 'owner-a', enabled: true });
   await api.action('transcribeManualRecording', recording);
   await api.action('generateLocalSummary', recording);
   await api.action('shareRecording', recording);
@@ -29,7 +30,7 @@ test('the dashboard can retry a saved recording through the restricted preload',
   await api.action('startWindowRecording', recording);
   await api.action('stopWindowRecording', recording);
   await assert.rejects(api.action('unknown', recording), /Unknown Reel action/);
-  assert.deepEqual(calls, [['reel-desktop:action', 'retryProcessing', recording], ['reel-desktop:action', 'transcribeManualRecording', recording], ['reel-desktop:action', 'generateLocalSummary', recording], ['reel-desktop:action', 'shareRecording', recording],
+  assert.deepEqual(calls, [['reel-desktop:action', 'retryProcessing', recording], ['reel-desktop:action', 'setLocalTranscription', { expectedOwnerUserID: 'owner-a', enabled: true }], ['reel-desktop:action', 'transcribeManualRecording', recording], ['reel-desktop:action', 'generateLocalSummary', recording], ['reel-desktop:action', 'shareRecording', recording],
     ['reel-desktop:action', 'updateMeetingShareAccess', recording], ['reel-desktop:action', 'playRecording', recording], ['reel-desktop:action', 'revealRecording', recording], ['reel-desktop:action', 'copyTranscript', recording], ['reel-desktop:action', 'getTranscript', recording],
     ['reel-desktop:action', 'renameRecording', recording], ['reel-desktop:action', 'deleteRecording', recording],
     ['reel-desktop:action', 'exportTrimmedCopy', recording], ['reel-desktop:action', 'listCaptureWindows', recording],
@@ -323,13 +324,13 @@ test('local extractive notes render as plain text without replacing the calendar
   assert.ok(children.some(child=>String(child.textContent??'').includes('Transcript and local extractive notes saved on this computer')));
   const details=children.find(child=>child.tagName==='details');
   assert.ok(details);
-  assert.equal(details.children[0].textContent,'Local extractive notes (not AI-generated)');
-  assert.equal(details.children[1].textContent,'Suggested title (not applied): Suggested title');
+  assert.equal(details.children[0].textContent,'Summary');
+  assert.equal(details.children[1].textContent,'Suggested title · Suggested title');
   assert.equal(details.children[2].textContent,'<b>Literal transcript words</b>');
   assert.equal(details.children[2].innerHTML,undefined);
   assert.deepEqual(details.children[3].children.map(child=>child.textContent),['0:00 Opening']);
-  assert.match(source,/Keep the recording and notes on this computer/);
-  assert.match(source,/deterministic extractive notes from the transcript and preserves the meeting title/);
+  assert.match(source,/Automatically transcribe new meetings and window recordings on this computer/);
+  assert.match(source,/Short notes are pulled from the transcript and the recording title is preserved/);
 });
 
 test('a late transcript response from a previous owner is not displayed', async () => {
@@ -592,4 +593,72 @@ test('signed-in users can paste a link without Calendar and only after confirmin
   assert.equal(getElement('meetingLink').value, '');
   assert.equal(getElement('meetingLinkConsent').checked, false);
   assert.equal(getElement('manualStop').classList.values.has('hidden'), false);
+});
+
+test('a successful save stays visible until dismissed and automatic processing has its own status', async () => {
+  const elements=new Map();
+  const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  let onState, onClick;
+  const recording={id:'manual-id',title:'Saved window',manualRecording:true,processing:{phase:'pending',transcriptionMode:'local'}};
+  const snapshot={configured:true,profile:{userID:'owner-a',email:'a@example.com'},settings:{localTranscription:true},
+    meetings:[],status:{phase:'saving'},recordings:[]};
+  const api={onState:fn=>{onState=fn;},state:async()=>snapshot};
+  const document={getElementById:getElement,createElement:tag=>new Element(tag),querySelectorAll:()=>[],querySelector:()=>null,
+    addEventListener:(name,fn)=>{if(name==='click')onClick=fn;}};
+  vm.runInNewContext(await readFile(new URL('../ui/setup.mjs',import.meta.url),'utf8'),
+    {window:{reelDesktop:api},document,setTimeout,clearTimeout,Intl,Date,Number,String,Array,Set,Boolean,Math,Promise});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(getElement('recordingSaved').classList.values.has('hidden'));
+  const saved={...snapshot,status:{phase:'completed'},savedRecordingID:'manual-id',recordings:[recording]};
+  onState(saved);
+  assert.equal(getElement('recordingSaved').classList.values.has('hidden'),false);
+  assert.equal(getElement('recordingSavedTitle').textContent,'Recording saved');
+  assert.equal(getElement('recordingSavedMessage').textContent,'Nice work getting that down.');
+  const row=()=>getElement('recordingsList').children[0].children[0].children;
+  assert.ok(row().some(item=>item.textContent==='Queued for local transcription'));
+  assert.ok(row().every(item=>item.dataset.action!=='transcribeManualRecording'));
+  onState({...saved,recordings:[{...recording,processing:{...recording.processing,phase:'transcribing'}}]});
+  assert.ok(row().some(item=>item.textContent==='Transcribing locally…'));
+  onClick({target:{closest:selector=>selector==='[data-action]'?{dataset:{action:'dismissRecordingSaved'}}:null}});
+  assert.ok(getElement('recordingSaved').classList.values.has('hidden'));
+  onState(saved);
+  assert.ok(getElement('recordingSaved').classList.values.has('hidden'));
+  onState({...saved,savedRecordingID:'another-take'});
+  assert.equal(getElement('recordingSaved').classList.values.has('hidden'),false);
+  onState({...saved,savedRecordingID:'another-take',manualCapture:{phase:'capturing'}});
+  onState({...saved,savedRecordingID:'another-take',manualCapture:{phase:'failed'}});
+  assert.ok(getElement('recordingSaved').classList.values.has('hidden'));
+});
+
+
+test('the signed-in manual window picker saves local transcription without calendar setup', async () => {
+  const elements=new Map();
+  const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  let onChange, onState;
+  const actions=[];
+  const snapshot={configured:true,profile:{userID:'owner-a',email:'a@example.com',calendarConnected:false},
+    settings:{localTranscription:false},meetings:[],status:{phase:'idle'},recordings:[]};
+  const api={onState:fn=>{onState=fn;},state:async()=>snapshot,action:async(name,payload)=>{
+    actions.push([name,payload]);
+    return {...snapshot,settings:{localTranscription:payload.enabled}};
+  }};
+  const document={getElementById:getElement,createElement:tag=>new Element(tag),querySelectorAll:()=>[],querySelector:()=>null,
+    addEventListener:(name,fn)=>{if(name==='change')onChange=fn;}};
+  vm.runInNewContext(await readFile(new URL('../ui/setup.mjs',import.meta.url),'utf8'),
+    {window:{reelDesktop:api},document,setTimeout,clearTimeout,Intl,Date,Number,String,Array,Set,Boolean,Math,Promise});
+  await new Promise(resolve=>setImmediate(resolve));
+  const checkbox=getElement('captureLocalTranscription');
+  checkbox.id='captureLocalTranscription';
+  assert.equal(getElement('captureLocalTranscriptionSetting').classList.values.has('hidden'),false);
+  assert.equal(checkbox.disabled,false);
+  checkbox.checked=true;
+  onChange({target:checkbox});
+  assert.equal(checkbox.disabled,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(JSON.parse(JSON.stringify(actions)),[['setLocalTranscription',{expectedOwnerUserID:'owner-a',enabled:true}]]);
+  assert.equal(checkbox.checked,true);
+  assert.equal(checkbox.disabled,false);
+  onState({...snapshot,profile:null});
+  assert.ok(getElement('captureLocalTranscriptionSetting').classList.values.has('hidden'));
+  assert.equal(checkbox.checked,false);
 });

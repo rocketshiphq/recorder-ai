@@ -27,3 +27,30 @@
 .automatic-audio{display:grid;gap:6px}.automatic-audio select{justify-self:start;max-width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--paper);color:var(--ink);font:inherit}
 
 h1, h2 { font-family: var(--reel-font-heading); }
+
+.recording-saved {
+  position: fixed;
+  inset: auto 24px 24px auto;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--reel-success);
+  border-radius: 12px;
+  background: var(--reel-success-soft);
+  color: var(--reel-text);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--reel-shadow-color) 12%, transparent);
+}
+.recording-saved-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--reel-success);
+  border-radius: 50%;
+  color: var(--reel-success);
+  font-weight: 750;
+}
+.recording-saved h2 { margin: 0; font-size: 19px; }
+.recording-saved p { margin: 2px 0 0; font-size: 13px; }

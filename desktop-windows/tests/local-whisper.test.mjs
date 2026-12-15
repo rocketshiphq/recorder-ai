@@ -5,7 +5,6 @@ import {fileURLToPath} from 'node:url';
 import {startAssetServer} from '../src/asset-server.mjs';
 import {createLocalWhisper,localAIRequestAllowed,localAIRequestClass} from '../src/local-whisper.mjs';
 import {MODEL_ID,MODEL_PATH,MODEL_REVISION,pinModelRequest,withPinnedModelFetch} from '../local-ai/model-pinning.mjs';
-import {buildResourcePaths} from '../node_modules/@huggingface/transformers/src/utils/hub.js';
 
 class FakeWebContents extends EventEmitter {
   constructor(){super();this.url='';this.messages=[];this.session={setPermissionRequestHandler(){},setPermissionCheckHandler(){},setDevicePermissionHandler(){},webRequest:{onBeforeRequest(_filter,handler){this.before=handler;},onHeadersReceived(_filter,handler){this.headers=handler;}}};this.mainFrame={get url(){return this.owner.url;},owner:this};}
@@ -17,14 +16,60 @@ class FakeWebContents extends EventEmitter {
 class FakeWindow extends EventEmitter {
   constructor(){super();this.webContents=new FakeWebContents();this.destroyed=false;FakeWindow.last=this;}
   isDestroyed(){return this.destroyed;}
-  show(){}
-  focus(){}
+  show(){this.shown=true;}
+  focus(){this.focused=true;}
   hide(){}
   destroy(){this.destroyed=true;this.emit('closed');}
   destroyDeferred(){this.destroyed=true;setImmediate(()=>this.emit('closed'));}
 }
 function setup({allowRemoteModelRequest,onDiagnostic,origin='http://127.0.0.1:4321'}={}){const ipcMain=new EventEmitter();let owner='owner-a';FakeWindow.onLoad=contents=>{const event={sender:contents,senderFrame:contents.mainFrame};ipcMain.emit('reel-local-ai:progress',event,{phase:'renderer_script_ready'});ipcMain.emit('reel-local-ai:progress',event,{phase:'worker_script_ready'});};const bridge=createLocalWhisper({BrowserWindow:FakeWindow,ipcMain,origin,ownerID:()=>owner,...(allowRemoteModelRequest?{allowRemoteModelRequest}:{}),...(onDiagnostic?{onDiagnostic}:{})});return{ipcMain,bridge,owner:value=>{owner=value;},complete(value,sender=FakeWindow.last.webContents){ipcMain.emit('reel-local-ai:complete',{sender,senderFrame:sender.mainFrame},value);}};}
 const samples=new Float32Array([0,.1,-.1]);
+
+test('automatic local transcription can complete without showing or focusing its window', async () => {
+  const f=setup();
+  const operation=f.bridge.transcribe({ownerUserID:'owner-a',id:'a'.repeat(32),samples,background:true});
+  await new Promise(resolve=>setImmediate(resolve));
+  const view=FakeWindow.last, task=view.webContents.messages[0].value;
+  assert.equal(view.shown,undefined);
+  assert.equal(view.focused,undefined);
+  f.complete({requestID:task.requestID,ok:true,result:{text:'Check.',chunks:[],language:'en',engine:'Whisper large-v3-turbo q8'}});
+  assert.equal((await operation).text,'Check.');
+  f.bridge.dispose();
+});
+
+test('a crashed background renderer rejects its job and its probe, and a fresh window accepts the retry', async () => {
+  const f = setup();
+  const input = { ownerUserID: 'owner-a', id: 'a'.repeat(32), samples, background: true };
+  const work = f.bridge.transcribe(input);
+  const probe = f.bridge.probeRenderer();
+  const workRejected = assert.rejects(work, /on-device AI process stopped/);
+  const probeRejected = assert.rejects(probe, /on-device AI process stopped/);
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = FakeWindow.last;
+  assert.equal(failed.webContents.messages.length, 2);
+  failed.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  await Promise.all([workRejected, probeRejected]);
+  assert.equal(failed.destroyed, true);
+
+  const retry = f.bridge.transcribe(input);
+  await new Promise(resolve => setImmediate(resolve));
+  const current = FakeWindow.last;
+  assert.notEqual(current, failed);
+  failed.webContents.emit('render-process-gone', {}, { reason: 'crashed' });
+  const { requestID } = current.webContents.messages[0].value;
+  f.complete({ requestID, ok: true, result: { text: 'Recovered', chunks: [] } }, current.webContents);
+  assert.equal((await retry).text, 'Recovered');
+  f.bridge.dispose();
+});
+
+test('a renderer crash before readiness rejects startup immediately', async () => {
+  const f = setup();
+  FakeWindow.onLoad = view => view.emit('render-process-gone', {}, { reason: 'crashed' });
+  await assert.rejects(f.bridge.transcribe({ ownerUserID: 'owner-a', id: 'a'.repeat(32), samples, background: true }),
+    /on-device AI process stopped/);
+  assert.equal(FakeWindow.last.destroyed, true);
+  f.bridge.dispose();
+});
 
 test('local inference network access is restricted to the pinned model and GET requests',()=>{
   const origin='http://127.0.0.1:4321';
@@ -58,6 +103,7 @@ test('local inference network access is restricted to the pinned model and GET r
 });
 
 test('known Transformers.js main-revision metadata probe is pinned and preserves Range',async()=>{
+  const { buildResourcePaths } = await import('../node_modules/@huggingface/transformers/src/utils/hub.js');
   const seen=[];
   const fetch=withPinnedModelFetch(async(input,init)=>{
     const request=new Request(input,init);

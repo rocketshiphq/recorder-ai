@@ -109,6 +109,45 @@ function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeet
   return { service, auth, store, coordinator, settings, recordings, calls, writes, snapshots, receipts, coordinatorOptions: () => coordinatorOptions,
     changeOwner(value) { profile = value; notify(); }, status(value) { status = value; statusNotify(value); } };
 }
+test('a signed-in owner without a calendar can change only the local transcription preference', async () => {
+  const f = fixture();
+  f.changeOwner({ userID: 'owner-a', email: 'a@northwind.example', calendarConnected: false });
+  const saved = { ...initial('owner-a'), automaticMicrophone: true, selection: { useAll: false, ids: ['cal-1'] } };
+  f.settings.set('owner-a', saved);
+  const payload = { expectedOwnerUserID: 'owner-a', enabled: true };
+  const state = await f.service.action('setLocalTranscription', payload);
+  assert.equal(state.calendarAvailable, false);
+  assert.deepEqual(state.settings, { ...saved, expectedOwnerUserID: 'owner-a', localTranscription: true });
+  assert.deepEqual(f.calls, []);
+  await assert.rejects(f.service.action('setLocalTranscription', { ...payload, autoJoin: true }), /Choose whether to transcribe/);
+  await assert.rejects(f.service.action('setLocalTranscription', { ...payload, expectedOwnerUserID: 'other' }), /account changed/);
+  await f.service.action('setLocalTranscription', { ...payload, enabled: false });
+  assert.equal(f.service.state().settings.localTranscription, false);
+  assert.equal(f.writes.length, 2);
+});
+
+test('a durable save announces to its owner and queues only authorized manual transcription', async () => {
+  const jobs = [];
+  const f = fixture({ processor: { process: async job => jobs.push(job), resume: async () => [], onStateChange: () => {} } });
+  const localID = 'a'.repeat(32), unsetID = 'b'.repeat(32), failedID = 'c'.repeat(32);
+  f.store.getProcessing = ({ id }) => ({ meeting: { manual: true },
+    phase: id === failedID ? 'failed' : 'pending', ...(id !== unsetID ? { transcriptionMode: 'local' } : {}) });
+  assert.equal(f.service.state().savedRecordingID, null);
+  f.service.recordingSaved({ ownerUserID: 'owner-a', recording: { id: unsetID } });
+  assert.equal(f.snapshots.at(-1).savedRecordingID, unsetID);
+  assert.deepEqual(jobs, []);
+  f.service.recordingSaved({ ownerUserID: 'owner-a', recording: { id: failedID } });
+  assert.equal(f.snapshots.at(-1).savedRecordingID, null, 'A partial save cannot keep the previous success visible.');
+  assert.deepEqual(jobs, [], 'A failed transcription audio save must not enter the processing queue.');
+  f.service.recordingSaved({ ownerUserID: 'owner-a', recording: { id: localID } });
+  assert.equal(f.snapshots.at(-1).savedRecordingID, localID);
+  assert.deepEqual(jobs, [{ ownerUserID: 'owner-a', id: localID }]);
+  f.changeOwner({ userID: 'owner-b', email: 'b@northwind.example', calendarConnected: true });
+  f.service.recordingSaved({ ownerUserID: 'owner-a', recording: { id: localID } });
+  assert.equal(f.service.state().savedRecordingID, null);
+  assert.equal(jobs.length, 1);
+});
+
 test('local playback and transcript copy are restricted to the active recording owner', async () => {
   const f = fixture(), id = 'a'.repeat(32);
   f.store.getRecordingPath = request => request.ownerUserID === 'owner-a' && request.id === id ? '/private/meeting.mp4' : null;

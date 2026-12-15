@@ -44,7 +44,9 @@ async function seedRecording(base) {
       title: 'Private meeting', meeting: { attendees: [] }, audioFrames: 16000 }
   }] }));
   await writeFile(path.join(directory, `${id}.mp4`), 'Saved video fixture');
-  await writeFile(path.join(directory, `${id}.pcm`), Buffer.alloc(32000));
+  const samples = Buffer.alloc(32000);
+  for (let frame = 0; frame < 16000; frame++) samples.writeInt16LE((frame % 1000) - 500, frame * 2);
+  await writeFile(path.join(directory, `${id}.pcm`), samples);
 }
 
 let launches = 0;
