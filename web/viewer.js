@@ -6,7 +6,7 @@
 
 import { googleSignInProvider, observeReelAccount, BUCKET, FB_CDN, FIREBASE_CONFIG, EMU, STORAGE_ORIGIN, CLOUD_CONFIG } from "./reel/firebase.js?v=20261121-public-signup";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
-import { viewerURL } from "./reel/core.js?v=20261105-parity2";
+import { viewerURL, viewerShareID } from "./reel/core.js?v=20261215-recorder-viewer";
 import { displayedSharedTitle, saveSharedTitle, editSharedTitle, closeSharedTitleEditor } from "./reel/shared-title.js?v=20261105-parity2";
 const viewOptions = new URLSearchParams(location.search);
 // A newly stopped recorder can share before its first metadata upload is acknowledged.
@@ -74,8 +74,7 @@ function el(tag, cls, text) {
   return e;
 }
 
-const match = location.pathname.match(/^\/v\/([a-z0-9]{16,40})\/?$/);
-const id = match && match[1];
+const id = viewerShareID(location.pathname);
 
 const S = {
   base: null, keyed: false, meta: null, sourceSet: false, hlsOnly: false,

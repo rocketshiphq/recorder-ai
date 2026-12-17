@@ -911,9 +911,7 @@ final class MicLevelMonitor: ObservableObject {
               let pointer, length >= 4 else { return 0 }
         let count = length / 4
         let samples = UnsafeRawPointer(pointer).bindMemory(to: Float.self, capacity: count)
-        var sum: Float = 0
-        for i in 0..<count { sum += samples[i] * samples[i] }
-        let rms = sqrt(sum / Float(count))
+        let rms = NativePCM.rms(UnsafeBufferPointer(start: samples, count: count))
         let db = 20 * log10(max(rms, 1e-6))
         return Double(min(1, max(0, (db + 50) / 50)))
     }

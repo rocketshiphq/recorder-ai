@@ -619,6 +619,68 @@ class SharedNotesTests(OrchestrationTests):
     def get(self, path):
         return self.client.get(path, headers={'Authorization':'Bearer x'})
 
+    def sync_phone(self, **changes):
+        body = dict(recording_id=self.payload['id'], revision=1, started_at=self.payload['started_at'],
+                    duration_seconds=42.5, title='Phone note', summary='Notes', transcript='One\nTwo')
+        return self.client.post('/delivery/meetings/self-recording', headers={'Authorization': 'Bearer x'},
+                                json={**body, **changes})
+
+    def test_phone_sync_private_retry_and_account_isolation(self):
+        result = self.sync_phone()
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json, self.sync_phone(recording_id=self.payload['id'].upper()).json)
+        meeting_id = result.json['meeting_id']
+        self.assertRegex(meeting_id, '^reel_[0-9a-f]{64}$')
+        [entry] = self.get('/delivery/meetings').json['meetings']
+        self.assertEqual(entry['local_recording_ids'], [self.payload['id']])
+        self.assertEqual(entry['recipients'], [self.claims['email']])
+        self.assertNotIn('transcript_text', entry)
+        path = '/delivery/meetings/' + meeting_id
+        detail = self.get(path).json['meeting']
+        self.assertEqual(detail['transcript_text'], 'One\nTwo')
+        self.assertEqual(detail['workspace']['role'], 'owner')
+        self.claims.update(email='other@northwind.example', sub='other')
+        self.assertEqual(self.get('/delivery/meetings').json['meetings'], [])
+        self.assertEqual(self.get(path).status_code, 404)
+        self.assertNotEqual(self.sync_phone().json['meeting_id'], meeting_id)
+        self.assertEqual((self.providers.creates, self.providers.sends), (0, 0))
+
+    def test_phone_sync_revision_conflicts_and_web_edits(self):
+        meeting_id = self.sync_phone().json['meeting_id']
+        path = '/delivery/meetings/' + meeting_id
+        self.client.post(path + '/summary', headers={'Authorization': 'Bearer x'}, json={'text': 'Edited online'})
+        self.assertEqual(self.sync_phone(revision=2, transcript='Corrected').json['meeting_id'], meeting_id)
+        self.assertEqual(self.sync_phone(revision=2, transcript='Different').status_code, 409)
+        self.assertEqual(self.sync_phone().status_code, 409)
+        self.assertEqual(self.get('/delivery/meetings').json['meetings'][0]['summary'], 'Edited online')
+        self.assertEqual(self.get(path).json['meeting']['transcript_text'], 'Corrected')
+
+    def test_phone_sync_index_failure_and_concurrent_newer_revision(self):
+        with patch('app.update_note_index', side_effect=TimeoutError):
+            self.assertEqual(self.sync_phone().status_code, 503)
+        self.assertEqual(self.sync_phone().status_code, 200)
+        [entry] = self.get('/delivery/meetings').json['meetings']
+        original = self.store.cas
+
+        def race(key, state, generation):
+            if key.startswith('notes/') and state['revision'] == 2:
+                self.assertEqual(self.sync_phone(revision=3).status_code, 200)
+            return original(key, state, generation)
+
+        with patch.object(self.store, 'cas', race):
+            self.assertEqual(self.sync_phone(revision=2).status_code, 409)
+        self.assertEqual(self.get('/delivery/meetings').json['meetings'], [{**entry, 'revision': 3}])
+
+    def test_phone_sync_rejects_untrusted_fields_and_invalid_values(self):
+        for changes in [dict(audio='bytes'), dict(recipients=['other@northwind.example']),
+                        dict(duration_seconds=float('nan')), dict(duration_seconds=-1), dict(title=None),
+                        dict(started_at='yesterday'), dict(recording_id='a'), dict(revision=True), dict(revision=0)]:
+            self.assertEqual(self.sync_phone(**changes).status_code, 400, changes)
+        self.assertEqual(self.client.post('/delivery/meetings/self-recording', json={}).status_code, 401)
+        self.claims.update(email_verified=False)
+        self.assertEqual(self.sync_phone().status_code, 401)
+        self.assertFalse(self.store.items)
+
     def test_meeting_index_reads_notes_concurrently_and_keeps_recipient_checks(self):
         from threading import Barrier, BrokenBarrierError
         from app import _index_key, list_shared_notes
@@ -640,6 +702,50 @@ class SharedNotesTests(OrchestrationTests):
         self.store.items['notes/' + ids[0]][0]['recipients'] = ['other@northwind.example']
         with self.assertRaises(DeliveryError):
             list_shared_notes(self.store, 'owner@northwind.example')
+
+    def test_note_reads_use_one_storage_request_per_object_and_check_current_access(self):
+        from urllib.parse import unquote
+        from unittest.mock import PropertyMock
+        from app import GCSStateStore, _index_key, workspace
+
+        meeting_id = self.sync_phone().json['meeting_id']
+        reader = 'reader@northwind.example'
+        extra_key = workspace.extra_key(meeting_id)
+        index_key = _index_key(reader)
+        self.store.items[index_key] = ({'meetings': {meeting_id: []}}, 1)
+        self.store.items[extra_key] = ({'shared_with': [reader]}, 1)
+        self.claims.update(email=reader, sub='reader')
+        store = GCSStateStore('test-bucket')
+        self.client = create_app(lambda token: self.claims, store=store).test_client()
+
+        def get(url, *, params, timeout):
+            self.assertEqual(params, {'alt': 'media'})
+            name = unquote(url.rsplit('/', 1)[1])
+            state, _ = self.store.load(name.removeprefix('delivery/').removesuffix('.json'))
+            response = Mock(status_code=404 if state is None else 200)
+            response.json.return_value = state
+            return response
+
+        session = Mock()
+        session.get.side_effect = get
+        path = '/delivery/meetings/' + meeting_id
+        with patch.object(GCSStateStore, 'session', new_callable=PropertyMock, return_value=session):
+            listing = self.get('/delivery/meetings')
+            self.assertEqual(listing.status_code, 200, listing.json)
+            [entry] = listing.json['meetings']
+            self.assertEqual(entry['id'], meeting_id)
+            self.assertTrue(entry['shared_with_me'])
+            keys = [index_key, workspace.user_key(reader), 'notes/' + meeting_id, extra_key]
+            self.assertCountEqual(
+                [call.args[0] for call in session.get.call_args_list],
+                [store._object_url(key) for key in keys],
+            )
+            self.assertEqual(self.get(path).status_code, 200)
+
+            # A stale index entry must never substitute for the current sharing grant.
+            self.store.items[extra_key] = ({'link_access': 'invited'}, 2)
+            self.assertEqual(self.get(path).status_code, 404)
+            self.assertEqual(self.get('/delivery/meetings').status_code, 503)
 
     def test_authorization_snapshot_and_detail(self):
         # A declined invitee is still authorized; a forged payload attendee is not.

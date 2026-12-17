@@ -100,6 +100,9 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     await page.locator('#meeting-calendar-panel').waitFor({state:'hidden'});
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
     assert.equal(await page.locator('#view-title').textContent(), 'Meetings');
+    assert.equal(await page.locator('.account-actions a').count(), 0);
+    assert.equal(await page.locator('.sidebar [data-notetaker-download]').isVisible(), true);
+    assert.equal(await page.getByRole('link', { name: 'Calendar and joining' }).count(), 0);
     const macHistory = page.getByRole('link', {name:'Open Notetaker AI for Mac'});
     assert.equal(await macHistory.getAttribute('href'), 'reel-notetaker://home?connect=1');
     assert.equal(await page.locator('#windows-local-history').isHidden(), true);
@@ -110,7 +113,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     await sync.click();
     await page.waitForTimeout(100);
     assert.equal(syncRequests, 1);
-    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.5.zip');
+    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.6.zip');
     await page.locator('#sign-out').click();
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
     assert.match(await page.locator('#status').textContent(), /Sign in/);
@@ -184,6 +187,14 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await page.locator('.brand').getAttribute('href'), `${hosted}/notetaker-page`);
     assert.equal(await page.locator('#other-product').getAttribute('href'), `${hosted}/recorder`);
     assert.equal(await page.locator('.workspace').isVisible(), false);
+    await page.getByText('No meeting notes yet.', { exact: false }).waitFor();
+    const phoneNote = { id: 'reel_' + 'b'.repeat(64), title: 'Roadmap memo', summary: 'Review launch dates',
+      started_at: '2026-12-16T10:00:00Z', duration_seconds: 60, attendees: ['owner@northwind.example'] };
+    await page.route('https://delivery.example.test/delivery/meetings?*', route =>
+      route.fulfill({ json: { meetings: [phoneNote], next_cursor: null } }));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.getByText(phoneNote.title).waitFor();
+    assert.equal(await page.getByText(phoneNote.summary).count(), 1);
     await page.locator('#nav-calendar').click();
     await page.locator('#meeting-calendar-panel .mc-card').waitFor();
     assert.equal(new URL(page.url()).pathname, '/notetaker-page');
@@ -257,6 +268,7 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     `}));
     const soon = new Date(Date.now() + 5 * 60000), later = new Date(Date.now() + 35 * 60000);
     const eventId = 'e'.repeat(64);
+    const consentId = 'f'.repeat(64);
     await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }));
     const liveMeeting = { start: new Date(Date.now() - 60000).toISOString(), end: later.toISOString(), attendees: [] };
     const recoveryFixtures = [
@@ -264,12 +276,19 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
       { ...liveMeeting, id: 'b'.repeat(64), title: 'Denied room', status: 'failed', failure_category: 'lobby_denied' },
       { ...liveMeeting, id: 'c'.repeat(64), title: 'Waiting room', status: 'awaiting_admission' },
     ];
-    const joins = [];
+    const consentEvent = { ...liveMeeting, id: consentId, title: 'Live cloud call', status: 'awaiting_consent', capture_provider: 'cloud' };
+    const futureConsent = { ...consentEvent, id: 'd'.repeat(64), title: 'Future cloud call', start: soon.toISOString() };
+    const desktopConsent = { ...consentEvent, id: '1'.repeat(64), title: 'Live desktop call', capture_provider: 'desktop' };
+    const joins = [], approvals = [];
     await page.route('https://meetings.example.test/**', route => {
       const url = new URL(route.request().url());
       if (url.pathname === `/calendar/meetings/${eventId}/join`) { joins.push(route.request().headers().authorization); return route.fulfill({json:{url:'https://meet.example.test/abc'}}); }
-      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures],
-        events:[],config:{enabled:true,calendar_ids:['primary']},capabilities:{calendar:true}}});
+      if (url.pathname === `/calendar/meetings/${consentId}/approve`) {
+        approvals.push({method:route.request().method(), token:route.request().headers().authorization, body:route.request().postDataJSON()});
+        return route.fulfill({json:{status:'dispatching'}});
+      }
+      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures, consentEvent, futureConsent, desktopConsent],
+        events:[consentEvent, futureConsent, desktopConsent], config:{enabled:true,calendar_ids:['primary'],consent_mode:'ask'}, capabilities:{calendar:true,provider:'desktop',cloud_providers:['google_meet']}, consent_mode:'ask'}});
     });
     const note = {id:'reel_'+'a'.repeat(64),title:'Peak weekly',started_at:'2026-11-25T10:00:00Z',attendees:['avery@northwind.example'],summary:'Outcome\nBudgets hold.',duration_seconds:1800};
     const asked = [];
@@ -312,6 +331,29 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     assert.equal(await page.locator('.nt-answer p').first().textContent(), 'Budgets hold for December.');
     assert.equal(await page.locator('.nt-answer li').textContent(), 'Revisit in January');
     assert.equal(await page.locator('.nt-answer a').getAttribute('href'), `http://127.0.0.1:${server.address().port}/reel/notetaker#meetings/${note.id}`);
+
+    assert.equal(await page.getByRole('link', {name:'Add Notetaker'}).count(), 1);
+    const addNotetaker = page.locator('.nt-upcoming').filter({hasText:'Live cloud call'}).getByRole('link', {name:'Add Notetaker'});
+    await addNotetaker.click();
+    await page.waitForURL(url => url.hash === `#calendar-meeting=${consentId}`);
+    const consentRow = page.locator('.mc-event').filter({hasText:'Live cloud call'});
+    const attest = consentRow.getByRole('checkbox', {name:'I confirm participants agreed to recording'});
+    await attest.waitFor();
+    assert.equal(await attest.evaluate(input => input === document.activeElement), true);
+    assert.equal(await attest.isChecked(), false);
+    assert.deepEqual(approvals, []);
+    const approve = consentRow.getByRole('button', {name:'Approve and join'});
+    await approve.click();
+    await page.getByText('Confirm participant consent before approving this meeting.').waitFor();
+    assert.deepEqual(approvals, []);
+    await attest.check();
+    await Promise.all([
+      page.waitForResponse(`https://meetings.example.test/calendar/meetings/${consentId}/approve`),
+      approve.click(),
+    ]);
+    assert.deepEqual(approvals, [{method:'POST', token:'Bearer token', body:{participant_consent_attested:true}}]);
+    await page.locator('#nav-meetings').click();
+    await join.waitFor();
 
     let releaseJoinResponse;
     const joinResponse = new Promise(resolve => { releaseJoinResponse = resolve; });

@@ -4,7 +4,7 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261210-brand";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261215-calendar-privacy";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
 import * as C from "./reel/core.js?v=20261204-tab-share";
 import * as store from "./reel/store.js?v=20261204-tab-share";

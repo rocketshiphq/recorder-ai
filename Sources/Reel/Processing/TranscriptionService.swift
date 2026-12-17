@@ -28,19 +28,13 @@ enum TranscriptionService {
 
     @available(macOS 26.0, *)
     private static func analyzer(audioURL: URL, localeIdentifier: String) async throws -> Output {
-        let resolved = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeIdentifier))
+        let resolved = await NativeSpeech.supportedLocale(for: Locale(identifier: localeIdentifier))
         guard let locale = resolved else {
             throw NSError(domain: "Reel", code: 40, userInfo: [NSLocalizedDescriptionKey: "SpeechTranscriber does not support \(localeIdentifier)"])
         }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
-        switch await AssetInventory.status(forModules: [transcriber]) {
-        case .installed: break
-        case .unsupported: throw NSError(domain: "Reel", code: 41, userInfo: [NSLocalizedDescriptionKey: "Speech model unsupported"])
-        default:
-            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                Log.speech.info("Downloading speech model for \(locale.identifier, privacy: .public)")
-                try await request.downloadAndInstall()
-            }
+        guard try await NativeSpeech.prepare([transcriber]) else {
+            throw NSError(domain: "Reel", code: 41, userInfo: [NSLocalizedDescriptionKey: "Speech model unsupported"])
         }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let collector = Task { () throws -> [TranscriptSegmenter.Piece] in
@@ -61,13 +55,7 @@ enum TranscriptionService {
             }
             return pieces
         }
-        let file = try AVAudioFile(forReading: audioURL)
-        if let last = try await analyzer.analyzeSequence(from: file) {
-            try await analyzer.finalizeAndFinish(through: last)
-        } else {
-            await analyzer.cancelAndFinishNow()
-        }
-        let pieces = try await collector.value
+        let pieces = try await analyzer.analyzeFile(audioURL, collecting: collector)
         return Output(engine: "SpeechAnalyzer", locale: locale.identifier, pieces: mergeWordRuns(pieces))
     }
 

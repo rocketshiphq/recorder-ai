@@ -12,7 +12,7 @@ import re
 import time
 from threading import local
 from unicodedata import category
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from reel_organization import _safe_url, firebase_project, is_internal_email, notes_base_url, public_account_access, trusted_origins
 
@@ -619,6 +619,25 @@ def create_app(auth_verifier=verify_firebase, calendar_factory=calendar_service,
             app.logger.error('Meeting index unavailable')
             return jsonify(error='Meeting notes unavailable'), 503
 
+    @app.post('/delivery/meetings/self-recording')
+    def sync_self_recording():
+        try:
+            email = owner()
+        except Exception:
+            return jsonify(error='Authentication required'), 401
+        try:
+            recording_id, note = self_recording_note(email, request.get_json(silent=True))
+        except (DeliveryError, ValueError):
+            return jsonify(error='Invalid recording note'), 400
+        try:
+            save_self_recording(note_store(), email, recording_id, note)
+            return jsonify(meeting_id=note['id'], revision=note['revision'])
+        except Conflict as exc:
+            return jsonify(error=str(exc)), 409
+        except Exception:
+            app.logger.error('Recording note sync unavailable')
+            return jsonify(error='Meeting notes unavailable'), 503
+
     @app.get('/delivery/meetings/<meeting_id>')
     def meeting_detail(meeting_id):
         try:
@@ -1174,20 +1193,32 @@ class GCSStateStore:
     def _name(self, key):
         return f'{self.prefix}/{key}.json' if self.prefix else f'{key}.json'
 
-    def load(self, key):
+    def _object_url(self, key):
         from urllib.parse import quote
-        url = f'https://storage.googleapis.com/storage/v1/b/{quote(self.bucket, safe="")}/o/{quote(self._name(key), safe="")}'
+        return f'https://storage.googleapis.com/storage/v1/b/{quote(self.bucket, safe="")}/o/{quote(self._name(key), safe="")}'
+
+    @staticmethod
+    def _decode_state(response):
+        response.raise_for_status()
+        state = response.json()
+        if not isinstance(state, dict):
+            raise DeliveryError('Invalid receipt state')
+        return state
+
+    def read_current(self, key):
+        """Read the latest live object in one call when no CAS generation is needed."""
+        response = self.session.get(self._object_url(key), params={'alt': 'media'}, timeout=30)
+        return None if response.status_code == 404 else self._decode_state(response)
+
+    def load(self, key):
+        url = self._object_url(key)
         response = self.session.get(url, timeout=30)
         if response.status_code == 404:
             return None, 0
         response.raise_for_status()
         generation = int(response.json()['generation'])
         response = self.session.get(url, params={'alt':'media', 'ifGenerationMatch':generation}, timeout=30)
-        response.raise_for_status()
-        state = response.json()
-        if not isinstance(state, dict):
-            raise DeliveryError('Invalid receipt state')
-        return state, generation
+        return self._decode_state(response), generation
 
     def cas(self, key, state, generation):
         import json
@@ -1237,7 +1268,7 @@ def configured_notes_url(meeting_id):
 
 
 def read_shared_note(store, meeting_id, email):
-    note, _ = store.load('notes/' + meeting_id)
+    note = workspace.read_state(store, 'notes/' + meeting_id)
     if note is None:
         return None
     _validate_note(note, meeting_id)
@@ -1247,7 +1278,7 @@ def read_shared_note(store, meeting_id, email):
         return None
     ids = []
     if level == 'recipient':
-        index, _ = store.load(_index_key(email))
+        index = workspace.read_state(store, _index_key(email))
         if not isinstance(index, dict) or not isinstance(index.get('meetings'), dict):
             raise DeliveryError('Invalid meeting index')
         ids = index['meetings'].get(meeting_id)
@@ -1261,7 +1292,7 @@ def read_shared_note(store, meeting_id, email):
 
 
 def list_shared_notes(store, email):
-    index, _ = store.load(_index_key(email))
+    index = workspace.read_state(store, _index_key(email))
     if index is None:
         return []
     if not isinstance(index.get('meetings'), dict):
@@ -1273,7 +1304,7 @@ def list_shared_notes(store, email):
         ids = index['meetings'][meeting_id]
         if not isinstance(ids, list) or any(not isinstance(value, str) for value in ids):
             raise DeliveryError('Invalid meeting index entry')
-        note, _ = store.load('notes/' + meeting_id)
+        note = workspace.read_state(store, 'notes/' + meeting_id)
         if note is None:
             raise DeliveryError('Invalid meeting index entry')
         _validate_note(note, meeting_id)
@@ -1294,6 +1325,51 @@ def list_shared_notes(store, email):
     with ThreadPoolExecutor(max_workers=8) as pool:
         result = [entry for entry in pool.map(read_entry, index['meetings']) if entry]
     return sorted(result, key=lambda item:(item['started_at'], item['id']), reverse=True)
+
+
+def self_recording_note(email, body):
+    fields = {'recording_id', 'started_at', 'duration_seconds', 'title', 'summary', 'transcript', 'revision'}
+    if (not isinstance(body, dict) or set(body) != fields
+            or any(not isinstance(body[k], str) for k in fields - {'duration_seconds', 'revision'})
+            or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|\+00:00)', body['started_at'])
+            or type(body['duration_seconds']) not in (int, float) or not 0 <= body['duration_seconds'] < 2**53
+            or type(body['revision']) is not int or not 1 <= body['revision'] < 2**63
+            or not body['title'].strip() or len(body['title']) > 1000 or len(body['summary']) > 100000):
+        raise ValueError
+    recording_id = str(UUID(body['recording_id']))
+    if recording_id != body['recording_id'].lower():
+        raise ValueError
+    meeting_id = 'reel_' + digest_key('self-recording', email, recording_id)
+    return recording_id, {
+        'id': meeting_id, 'source': 'self-recording', 'revision': body['revision'],
+        'title': body['title'], 'started_at': timestamp(body['started_at']),
+        'attendees': [email], 'recipients': [email], 'duration_seconds': body['duration_seconds'],
+        'summary': body['summary'], 'transcript_status': 'complete' if body['transcript'] else 'unavailable',
+        'route': 'private', 'segments': [], 'transcript_text': body['transcript'],
+    }
+
+
+def save_self_recording(store, email, recording_id, note):
+    from google.api_core.exceptions import PreconditionFailed
+    key = 'notes/' + note['id']
+    for _ in range(20):
+        current, generation = store.load(key)
+        if current == note:
+            break
+        if current is not None:
+            _validate_note(current, note['id'])
+            if (current.get('source') != 'self-recording' or current['recipients'] != [email]
+                    or current['revision'] >= note['revision']):
+                raise Conflict('Recording revision conflict')
+        try:
+            store.cas(key, note, generation)
+            break
+        except PreconditionFailed:
+            continue
+    else:
+        raise DeliveryError('Recording changed repeatedly')
+    # Repair a partial write even when the note itself was already up to date.
+    update_note_index(store, note['id'], email, recording_id, lambda: None)
 
 
 def publish_shared_note(store, note, owner, recording_id, fence):
@@ -1386,7 +1462,7 @@ MCP_TOOLS = [
 
 def readable_notes(store, email):
     """Every full note this person may read from their own list (attended or invited)."""
-    index, _ = store.load(_index_key(email))
+    index = workspace.read_state(store, _index_key(email))
     if index is None:
         return []
     if not isinstance(index.get('meetings'), dict):
@@ -1394,7 +1470,7 @@ def readable_notes(store, email):
     def read(meeting_id):
         if not re.fullmatch(r'reel_[0-9a-f]{64}', meeting_id):
             return None
-        note, _ = store.load('notes/' + meeting_id)
+        note = workspace.read_state(store, 'notes/' + meeting_id)
         if note is None:
             return None
         _validate_note(note, meeting_id)

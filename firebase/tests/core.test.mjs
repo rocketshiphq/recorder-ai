@@ -113,6 +113,28 @@ test("resumable, metadata, delete requests match", () => {
   assert.equal(C.expiryString(expiry), V.expiryString);
 });
 
+test("mounted Recorder links keep the origin and accept legacy viewer URLs", () => {
+  const id = "a".repeat(40);
+  const oldDoc = globalThis.document, oldLocation = globalThis.location;
+  try {
+    let path = "/recorderai/v";
+    globalThis.document = { querySelector: () => ({ content: path }) };
+    globalThis.location = { origin: "https://portal.example" };
+    assert.equal(C.viewerURL(id, cfg), `https://portal.example/recorderai/v/${id}`);
+    assert.equal(C.viewerShareID(`/recorderai/v/${id}/`), id);
+    assert.equal(C.viewerShareID(`/v/${id}`), id);
+    assert.equal(C.viewerShareID(`/elsewhere/v/${id}`), null);
+    assert.equal(C.viewerShareID("/recorderai/v/short"), null);
+    for (path of ["//another.example", "/../viewer", "https://another.example", ""]) {
+      assert.equal(C.viewerURL(id, cfg), `${cfg.viewerBase}/${cfg.viewerPath}/${id}`);
+      assert.equal(C.viewerShareID(`/recorderai/v/${id}`), null);
+    }
+  } finally {
+    if (oldDoc === undefined) delete globalThis.document; else globalThis.document = oldDoc;
+    if (oldLocation === undefined) delete globalThis.location; else globalThis.location = oldLocation;
+  }
+});
+
 test("Firestore room requests match", () => {
   const f = new C.FirestoreRequests({ cfg, idToken: "tok" });
   const both = (r) => ({ ...describe(r), body: body(r) });

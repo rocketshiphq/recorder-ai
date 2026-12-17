@@ -9,6 +9,7 @@ async function loadOrganization() {
 
 export const organization = await loadOrganization();
 export const publicSignup = organization?.accountAccess === "public";
+for (const disclosure of globalThis.document?.querySelectorAll("[data-public-signin]") || []) disclosure.hidden = !publicSignup;
 const stateScope = organization ? `${organization.projectID}:${publicSignup ? "public-google" : organization.allowedEmailDomain}` : "local";
 // Use a new prefix so unscoped recordings and credentials stay untouched and unassigned.
 export const organizationStorageKey = key => `reel-state:${stateScope}:${key}`;

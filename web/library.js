@@ -1,5 +1,5 @@
-import { meetingStatus, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261210-brand";
-import * as firebase from "./reel/firebase.js?v=20261121-public-signup";
+import { canRequestLiveNotetaker, meetingStatus, mountMeetingCalendar, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261217-inline-startup";
+import * as firebase from "./reel/firebase.js?v=20261217-inline-startup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
 import { clearTeamSignOut, recentTeamSignOut, recordTeamSignOut, teamWorkspaceHash } from "./reel/notetaker-workspace.js?v=1";
@@ -36,12 +36,12 @@ const windowsHistory = el("windows-local-history");
 if (windowsHistory) windowsHistory.hidden = !isWindows;
 const status = el("status");
 let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), recent = [], loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
-let preferences = new Map(), folders = [], organizationReady = false, organizationError = "", organizationMessage = "", creatingFolder = false, accountNumber = 0;
+let preferences = new Map(), folders = [], recordingPreferencesReady = false, organizationReady = false, organizationError = "", organizationMessage = "", creatingFolder = false, accountNumber = 0;
 let rejectedAccount = false;
 let signingOut = false;
 const pendingOrganization = new Set();
 const openManagement = new Set();
-let participantMeetings = [], participantLoading = false, participantError = "", participantLoadNumber = 0;
+let participantMeetings = [], participantLoading = false, participantError = "", participantLoadNumber = 0, participantOptionsLoadNumber = 0;
 let note = null, noteLoading = false, noteError = "", noteLoadNumber = 0;
 let calendar = null;
 let upcomingEvents = [], upcomingLoading = false, upcomingLoaded = false, upcomingLoadNumber = 0, showAllUpcoming = false, noteTab = "Summary";
@@ -216,11 +216,13 @@ function updateView() {
     calendar.dispose(); calendar = null;
   }
   if (calendarView && validUser(currentUser) && !calendar) loadCalendar();
+  else if (calendarView && calendar) calendar.refresh();
   if (wasNotetaker && !notetaker && validUser(currentUser)) { refresh(); loadMeetings(); }
   el("search").placeholder = meetingsView ? "Search meetings" : "Search recordings";
   document.title = `${title} · ${productName()}`;
   for (const [id, selected] of [["nav-library", !recentView && !meetingsView && !calendarView && !isPinned() && !isArchived() && !selectedFolder()], ["nav-recent", recentView], ["nav-meetings", meetingsView && !isTasks() && !isConnect()], ["nav-tasks", isTasks()], ["nav-connect", isConnect()], ["nav-calendar", calendarView], ["nav-pinned", isPinned()], ["nav-archive", isArchived()]]) {
-    el(id).href = libraryURL(id.slice(4));
+    // Use a fragment when returning from another tab so the browser keeps the active session.
+    el(id).href = fixedNotetaker && id === "nav-meetings" ? new URL("#meetings", location.href).href : libraryURL(id.slice(4));
     el(id).classList.toggle("active", selected);
     if (selected) el(id).setAttribute("aria-current", "page"); else el(id).removeAttribute("aria-current");
   }
@@ -237,25 +239,21 @@ function updateView() {
     else { loadMeetings(); loadParticipantMeetings(); loadUpcoming(); }
   }
 }
-async function loadCalendar() {
+function loadCalendar() {
   const panel = el("meeting-calendar-panel"), generation = accountNumber;
-  const stillOnCalendar = () => isCalendar() && generation === accountNumber && validUser(currentUser);
   if (!document.getElementById("calendar-style") && fixedNotetaker) {
     const css = document.createElement("link");
     css.id = "calendar-style"; css.rel = "stylesheet";
     css.href = new URL("./meeting-calendar.css?v=20261210-brand", import.meta.url);
     document.head.append(css);
   }
-  panel.textContent = "Loading your calendar…";
   try {
-    const { mountMeetingCalendar } = await import("./meeting-calendar.js?v=20261210-brand");
-    if (!stillOnCalendar() || calendar) return;
     calendar = mountMeetingCalendar({ container: panel, compact: notetaker, session: async () => {
       const snapshot = sessionSnapshot(currentUser);
       return snapshot && { ...snapshot, isCurrent: () => currentUser?.uid === snapshot.uid && accountNumber === generation && auth.currentUser?.uid === snapshot.uid };
     }});
   } catch {
-    if (stillOnCalendar()) panel.textContent = "Couldn't load the calendar. Reload this page to try again.";
+    panel.textContent = "Couldn't load the calendar. Reload this page to try again.";
   }
 }
 function relativeDate(millis) {
@@ -335,7 +333,7 @@ function render() {
     const title = folders.find((f) => f.id === folderID)?.name || "Folder";
     el("view-title").textContent = title; el("video-tab").textContent = title; document.title = `${title} · ${productName()}`;
   }
-  const screenEntries = organizationReady ? entries.map((r) => ({ ...r, title: displayedSharedTitle(preferenceFor(r.id).titleOverride, r.title) })).filter((r) => !meetingShareIDs.has(r.id) && preferenceFor(r.id).archived === isArchived()) : [];
+  const screenEntries = recordingPreferencesReady ? entries.map((r) => ({ ...r, title: displayedSharedTitle(preferenceFor(r.id).titleOverride, r.title) })).filter((r) => !meetingShareIDs.has(r.id) && preferenceFor(r.id).archived === isArchived()) : [];
   const available = screenEntries.filter((r) => (!isRecent() || visits.has(r.id)) && (!isPinned() || preferenceFor(r.id).pinned) && (!folderID || preferenceFor(r.id).folderId === folderID));
   const filtered = available.filter((r) => r.title.toLocaleLowerCase().includes(term));
   const sort = el("sort").value;
@@ -348,7 +346,7 @@ function render() {
   });
   const count = el("result-count");
   const label = available.length === 1 ? "video" : "videos";
-  count.textContent = loading || (!organizationReady && !organizationError) ? "Loading…" : term ? `${ordered.length} of ${available.length} ${label}` : `${available.length} ${label}`;
+  count.textContent = loading || (!recordingPreferencesReady && !organizationError) ? "Loading…" : term ? `${ordered.length} of ${available.length} ${label}` : `${available.length} ${label}`;
   for (const r of ordered) {
     const row = document.createElement("article"); row.className = "recording"; row.dataset.recordingId = r.id;
     const thumbnail = document.createElement("button"); thumbnail.className = "thumbnail-button"; thumbnail.type = "button";
@@ -400,7 +398,7 @@ function render() {
       catch { message("Couldn't copy the link. Open the recording and copy its address from your browser.", true); }
     });
     actions.append(open, copy);
-    const manage = document.createElement("details"); manage.className = "recording-manage";
+    const manage = document.createElement("details"); manage.className = "recording-manage"; manage.hidden = !organizationReady;
     const manageSummary = document.createElement("summary"); manageSummary.textContent = "⋯";
     manageSummary.setAttribute("aria-label", `Manage recording: ${r.title}`); manageSummary.title = "Manage recording";
     manage.open = openManagement.has(r.id);
@@ -441,7 +439,7 @@ function render() {
     row.append(thumbnail, info, actions); list.append(row);
   }
   if (loadError) message(loadError, true);
-  else if (validUser(currentUser) && !organizationReady) message(organizationError ? "Library organization is unavailable. Click Refresh to try again." : "Loading library organization…", !!organizationError);
+  else if (validUser(currentUser) && !recordingPreferencesReady) message(organizationError ? "Library organization is unavailable. Click Refresh to try again." : "Loading library organization…", !!organizationError);
   else if (validUser(currentUser) && !loading) message(!entries.length ? "No uploaded recordings yet. Choose New video to start recording." : !available.length && isRecent() ? "Videos you open from this library appear here, most recent first. Recent is saved in this browser for your account." : !available.length && isArchived() ? "No archived recordings. Archiving organizes your library and does not revoke share links." : !available.length && isPinned() ? "Pin a recording to find it here." : !available.length && folderID ? "No recordings in this folder. Move a recording here from its folder menu." : !filtered.length ? "No recordings match your search." : "");
 }
 // ---- Notetaker AI: coming up, past meetings by day, and the note reader ----
@@ -488,7 +486,8 @@ function summaryBlocks(text) {
   return blocks;
 }
 function summaryPreview(text) {
-  const first = summaryBlocks(text).find((block) => block.type !== "heading");
+  const blocks = summaryBlocks(text);
+  const first = blocks.find((block) => block.type !== "heading") || blocks[0];
   return first ? (first.label ? `${first.label}: ${first.text}` : first.text) : "";
 }
 async function joinMeeting(event, button) {
@@ -547,6 +546,11 @@ function eventRow(event, now, conflicts = new Set()) {
     action.href = recovery.url;
     side.append(action);
   }
+  if (canRequestLiveNotetaker(event, now.getTime())) {
+    const action = node("a", "nt-join", "Add Notetaker");
+    action.href = libraryURL(`calendar-meeting=${event.id}`);
+    side.append(action);
+  }
   if (/^[0-9a-f]{64}$/.test(String(event.id)) && end > now && minutes <= 15 && !["cancelled", "declined", "failed", "completed"].includes(event.status)) {
     const join = node("button", "nt-join", "Join"); join.type = "button"; join.title = "Open the meeting in a new tab";
     join.addEventListener("click", () => joinMeeting(event, join)); side.append(join);
@@ -590,10 +594,9 @@ function renderMeetings() {
   {
     const section = node("section", "nt-section"); section.setAttribute("aria-label", "Coming up");
     const heading = node("div", "nt-section-head"); heading.append(node("h2", "", "Coming up"));
-    const manage = node("a", "nt-link", "Calendar and joining"); manage.href = libraryURL("calendar"); heading.append(manage);
     section.append(heading);
     if (!upcoming.length) section.append(node("p", "nt-empty", upcomingLoading || !upcomingLoaded ? "Loading your calendar…"
-      : term ? "No upcoming meetings match your search." : future.length ? "No more meetings today or tomorrow." : "No upcoming meetings. Check that your calendar is connected under Calendar and joining."));
+      : term ? "No upcoming meetings match your search." : future.length ? "No more meetings today or tomorrow." : "No upcoming meetings. Check your connection in Meeting calendar."));
     const shown = showAllUpcoming || term ? upcoming : upcoming.slice(0, 3);
     if (shown.some(event => event.status === "scheduled" && event.capture_provider === "desktop" && !event.continuation_status)) {
       const help = isWindows ? "In Notetaker AI Companion settings, check “Automatically join and record eligible meetings”. Keep the app open and this PC awake."
@@ -701,10 +704,10 @@ function renderMeetings() {
     if (m.shared_with_me) main.querySelector("strong").append(node("span", "nt-soon nt-maybe", "Shared with you"));
     if (m.tasks_done) main.querySelector("strong").append(node("span", "nt-soon nt-done", `${m.tasks_done} done`));
     row.append(main, peopleChips(m.attendees), node("span", "nt-length", lengthLabel(m.duration_seconds)));
-    if (!ready) row.append(node("span", "nt-chip nt-chip-off", m.participantNote ? "No notes" : fromMac ? "On a Mac" : fromBrowser ? "In browser" : "Saved locally"));
+    if (!ready && !m.participantNote) row.append(node("span", "nt-chip nt-chip-off", fromMac ? "On a Mac" : fromBrowser ? "In browser" : "Saved locally"));
     past.append(row);
   }
-  if (!filtered.length && !busy) past.append(node("p", "nt-empty", term || pastPerson || pastRange !== "any" ? "No meetings match. Try a different search or filter." : "No meeting notes yet. Notes appear here after Notetaker AI records a call you were invited to."));
+  if (!filtered.length && !busy) past.append(node("p", "nt-empty", term || pastPerson || pastRange !== "any" ? "No meetings match. Try a different search or filter." : "No meeting notes yet. Record a meeting or sync a recording from your phone."));
   list.append(past);
   if (meetingError || participantError) message([meetingError, participantError].filter(Boolean).join(" "), true);
   else message(busy && !combined.length ? "Loading meetings…" : "");
@@ -1249,19 +1252,21 @@ function renderNote() {
 async function loadUpcoming() {
   if (publicSignup || !validUser(currentUser) || !organization?.meetingServiceURL) return;
   const user = currentUser, uid = user.uid, number = ++upcomingLoadNumber;
+  const current = () => number === upcomingLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   upcomingLoading = !upcomingEvents.length;
   try {
     const token = await user.getIdToken();
+    if (!current()) return;
     const response = await fetch(organization.meetingServiceURL + "/calendar/meetings", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
     if (!response.ok) throw new Error();
     const data = await response.json();
-    if (number !== upcomingLoadNumber || currentUser?.uid !== uid || auth.currentUser?.uid !== uid) return;
+    if (!current()) return;
     upcomingEvents = (Array.isArray(data.meetings) ? data.meetings : []).filter((e) => e && typeof e.title === "string"
       && !Number.isNaN(Date.parse(e.start)) && !Number.isNaN(Date.parse(e.end)) && typeof e.status === "string")
       .map(e => ({ ...e, consent_mode: data.consent_mode }));
     relayMeetingSchedule(uid, data.consent_mode, upcomingEvents);
-  } catch { if (number === upcomingLoadNumber && currentUser?.uid === uid) upcomingEvents = []; }
-  if (number === upcomingLoadNumber && currentUser?.uid === uid) { upcomingLoading = false; upcomingLoaded = true; if (isMeetings() && !selectedNote()) render(); }
+  } catch { if (current()) upcomingEvents = []; }
+  if (current()) { upcomingLoading = false; upcomingLoaded = true; if (isMeetings() && !selectedNote()) render(); }
 }
 // Keep the receipt current while the user is attending the call in another tab.
 if (!publicSignup && notetaker) {
@@ -1271,7 +1276,14 @@ if (!publicSignup && notetaker) {
     if (upcomingEvents.some(event => Date.parse(event.start) - 180000 <= now && now < Date.parse(event.end))) loadUpcoming();
   };
   setInterval(updateActiveMeeting, 15000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) updateActiveMeeting(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    updateActiveMeeting();
+    if (isMeetings() && !isTasks() && !isConnect() && !selectedNote() && !participantLoading
+        && !namingFolder && !namingShared && !savingPrompt && !el("ask-home")?.value && !pastFolder) {
+      loadParticipantMeetings({ background: true });
+    }
+  });
 }
 async function loadNote() {
   const id = selectedNote(); if (publicSignup || !id || !validUser(currentUser)) return;
@@ -1290,17 +1302,21 @@ async function loadNote() {
     note = data.meeting; noteLoading = false; render();
   } catch { if (current()) { noteLoading = false; noteError = "Couldn't load meeting notes. Check your connection and click Refresh."; render(); } }
 }
-async function loadParticipantMeetings() {
+async function loadParticipantMeetings({ background = false } = {}) {
   if (publicSignup || !validUser(currentUser)) return;
   const user = currentUser, uid = user.uid, number = ++participantLoadNumber;
-  participantLoading = true; participantError = ""; participantMeetings = []; render();
+  participantLoading = true; participantError = "";
+  if (!background) { participantMeetings = []; render(); }
   const current = () => number === participantLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   try {
     const token = await user.getIdToken(); if (!current()) return;
     let cursor = null; const seen = new Set(), results = new Map();
     do {
-      const url = new URL(DELIVERY_API); url.searchParams.set("limit", "50"); if (cursor !== null) url.searchParams.set("cursor", cursor);
-      const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+      const firstPage = cursor === null;
+      const url = new URL(DELIVERY_API); url.searchParams.set("limit", "100"); if (cursor !== null) url.searchParams.set("cursor", cursor);
+      const page = fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+      if (firstPage && !background) loadParticipantOptions(token);
+      const response = await page;
       if (!response.ok) throw new Error();
       const data = await response.json(); if (!current()) return;
       if (!Array.isArray(data.meetings)) throw new Error();
@@ -1308,21 +1324,25 @@ async function loadParticipantMeetings() {
       cursor = data.next_cursor;
       if (cursor !== null && (typeof cursor !== "string" || seen.has(cursor))) throw new Error();
       if (cursor !== null) seen.add(cursor);
-    } while (cursor !== null);
-    participantMeetings = [...results.values()]; participantLoading = false; render();
-    try {
-      const response = await fetch(organization.deliveryServiceURL + "/delivery/folders", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-      const data = response.ok ? await response.json() : null;
-      if (current() && Array.isArray(data?.folders)) { noteFolders = data.folders.filter((folder) => folder && typeof folder.id === "string" && typeof folder.name === "string"); render(); }
-      const [shared, prompts] = await Promise.all(["/delivery/shared-folders", "/delivery/prompts"].map((path) =>
-        fetch(organization.deliveryServiceURL + path, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" }).then((r) => r.ok ? r.json() : null).catch(() => null)));
-      if (current()) {
-        if (Array.isArray(shared?.folders)) sharedFolders = shared.folders;
-        if (prompts && Array.isArray(prompts.mine) && Array.isArray(prompts.team)) savedPrompts = prompts;
-        render();
+      if (firstPage && !background && cursor !== null) {
+        participantMeetings = [...results.values()]; render();
       }
-    } catch { /* folders are optional; the list works without them */ }
+    } while (cursor !== null);
+    participantLoading = false;
+    if (background && (el("ask-home")?.value || namingFolder || namingShared || savingPrompt || pastFolder || selectedNote())) return;
+    participantMeetings = [...results.values()]; render();
   } catch { if (current()) { participantLoading = false; participantError = "Couldn't load participant notes. Check your connection and click Refresh."; render(); } }
+}
+async function loadParticipantOptions(token) {
+  const uid = currentUser.uid, account = accountNumber, number = ++participantOptionsLoadNumber;
+  const [personal, shared, prompts] = await Promise.all(["folders", "shared-folders", "prompts"].map((path) =>
+    fetch(`${organization.deliveryServiceURL}/delivery/${path}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" })
+      .then((response) => response.ok ? response.json() : null).catch(() => null)));
+  if (account !== accountNumber || number !== participantOptionsLoadNumber || auth.currentUser?.uid !== uid) return;
+  if (Array.isArray(personal?.folders)) noteFolders = personal.folders.filter((folder) => folder && typeof folder.id === "string" && typeof folder.name === "string");
+  if (Array.isArray(shared?.folders)) sharedFolders = shared.folders;
+  if (prompts && Array.isArray(prompts.mine) && Array.isArray(prompts.team)) savedPrompts = prompts;
+  if (isMeetings() && !selectedNote() && !isConnect()) render();
 }
 function validNotionURL(value) {
   try {
@@ -1334,20 +1354,21 @@ function validNotionURL(value) {
 async function loadMeetings() {
   if (publicSignup || !validUser(currentUser)) return;
   const user = currentUser, uid = user.uid, number = ++meetingLoadNumber;
+  const current = () => number === meetingLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   meetingError = ""; meetingLoading = true;
   if (isMeetings()) renderMeetings();
   try {
     const token = await user.getIdToken();
-    if (number !== meetingLoadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     const response = await fetch(MEETINGS_API, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
     if (!response.ok) throw new Error(`Request failed (${response.status})`);
     const data = await response.json();
-    if (number !== meetingLoadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     meetings = Array.isArray(data.meetings) ? data.meetings.filter((m) => m && typeof m.id === "string" && typeof m.title === "string" && typeof m.started_at === "string") : [];
     meetingShareIDs = new Set(meetings.map((m) => m.share_id).filter((id) => typeof id === "string" && /^[a-z0-9]{16,40}$/.test(id)));
     meetingLoading = false; render();
   } catch (error) {
-    if (number !== meetingLoadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     meetingLoading = false; meetings = []; meetingShareIDs = new Set();
     meetingError = `Couldn't load meetings. Check your connection and click Refresh. ${error.message}`;
     render();
@@ -1357,13 +1378,15 @@ async function refresh() {
   if (!validUser(currentUser)) return;
   stopListening();
   const number = ++loadNumber, uid = currentUser.uid;
+  const current = () => number === loadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   loadError = ""; organizationError = ""; organizationMessage = ""; organizationReady = false;
+  recordingPreferencesReady = false;
   let preferencesLoaded = false, foldersLoaded = false, organizationReadFailed = false;
   const listeners = [];
   stopListening = () => { listeners.forEach((stop) => stop()); };
-  function organizationLoaded() { organizationReady = preferencesLoaded && foldersLoaded && !organizationReadFailed; renderFolders(); render(); }
+  function organizationLoaded() { recordingPreferencesReady = preferencesLoaded; organizationReady = preferencesLoaded && foldersLoaded && !organizationReadFailed; renderFolders(); render(); }
   function organizationFailed() {
-    if (number !== loadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     organizationReadFailed = true; organizationReady = false; organizationError = "Couldn't load library organization. Check your connection and click Refresh.";
     renderFolders(); render();
   }
@@ -1371,15 +1394,32 @@ async function refresh() {
   if (!entries.length) setLoading(true);
   message("Loading your library…");
   renderFolders(); render();
+  try {
+    if (!db) {
+      const firestore = await import(FB_CDN + "firebase-firestore.js");
+      if (!current()) return;
+      const database = firestore.getFirestore(auth.app, CLOUD_CONFIG.firestoreDatabase);
+      if (EMU) firestore.connectFirestoreEmulator(database, "127.0.0.1", 8080);
+      fs = firestore;
+      db = database;
+    }
+  } catch (error) {
+    if (!current()) return;
+    el("refresh").disabled = false;
+    setLoading(false);
+    loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + error.message;
+    render();
+    return;
+  }
   listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "recordings"), (snapshot) => {
-    if (number !== loadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     entries = snapshot.docs.map((d) => d.data()).filter((r) => /^[a-z0-9]{16,40}$/.test(r.id) && typeof r.title === "string" && !meetingShareIDs.has(r.id))
       .sort((a, b) => createdMillis(b) - createdMillis(a));
     el("refresh").disabled = false;
     setLoading(false);
     render();
   }, (e) => {
-    if (number !== loadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     el("refresh").disabled = false;
     setLoading(false);
     el("result-count").textContent = entries.length ? `${entries.length} videos` : "Unavailable";
@@ -1387,12 +1427,12 @@ async function refresh() {
     message(loadError, true);
   }));
   listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryPreferences"), (snapshot) => {
-    if (number !== loadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     preferences = new Map(snapshot.docs.map((d) => [d.id, d.data()]));
     preferencesLoaded = true; organizationLoaded();
   }, organizationFailed));
   listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryFolders"), (snapshot) => {
-    if (number !== loadNumber || currentUser?.uid !== uid) return;
+    if (!current()) return;
     folders = snapshot.docs.map((d) => ({ id: d.id, ...d.data() })).filter((f) => typeof f.name === "string").sort((a, b) => a.name.localeCompare(b.name));
     foldersLoaded = true; organizationLoaded();
   }, organizationFailed));
@@ -1425,7 +1465,8 @@ el("folder-form").addEventListener("submit", async (event) => {
   }
 });
 el("refresh").addEventListener("click", () => {
-  if (selectedNote()) loadNote();
+  if (isCalendar()) calendar?.refresh(true);
+  else if (selectedNote()) loadNote();
   else if (isMeetings()) { loadMeetings(); loadParticipantMeetings(); loadUpcoming(); }
   else refresh();
 });
@@ -1448,14 +1489,7 @@ el("sign-out").addEventListener("click", async () => {
   finally { signingOut = false; }
 });
 try {
-  // Notetaker reads meetings through its services. Firestore is for Recorder's video library.
-  const [session, firestore] = await Promise.all([loadAuth(), fixedNotetaker ? null : import(FB_CDN + "firebase-firestore.js")]);
-  ({ auth, am } = session);
-  if (firestore) {
-    fs = firestore;
-    db = fs.getFirestore(auth.app, CLOUD_CONFIG.firestoreDatabase);
-    if (EMU) fs.connectFirestoreEmulator(db, "127.0.0.1", 8080);
-  }
+  ({ auth, am } = await loadAuth());
   observeReelAccount(am, auth, (user, candidate) => {
     const signedOut = signingOut || !!currentUser;
     ++accountNumber;
@@ -1467,7 +1501,8 @@ try {
     closePlayer();
     if (!publicSignup && notetaker && currentUser?.uid !== user?.uid) relayMeetingSchedule(null, "ask", []);
     currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; recent = validUser(user) ? readRecent(user.uid) : []; el("recordings").replaceChildren();
-    preferences = new Map(); folders = []; organizationReady = false; organizationError = ""; organizationMessage = ""; pendingOrganization.clear(); creatingFolder = false;
+    preferences = new Map(); folders = []; recordingPreferencesReady = false; organizationReady = false; organizationError = ""; organizationMessage = ""; pendingOrganization.clear(); creatingFolder = false;
+    noteFolders = []; sharedFolders = []; savedPrompts = { mine: [], team: [] }; pastFolder = "";
     el("folder-form").hidden = true; el("folder-name").value = ""; el("folder-form").querySelector('button[type="submit"]').disabled = false; renderFolders(); organizationStatus();
     if (selectedFolder()) { el("view-title").textContent = "Folder"; el("video-tab").textContent = "Folder"; document.title = `Folder · ${productName()}`; }
     const allowed = validUser(user);

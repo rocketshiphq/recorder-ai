@@ -29,6 +29,12 @@ export function meetingStatus(event, now = Date.now()) {
   return statuses[event.status] || "Status unavailable";
 }
 
+export function canRequestLiveNotetaker(event, now = Date.now()) {
+  return /^[a-f0-9]{64}$/.test(event.id) && event.capture_provider === "cloud"
+    && event.status === "awaiting_consent" && event.consent_mode !== "approved"
+    && Date.parse(event.start) <= now && Date.parse(event.end) > now;
+}
+
 export function recordingCopyStatus(copy) {
   if (!copy) return "";
   const count = copy.delivered_count;
@@ -131,13 +137,15 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
   if (!container || typeof session !== "function") throw new TypeError("container and session are required");
   const state = { uid: null, config: null, events: [], history: [], cursor: null, firstHistoryCursor: null, loadedHistory: false, due: [], capabilities: null, busy: false, error: "", download: null, browserRequest: null, disposed: false, picker: null };
   let pollTimer = null;
+  let refreshNumber = 0, refreshing = false;
+  let focusedMeeting = null;
   let calendarNotice = calendarResult === "connected" ? "Google Calendar connected. Choose which calendars Reel can read."
     : calendarResult === "error" ? "Google Calendar connection did not finish. Try connecting again." : "";
 
   container.innerHTML = `
     <section class="mc-card" aria-labelledby="mc-heading">
       <div class="mc-heading"><div><h2 id="mc-heading">Meeting calendar</h2><p class="mc-subtitle">Connect Google Calendar to request meeting entry.</p></div><span class="mc-live" data-live></span></div>
-      <p class="mc-message" data-message role="status" aria-live="polite"></p>
+      <p class="mc-message" data-message role="status" aria-live="polite">Loading your calendar…</p>
       <div class="mc-browser-request" data-browser hidden></div>
       <div class="mc-capabilities" data-capabilities></div>
       <div class="mc-connect" data-connect></div>
@@ -173,12 +181,14 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     relayMeetingSchedule(state.uid, state.config?.consent_mode || "ask", state.events);
   }
   function clearForAccountChange(uid = null) {
+    focusedMeeting = null;
     state.uid = uid;
     state.history = [];
     state.cursor = null;
     state.firstHistoryCursor = null;
     state.loadedHistory = false;
     state.config = null; state.events = []; state.due = []; state.capabilities = null;
+    state.dueLoading = false;
     state.error = ""; state.busy = false; state.download = null; state.picker = null;
     relaySchedule();
     for (const element of container.querySelectorAll('input[type="checkbox"]')) element.checked = false;
@@ -212,6 +222,11 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
 
   function render() {
     if (state.disposed) return;
+    const targetId = compact ? /^#calendar-meeting=([a-f0-9]{64})$/.exec(location.hash)?.[1] : null;
+    if (focusedMeeting !== targetId) focusedMeeting = null;
+    const activeControl = document.activeElement;
+    const activeAction = targetId && activeControl.dataset.id === targetId ? activeControl.dataset.action : null;
+    const keepAttestationFocus = targetId && activeControl.dataset.attest === targetId;
     const consentKey = JSON.stringify([state.uid, state.config?.enabled, state.config?.scope_revision, state.config?.consent_mode]);
     const wasOpen = !!container.querySelector("details.mc-recent[open]");
     const savedInputs = [...container.querySelectorAll('input[type="checkbox"]:not([data-calendar-choice]),select')]
@@ -280,6 +295,9 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
       ${connected ? `<p class="mc-connected">${count} Google ${count === 1 ? "calendar" : "calendars"} selected</p>` : ""}
       <button type="button" class="mc-primary" data-action="choose-calendars" ${!ready ? "disabled" : ""}>${connected ? "Change calendars" : "Choose Google calendars"}</button>
       ${calendarAuthorized && !connected ? connectGoogle + disconnectGoogle : ""}`;
+    if (publicSignup && calendarOAuth) {
+      q("[data-connect]").insertAdjacentHTML("beforeend", `<p class="mc-note mc-calendar-privacy">Reel reads only calendars you select and uses event titles, times, links, and attendee details to find and manage meetings. Your Calendar token is encrypted, and event history is stored with your private account. If you choose cloud transcription, OpenAI receives recording audio; if you choose an AI summary, OpenAI receives the transcript, title, and attendee email addresses and names when available. Google Calendar data is not used for ads or generalized AI training. <a href="https://www.rocketshiphq.com/reel-privacy-policy/">Google Calendar privacy details</a> · <a href="https://myaccount.google.com/permissions">Revoke Google access</a>.</p>`);
+    }
 
     const mode = state.config?.consent_mode === "approved" ? "approved" : "ask";
     const cloudCalendar = !desktop || hybridCloud;
@@ -304,10 +322,11 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     for (const due of state.due || []) if (!rows.some((event) => event.id === due.id)) rows.push(due);
     // Compact: this screen holds settings; meetings themselves live on the Meetings page.
     // Keep only the last two weeks of real recordings, newest first, behind a fold.
-    if (compact) rows = rows.filter((event) => event.status !== "cancelled" && Date.parse(event.start) > Date.now() - 14 * 864e5
-      && Date.parse(event.start) < Date.now()).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+    const now = Date.now();
+    if (compact) rows = rows.filter((event) => event.status !== "cancelled" && Date.parse(event.start) > now - 14 * 864e5
+      && Date.parse(event.start) <= now).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
     if (!rows.length) {
-      const emptyText = !hasCapabilities || (publicSignup && !connected) ? "" : "No calendar meetings to show. Sync to refresh.";
+      const emptyText = state.dueLoading ? "Loading your meetings…" : !hasCapabilities || (publicSignup && !connected) ? "" : "No calendar meetings to show. Sync to refresh.";
       q("[data-events]").innerHTML = emptyText ? `<p class="mc-empty">${emptyText}</p>` : "";
     }
     else q("[data-events]").innerHTML = `${compact ? `<details class="mc-recent"><summary>Recordings from the last two weeks (${rows.length}): downloads, Notion and recovery</summary>` : "<h3>Meetings</h3>"}<ul class="mc-list">${rows.map((event) => {
@@ -350,19 +369,38 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
       if (element.type === 'checkbox') element.checked = input.checked;
       else if (element.tagName === 'SELECT') element.value = input.value;
     }
+    if (targetId && state.capabilities) {
+      const target = rows.find(event => event.id === targetId);
+      const checkbox = q(`[data-attest="${targetId}"]`);
+      if (checkbox && target && canRequestLiveNotetaker(target, now) && state.config?.enabled && state.config?.consent_mode === "ask") {
+        if (focusedMeeting !== targetId) {
+          checkbox.closest("details").open = true;
+          checkbox.focus();
+          focusedMeeting = targetId;
+        } else if (keepAttestationFocus) checkbox.focus({ preventScroll: true });
+        else if (activeAction) q(`[data-id="${targetId}"][data-action="${CSS.escape(activeAction)}"]`)?.focus({ preventScroll: true });
+      } else if (!focusedMeeting && !state.error && !state.dueLoading) {
+        q("[data-message]").textContent = "This meeting is no longer available to add Notetaker.";
+      }
+    }
   }
 
   async function refresh(force = false) {
-    if (state.disposed || document.hidden || (state.busy && !force)) return;
+    if (state.disposed || document.hidden || ((state.busy || refreshing) && !force)) return;
+    const number = ++refreshNumber;
+    const latest = () => number === refreshNumber && !state.disposed;
+    refreshing = true;
     try {
       const current = await currentSession();
+      if (!latest()) return;
       if (!current) { state.uid = null; state.config = null; state.events = []; state.due = []; state.capabilities = null; render(); return; }
       const uid = current.uid;
-      const [settings, due] = await Promise.all([
-        request("/calendar/settings", "GET", undefined, uid),
-        publicSignup ? null : request("/calendar/meetings", "GET", undefined, uid).catch((error) => ({ _error: error })),
-      ]);
-      if (state.uid !== uid || current.isCurrent?.() === false || state.disposed) return;
+      const active = () => latest() && state.uid === uid && current.isCurrent?.() !== false;
+      const firstTeamLoad = !publicSignup && !state.capabilities;
+      const settingsRequest = request("/calendar/settings", "GET", undefined, uid);
+      const dueRequest = publicSignup ? null : request("/calendar/meetings", "GET", undefined, uid).catch((error) => ({ _error: error }));
+      const [settings, due] = await Promise.all([settingsRequest, firstTeamLoad ? null : dueRequest]);
+      if (!active()) return;
       const previous = state.config;
       state.config = settings.config || null;
       state.events = Array.isArray(settings.events) ? settings.events : [];
@@ -377,15 +415,20 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
       }
       state.capabilities = settings.capabilities || { calendar: false, bot: false };
       relaySchedule();
-      state.due = publicSignup ? state.events : Array.isArray(due) ? due : Array.isArray(due.meetings) ? due.meetings : Array.isArray(due.events) ? due.events : [];
-      if (due?._error) state.error = due._error.message;
-      else state.error = "";
       if (previous?.scope_revision !== state.config?.scope_revision || previous?.enabled !== state.config?.enabled) {
         state.picker = null;
         onSelectionChange?.();
       }
+      state.dueLoading = firstTeamLoad;
+      if (firstTeamLoad) { state.error = ""; render(); }
+      const meetings = firstTeamLoad ? await dueRequest : due;
+      if (!active()) return;
+      state.dueLoading = false;
+      state.due = publicSignup ? state.events : Array.isArray(meetings) ? meetings : Array.isArray(meetings?.meetings) ? meetings.meetings : Array.isArray(meetings?.events) ? meetings.events : [];
+      state.error = meetings?._error?.message || "";
       render();
-    } catch (error) { if (!state.disposed) notifyError(error); }
+    } catch (error) { if (latest()) { state.dueLoading = false; notifyError(error); } }
+    finally { if (latest()) refreshing = false; }
   }
 
   async function act(button) {
@@ -505,6 +548,8 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
   return {
     refresh,
     resetAccount() {
+      ++refreshNumber;
+      refreshing = false;
       clearForAccountChange();
       render();
     },

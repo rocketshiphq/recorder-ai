@@ -35,6 +35,8 @@ a { color: inherit; }
 input,select { width: 100%; border: 0; outline: 0; background: transparent; color: var(--reel-text); font: inherit; }
 input::placeholder { color: var(--reel-text-muted); }
 .account-actions { display: flex; align-items: center; justify-content: flex-end; gap: 9px; color: var(--reel-text-muted); font-size: 12px; }
+.signin-disclosure { flex-basis:100%; color:var(--reel-text-muted); font-size:12px; line-height:1.4; text-align:right; }
+.signin-disclosure a { color:inherit; }
 .page-content { width: min(100%, 1780px); margin: 0 auto; padding: 31px 34px 45px; }
 .heading-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; }
 .breadcrumb { margin-bottom: 4px; color: var(--reel-text-muted); font-size: 12px; }
@@ -213,6 +215,9 @@ html[data-product="notetaker"] :is(#nav-library,#nav-recent,#nav-pinned,#nav-arc
 html:not([data-product="notetaker"]) :is(#nav-meetings,#nav-calendar,#nav-tasks,#nav-connect) { display: none !important; }
 html[data-product="notetaker"] .brand-mark { color: var(--reel-accent); text-shadow: 0 0 0 var(--reel-accent); }
 html[data-product="notetaker"] #nav-calendar { margin-left: 0; min-height: 0; color: inherit; font-size: inherit; }
+.desktop-download { margin: 0 0 8px; padding: 0 9px; }
+.desktop-download a, .desktop-download a.button.secondary { display: inline; padding: 0; border: 0; background: transparent; color: var(--reel-text-muted); font-size: 12px; text-decoration: none; }
+.desktop-download a:hover { text-decoration: underline; }
 .other-product { display: block; margin: 0 0 8px; padding: 0 9px; color: var(--reel-text-muted); font-size: 11px; text-decoration: none; }
 .other-product:hover { color: var(--reel-text); text-decoration: underline; }
 .other-product small { display: none; }

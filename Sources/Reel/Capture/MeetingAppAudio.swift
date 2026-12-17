@@ -95,17 +95,8 @@ final class MeetingAppAudio: @unchecked Sendable {
             try Self.check(AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, queue) { [weak self] _, buffers, timestamp, _, _ in
                 guard bytesPerFrame > 0, let source = AVAudioPCMBuffer(pcmFormat: input, bufferListNoCopy: buffers),
                       source.frameLength > 0 else { return }
-                let capacity = AVAudioFrameCount(ceil(Double(source.frameLength) * output.sampleRate / input.sampleRate)) + 32
-                guard let destination = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return }
-                var consumed = false
-                var error: NSError?
-                let status = converter.convert(to: destination, error: &error) { _, flag in
-                    flag.pointee = consumed ? .noDataNow : .haveData
-                    if consumed { return nil }
-                    consumed = true
-                    return source
-                }
-                guard status != .error, let data = destination.floatChannelData, destination.frameLength > 0 else { return }
+                guard let destination = converter.convertChunk(source),
+                      let data = destination.floatChannelData else { return }
                 let time = CMClockMakeHostTimeFromSystemUnits(timestamp.pointee.mHostTime).seconds
                 self?.onSamples(time, Array(UnsafeBufferPointer(start: data[0], count: Int(destination.frameLength) * 2)))
             }, "read meeting audio")

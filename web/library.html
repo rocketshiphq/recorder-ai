@@ -10,10 +10,17 @@
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js" crossorigin>
+  <!-- Fetch the public configuration module while the library module downloads.
+       These URLs match library.js imports so the browser reuses each module. -->
+  <link rel="modulepreload" href="./organization.js?v=20261202-notetaker-entry">
+  <link rel="modulepreload" href="./reel/firebase.js?v=20261217-inline-startup">
+  <link rel="modulepreload" href="./meeting-calendar.js?v=20261217-inline-startup">
+  <link rel="modulepreload" href="./reel/notetaker-workspace.js?v=1">
+  <link rel="modulepreload" href="./reel/shared-title.js?v=20261105-parity2">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
-  <link rel="stylesheet" href="./library.css?v=20261210-brand">
+  <link rel="stylesheet" href="./library.css?v=20261215-public-signin-privacy">
   <link rel="stylesheet" href="./meeting-calendar.css?v=20261210-brand">
-  <script type="module" src="./library.js?v=20261210-brand"></script>
+  <script type="module" src="./library.js?v=20261217-inline-startup"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -39,7 +46,7 @@
     <main class="main-area">
       <header class="topbar">
         <label class="search" aria-label="Search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search recordings" disabled></label>
-        <div class="account-actions recorder-downloads"><a class="button secondary" data-recorder-download href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
+        <div class="account-actions recorder-downloads"><a class="button secondary" data-recorder-download href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span class="signin-disclosure" data-public-signin hidden>Sign in with Google to use your private library for recordings you choose to upload. No Calendar connection is needed. <a href="https://www.rocketshiphq.com/reel-privacy-policy/">Privacy policy</a></span><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
       </header>
       <section class="page-content">
         <div class="heading-row">

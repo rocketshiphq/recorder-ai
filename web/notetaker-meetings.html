@@ -10,9 +10,16 @@
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js" crossorigin>
+  <!-- Fetch the public configuration module while the library module downloads.
+       These URLs match library.js imports so the browser reuses each module. -->
+  <link rel="modulepreload" href="./organization.js?v=20261202-notetaker-entry">
+  <link rel="modulepreload" href="./reel/firebase.js?v=20261217-inline-startup">
+  <link rel="modulepreload" href="./meeting-calendar.js?v=20261217-inline-startup">
+  <link rel="modulepreload" href="./reel/notetaker-workspace.js?v=1">
+  <link rel="modulepreload" href="./reel/shared-title.js?v=20261105-parity2">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
-  <link rel="stylesheet" href="./library.css?v=20261210-brand">
-  <script type="module" src="./library.js?v=20261210-brand"></script>
+  <link rel="stylesheet" href="./library.css?v=20261217-meetings">
+  <script type="module" src="./library.js?v=20261217-inline-startup"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -32,6 +39,7 @@
       </nav>
       <div id="folder-section" hidden><div class="library-label folder-label">FOLDERS</div><nav id="folder-nav" class="primary-nav" aria-label="Recording folders"></nav><button id="new-folder" class="secondary" type="button" disabled>New folder</button></div>
       <div class="sidebar-spacer"></div>
+      <div class="desktop-download"><a data-notetaker-download href="https://github.com/rocketshiphq/notetaker-ai/releases/latest">Download for Mac</a></div>
       <a id="other-product" class="other-product" href="#">Notetaker AI <span aria-hidden="true">↗</span><small>Meetings, notes and calendar</small></a>
       <div class="personal-library"><span class="avatar" aria-hidden="true">▤</span><span><strong>Your meetings</strong><small>Private to you and attendees</small></span></div>
     </aside>
@@ -39,7 +47,7 @@
       <header class="topbar">
         <label class="search" aria-label="Search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search meetings" disabled></label>
         <div class="account-actions">
-          <a class="button secondary" data-notetaker-download href="https://github.com/rocketshiphq/notetaker-ai/releases/latest">Download for Mac</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
+          <button id="sign-in" type="button" hidden>Sign in with Google</button><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
       </header>
       <section class="page-content">
         <div class="heading-row">

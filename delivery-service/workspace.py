@@ -113,12 +113,17 @@ def normalize_user(raw):
     }
 
 
+def read_state(store, key):
+    read_current = getattr(store, 'read_current', None)
+    return read_current(key) if read_current else store.load(key)[0]
+
+
 def load_extra(store, meeting_id):
-    return normalize_extra(store.load(extra_key(meeting_id))[0])
+    return normalize_extra(read_state(store, extra_key(meeting_id)))
 
 
 def load_user(store, email):
-    return normalize_user(store.load(user_key(email))[0])
+    return normalize_user(read_state(store, user_key(email)))
 
 
 def access_level(note, extra, email):

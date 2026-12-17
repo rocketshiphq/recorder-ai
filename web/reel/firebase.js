@@ -59,8 +59,10 @@ export const CLOUD_CONFIG = EMU
 /** firebase-app + firebase-auth from gstatic, with the emulator wired up when testing. */
 export async function loadAuth() {
   if (!organization) throw new Error("Cloud sign-in is not configured.");
-  const appM = await import(FB_CDN + "firebase-app.js");
-  const am = await import(FB_CDN + "firebase-auth.js");
+  const [appM, am] = await Promise.all([
+    import(FB_CDN + "firebase-app.js"),
+    import(FB_CDN + "firebase-auth.js"),
+  ]);
   const app = appM.initializeApp(EMU ? { ...FIREBASE_CONFIG, projectId: "demo-reel" } : FIREBASE_CONFIG);
   const auth = am.getAuth(app);
   if (EMU && !auth.emulatorConfig) am.connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });

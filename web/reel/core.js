@@ -175,7 +175,25 @@ export function downloadURL(shareID, file, key = null, cfg = CLOUD) {
   return `${cfg.storageOrigin}/v0/b/${cfg.bucket}/o/${encodedObjectName(objectPath(shareID, file, key))}?alt=media`;
 }
 
-export function viewerURL(shareID, cfg = CLOUD) { return `${cfg.viewerBase}/${cfg.viewerPath || "v"}/${shareID}`; }
+// Hosted product pages can mount their viewer under a path on the same origin.
+function mountedViewerPath() {
+  const path = globalThis.document?.querySelector('meta[name="reel-share-base"]')?.content;
+  return typeof path === "string" && /^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(path) ? path : null;
+}
+
+export function viewerURL(shareID, cfg = CLOUD) {
+  const mount = mountedViewerPath();
+  const base = mount ? globalThis.location.origin + mount : `${cfg.viewerBase}/${cfg.viewerPath || "v"}`;
+  return `${base}/${shareID}`;
+}
+
+export function viewerShareID(pathname) {
+  const index = pathname.replace(/\/$/, "").lastIndexOf("/");
+  const path = pathname.slice(0, index);
+  if (path !== "/v" && path !== mountedViewerPath()) return null;
+  const id = pathname.slice(index + 1).replace(/\/$/, "");
+  return /^[a-z0-9]{16,40}$/.test(id) ? id : null;
+}
 
 /** Viewer link, Storage download URL or bare ID → share ID (or null). */
 export function shareIDFrom(input) {
