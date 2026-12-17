@@ -1,0 +1,16 @@
+autonomous_profile: "hands-off"
+autonomous_motions: ["main-red", "bugs", "backlog", "stack"]
+autonomous_landing: "pull-request"
+autonomous_ci: "if-running"
+autonomous_trusted_authors: ["fortytwode"]
+autonomous_open_pr_cap: 5
+autonomous_checks: []
+autonomous_overrides:
+  - motion: main-red
+    max: report
+  - motion: bugs
+    max: report
+  - motion: backlog
+    max: report
+  - motion: stack
+    max: report
