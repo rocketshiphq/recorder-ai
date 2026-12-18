@@ -271,11 +271,11 @@ html[data-product="notetaker"] .page-content { max-width: 980px; }
 .nt-person { padding: 3px 10px; border: 1px solid var(--reel-border); border-radius: 999px; color: var(--reel-text-muted); font-size: 12px; }
 .nt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 18px; }
 .nt-actions :is(button,.button) { font-size: 12px; }
-.nt-tabbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 20px; border-bottom: 1px solid var(--reel-border); }
-.nt-tabs { display: flex; gap: 22px; }
+.nt-tabbar { display: flex; flex-wrap: wrap; padding-bottom: 8px; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 20px; border-bottom: 1px solid var(--reel-border); }
+.nt-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
 .nt-find { width: 190px; max-width: 45%; padding: 5px 9px; border: 1px solid var(--reel-boundary); border-radius: 7px; font: inherit; font-size: 12px; }
-.nt-tab { padding: 9px 0; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--reel-text-muted); font-size: 13px; font-weight: 600; cursor: pointer; }
-.nt-tab.active { border-color: var(--reel-accent); color: var(--reel-text); }
+.nt-tab { padding: 8px 10px; border: 0; border-radius: 8px; background: none; color: var(--reel-text-muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+.nt-tab.active { background: var(--reel-surface-subtle); font-weight: 750; color: var(--reel-text); }
 .nt-panel { font-size: 15px; line-height: 1.65; color: var(--reel-text); }
 .nt-panel h3 { margin: 24px 0 6px; font-size: 15px; font-weight: 700; }
 .nt-panel h3:first-child { margin-top: 0; }
@@ -377,3 +377,11 @@ html[data-product="notetaker"] #meeting-calendar-panel .mc-consent-controls .mc-
 html[data-product="notetaker"] #meeting-calendar-panel .mc-consent-controls button { flex: 0 0 auto; }
 html[data-product="notetaker"] #meeting-calendar-panel .mc-card { max-width: 760px; }
 html[data-product="notetaker"] #meeting-calendar-panel .mc-check input[type="checkbox"] { width: auto; min-width: 0; margin: 3px 0 0; flex: 0 0 auto; }
+
+.nt-recap { overflow-wrap: anywhere; margin-bottom: 20px; }
+.nt-recap > h3:first-child + p { font-size: 17px; line-height: 1.55; }
+.nt-discussion { margin: 16px 0; }
+.nt-discussion > summary { cursor: pointer; font-weight: 650; color: var(--reel-accent); padding: 8px 0; }
+.nt-source { white-space: nowrap; }
+.nt-turn p:focus { background: var(--reel-surface-subtle); outline: 2px solid var(--reel-accent); outline-offset: 3px; }
+.nt-recap .nt-checklist input { flex-shrink: 0; }

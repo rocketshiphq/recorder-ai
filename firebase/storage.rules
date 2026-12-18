@@ -52,11 +52,21 @@ service firebase.storage {
       return id.matches('^r2[0-9a-f]{38}$') || false /* __ALLOW_ANY_LEGACY_CREATE__ */
         || (share in owners && owners[share] == hashing.sha256(request.auth.uid).toHexString().lower());
     }
-    function validReelWrite(id) {
+    // Older clients can only maintain ordinary, unmarked, non-expiring objects.
+    // A protected location or protocol upgrade must never be downgraded.
+    function compatiblePublicWrite(keyed) {
+      return false /* __COMPATIBLE_PUBLIC_WRITES__ */ && !keyed
+        && !('reelShareProtocol' in request.resource.metadata)
+        && !('expiresAt' in request.resource.metadata)
+        && (resource == null || (!('reelShareProtocol' in resource.metadata)
+            && !('expiresAt' in resource.metadata)));
+    }
+    function validReelWrite(id, keyed) {
       return isReelUser()
         && request.resource.size < 5 * 1024 * 1024 * 1024
         && request.resource.metadata.ownerUid == request.auth.uid
         && (!false /* __REQUIRE_SHARE_GRANT__ */
+            || compatiblePublicWrite(keyed)
             || (('reelShareProtocol' in request.resource.metadata)
                 && request.resource.metadata.reelShareProtocol is string
                 && request.resource.metadata.reelShareProtocol.matches('^1:[a-f0-9]{32}$')
@@ -71,18 +81,18 @@ service firebase.storage {
     match /reel/v/{videoId}/{file} {
       allow get: if isReelID(videoId) && isReelFile(file) && (notExpired() || isReelOwner());
       allow list: if false;
-      allow create: if isReelID(videoId) && isReelFile(file) && validReelWrite(videoId)
+      allow create: if isReelID(videoId) && isReelFile(file) && validReelWrite(videoId, false)
         && ((resource == null && legacyCreateAllowed(videoId)) || isReelOwner());
-      allow update: if isReelID(videoId) && isReelFile(file) && isReelOwner() && validReelWrite(videoId);
+      allow update: if isReelID(videoId) && isReelFile(file) && isReelOwner() && validReelWrite(videoId, false);
       allow delete: if isReelOwner();
     }
     match /reel/v/{videoId}/k/{key}/{file} {
       allow get: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file)
         && ((!false /* __REQUIRE_SHARE_GRANT__ */ && notExpired()) || isReelOwner());
       allow list: if false;
-      allow create: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && validReelWrite(videoId)
+      allow create: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && validReelWrite(videoId, true)
         && ((resource == null && legacyCreateAllowed(videoId)) || isReelOwner());
-      allow update: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && isReelOwner() && validReelWrite(videoId);
+      allow update: if isReelID(videoId) && key.matches('^[a-f0-9]{32}$') && isReelFile(file) && isReelOwner() && validReelWrite(videoId, true);
       allow delete: if isReelOwner();
     }
   }

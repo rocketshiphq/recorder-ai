@@ -19,7 +19,7 @@ reel_commit="$(git -C "$reel_repo" rev-parse --verify "$reel_ref^{commit}")"
 paths=(reel_organization.py deployment-adapter/README.md delivery-service/requirements.txt
   delivery-service/app.py delivery-service/providers.py delivery-service/standalone_providers.py delivery-service/slack_recaps.py
   delivery-service/workspace.py delivery-service/assistant.py)
-paths+=(meeting-service/Dockerfile meeting-service/app.py meeting-service/speech.py
+paths+=(meeting-service/Dockerfile meeting-service/app.py meeting-service/speech.py meeting-service/shared_speech.py meeting-service/shared_transcripts.py
   meeting-service/calendar_meetings.py meeting-service/calendar_runtime.py meeting-service/public_calendar_oauth.py
   meeting-service/cloud_processing.py meeting-service/speaker_alignment.py meeting-service/attendee_copy.py
   meeting-service/meet_attendance.py meeting-service/requirements.txt)

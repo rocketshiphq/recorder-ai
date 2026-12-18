@@ -21,6 +21,11 @@
   <meta name="theme-color" content="#f5f2ec">
   <link id="recorder-manifest" rel="manifest">
   <link rel="icon" href="./favicon.svg?v=20261210-brand" type="image/svg+xml">
+  <link rel="modulepreload" href="./organization.js?v=20261202-notetaker-entry">
+  <link rel="modulepreload" href="./reel/core.js?v=20261217-shared-transcript">
+  <link rel="modulepreload" href="./reel/firebase.js?v=20261121-public-signup">
+  <link rel="modulepreload" href="./reel/publisher.js?v=20261217-shared-transcript">
+  <link rel="modulepreload" href="./reel/capture.js?v=20261207-audio-holdback">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
   <link rel="stylesheet" href="./viewer.css?v=20261210-brand">
   <link rel="stylesheet" href="./meeting-calendar.css?v=20261210-brand">
@@ -118,8 +123,9 @@
       </div>
       <div class="checks">
         <label><input type="checkbox" id="camera-on"> Show camera bubble</label>
-        <label id="auto-upload-setting"><input type="checkbox" id="auto-upload"> Upload and share</label>
+        <label id="auto-upload-setting"><input type="checkbox" id="auto-upload" aria-describedby="shared-transcript-disclosure"> Upload and share</label>
       </div>
+      <p id="shared-transcript-disclosure" class="muted small" hidden>Audio from shared MP4 recordings may be sent to OpenAI to create a transcript on the share link.</p>
       <details id="recording-settings" class="recording-settings"><summary>Recording settings</summary>
       <div class="grid">
         <label>Camera background
@@ -328,6 +334,6 @@
   <div id="toast" class="toast" role="status" hidden></div>
   <footer class="foot muted small"><a href="/notetaker" class="muted">Notetaker AI meetings</a></footer>
   <script type="module" src="./reel/install.js?v=20261207-windows-recovery"></script>
-  <script type="module" src="./record.js?v=20261210-brand"></script>
+  <script type="module" src="./record.js?v=20261217-shared-transcript"></script>
 </body>
 </html>

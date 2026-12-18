@@ -97,6 +97,9 @@ def render(source, storage_fragment=None, root=ROOT):
         raise ValueError("invalid protected-share opt-in")
     if protected_rules and not protected_unlock:
         raise ValueError("protectedShareRules requires the protected viewer and publisher")
+    compatible_public = config.get("allowOlderPublicUploads", False)
+    if type(compatible_public) is not bool or (compatible_public and (not protected_rules or is_public)):
+        raise ValueError("allowOlderPublicUploads requires an organization with protectedShareRules")
     has_legacy_owners = "legacyCreateOwnerHashes" in config
     legacy_owners = config.get("legacyCreateOwnerHashes", {})
     hash_pattern = re.compile(r"[a-f0-9]{64}")
@@ -141,6 +144,8 @@ def render(source, storage_fragment=None, root=ROOT):
             if template.count(publishing_marker) != 1:
                 raise ValueError("missing protected room publishing predicate in firestore.rules")
             template = template.replace(publishing_marker, "true")
+        if compatible_public:
+            template = template.replace("false /* __COMPATIBLE_PUBLIC_WRITES__ */", "true")
         if protected_rules:
             template = template.replace("false /* __REQUIRE_SHARE_GRANT__ */", "true")
         rules[name] = (template.replace(marker, predicate)
@@ -154,6 +159,11 @@ def render(source, storage_fragment=None, root=ROOT):
     rules["cors.json"] = json.dumps(cors, indent=2) + "\n"
     public = json.dumps(client, indent=2) + "\n"
     outputs = {name: public for name in (".reel/organization.json", "web/organization.json", "desktop-windows/organization.json")}
+    if "sharedRecorderTranscription" in config:
+        shared_transcription = config["sharedRecorderTranscription"]
+        if type(shared_transcription) is not bool:
+            raise ValueError("invalid sharedRecorderTranscription")
+        outputs["web/organization.json"] = json.dumps({**client, "sharedRecorderTranscription": shared_transcription}, indent=2) + "\n"
     outputs[".reel/backend.env"] = "".join(f"{key}={shlex.quote(value)}\n" for key, value in env.items())
     outputs.update({f".reel/firebase/{name}": data for name, data in rules.items()})
     deployment = json.loads((ROOT / "firebase.json").read_text(encoding="utf-8"))

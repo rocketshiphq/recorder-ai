@@ -279,3 +279,30 @@ test("the opt-in publisher can stage room pointers before hardening existing rea
     assert.equal((await getDoc(ownerPointer)).data().room, nextRoom);
   } finally { await staged.cleanup(); }
 });
+
+test("older organization clients can only write ordinary unmarked public files during rollout", async () => {
+  const compatibility = await initializeTestEnvironment({
+    projectId: "demo-reel-compatible-uploads",
+    storage: { rules: renderedRules("storage.rules", { ...protectedConfig, allowOlderPublicUploads: true }) },
+  });
+  try {
+    const member = uid => compatibility.authenticatedContext(uid, { email: uid + "@northwind.example", email_verified: true }).storage("gs://demo-reel-compatible-uploads.appspot.com");
+    const owner = member("owner");
+    const nonce = "2".repeat(32);
+    const share = "r2" + sha256("reel-owner-v2:owner:" + nonce).slice(0, 38);
+    const path = "reel/v/" + share + "/";
+    const write = (file, extra = {}, actor = owner) => uploadString(ref(actor, path + file), "fixture", "raw",
+      { customMetadata: { ownerUid: "owner", recordingNonce: nonce, ...extra } });
+    await assertSucceeds(write("video.mp4"));
+    await assertSucceeds(write("meta.json"));
+    await assertSucceeds(write("meta.json"));
+    await assertFails(write("meta.json", {}, member("other")));
+    await assertFails(write("meta.json", {expiresAt: "12345"}));
+    await assertFails(write("k/" + key + "/video.mp4"));
+    const marker = {reelShareProtocol: "1:" + "3".repeat(32)};
+    await assertSucceeds(write("k/" + key + "/video.mp4", marker));
+    await assertSucceeds(write("meta.json", marker));
+    await assertFails(write("meta.json"));
+    await assertFails(write("meta.json", marker));
+  } finally { await compatibility.cleanup(); }
+});

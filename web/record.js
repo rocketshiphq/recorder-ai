@@ -6,14 +6,14 @@
 // the next visit.
 import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261215-calendar-privacy";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
-import * as C from "./reel/core.js?v=20261204-tab-share";
+import * as C from "./reel/core.js?v=20261217-shared-transcript";
 import * as store from "./reel/store.js?v=20261204-tab-share";
 import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261126-language";
 import { whisperLanguageOptions } from "./reel/whisper-languages.js?v=20261126-language";
 import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js?v=20261119-choice1";
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
-import { Library, Publisher, APP } from "./reel/publisher.js?v=20261204-tab-share";
+import { Library, Publisher, APP } from "./reel/publisher.js?v=20261217-shared-transcript";
 import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261207-audio-holdback";
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
@@ -805,17 +805,23 @@ async function stop(nav) {
       syncMeetingMetadata(cur);
       processRecording(cur);
     } else {
-      if (cur.transcriptStatus === "pending") processRecording(cur);
+      const sharing = shareOnStop && shareIsCurrent();
+      const cloudTranscript = sharing && settings.uploadMP4 && C.canTranscribeSharedRecording(CLOUD_CONFIG, cur);
+      if (cur.transcriptStatus === "pending" && !cloudTranscript) processRecording(cur);
       if (receiptRecording === r && !$("last-link").textContent) {
         $("last-status").textContent = shareOnStop && shareIsCurrent() ? "Saved. Preparing share link…" : "Saved in this browser";
       }
-      if (shareOnStop && shareIsCurrent()) {
+      if (sharing) {
         if (!linkPresentation) toast("Recording saved. Preparing share link…");
         const publish = publisher.publish(cur, { expectedOwnerUID: owner, ...tabShare,
           onPlayable: r.tabCapture ? presentLink : null }).catch(error => {
           console.error("Publishing saved recording failed", error);
           if (shareIsCurrent()) toast("Recording saved locally. Upload failed. Retry from your recordings.", true);
           return false;
+        });
+        if (cloudTranscript) publish.then(published => {
+          const saved = library.get(cur.id);
+          if (!published && saved?.transcriptStatus === "pending" && visibleToCurrentAccount(saved)) processRecording(saved);
         });
         if (r.tabCapture) {
           await publish;
@@ -1056,6 +1062,8 @@ function refreshForm() {
   $("bg-image-row").hidden = settings.cameraBackground !== "image";
   $("mic").disabled = !C.usesMic(settings.audio);
   $("copy-on-stop").disabled = $("upload-mp4").disabled = !settings.autoUpload;
+  $("shared-transcript-disclosure").hidden = CLOUD_CONFIG.sharedRecorderTranscription !== true || meeting ||
+    !settings.autoUpload || settings.audio === "none";
   if (camOn && settings.cameraBackground !== "none" && effectsSupported()) preloadEffects();
 }
 
@@ -1159,10 +1167,11 @@ async function renderItem(r) {
     btn("Meeting notes", () => openMeetingNotes(r));
   }
   if (!busy && !C.isMeeting(r) && !r.localImport) {
-    bits.push(transcriptionProgress.get(r.id) || "Transcript: " + r.transcriptStatus);
+    const sharedTranscript = r.playback.mp4 && remote && C.canTranscribeSharedRecording(CLOUD_CONFIG, r);
+    bits.push(transcriptionProgress.get(r.id) || (sharedTranscript ? "Transcript on shared video" : "Transcript: " + r.transcriptStatus));
     meta.textContent = bits.join(" · ");
     if (r.transcriptStatus === "ready") btn("Transcript", () => downloadTranscript(r.id));
-    if (!transcriptionJobs.has(r.id)) btn(r.transcriptStatus === "ready" ? "Transcribe again" : "Transcribe", () => processRecording(r));
+    if (!sharedTranscript && !transcriptionJobs.has(r.id)) btn(r.transcriptStatus === "ready" ? "Transcribe again" : "Transcribe", () => processRecording(r));
   }
   if (!busy) btn("Download", () => download(r));
   if (!busy && r.upload !== "uploaded" && !publisher.uploads.has(r.id)) {
@@ -1171,6 +1180,8 @@ async function renderItem(r) {
     const uploadLabel = meeting ? "Share video…" : r.upload === "localOnly" ? "Upload" : "Retry upload";
     btn(tabSave ? (user ? "Save online" : "Sign in to save online") : uploadLabel, async () => {
       if (meeting && !window.confirm("Upload this meeting video and transcript to Reel sharing? This creates a share link. Sending notes to Notion is separate.")) return;
+      if (C.canTranscribeSharedRecording(CLOUD_CONFIG, r) &&
+          !window.confirm("Upload this video and create a share link? Audio from the shared video may be sent to OpenAI to create its transcript.")) return;
       const login = !user ? signIn() : null;
       resetReceipt();
       const copy = pendingLinkCopy();
@@ -1624,6 +1635,9 @@ function openShare(r) {
     const password = $("share-remove").checked ? { remove: true } : pw ? { set: pw } : { keep: true };
     const choice = $("share-expiry").value;
     const expiresAt = choice === "keep" ? r.access.expiresAt : C.expiryDate(choice);
+    const nextKey = password.remove ? null : password.set || r.access.key;
+    if ((r.access.key || r.access.expiresAt) && C.canTranscribeSharedRecording(CLOUD_CONFIG, { ...r, access: { key: nextKey, expiresAt } }) &&
+        !window.confirm("Make this recording available to anyone with the link? Audio may be sent to OpenAI to create a transcript.")) return;
     toast("Updating sharing…");
     const expectedOwnerUID = user?.uid, generation = authGeneration;
     const consentIsCurrent = () => user?.uid === expectedOwnerUID && authGeneration === generation;
@@ -1650,7 +1664,9 @@ async function openTrim(r) {
     if (d.returnValue === "save") await publisher.setTrim(r, parseFloat($("trim-start").value), parseFloat($("trim-end").value));
     else if (d.returnValue === "clear") await publisher.setTrim(r, 0, r.durationSeconds);
     else return;
-    toast(library.get(r.id).trim ? "Trim saved" : "Trim removed");
+    const saved = library.get(r.id);
+    if (saved?.trim && C.canTranscribeSharedRecording(CLOUD_CONFIG, r) && saved.transcriptStatus === "pending") processRecording(saved);
+    toast(saved?.trim ? "Trim saved" : "Trim removed");
   };
   d.showModal();
 }
@@ -1675,11 +1691,17 @@ async function resumeRecordings(ownerUid = null, generation = authGeneration) {
   if (!isCurrent()) return;
   const rows = library.list().filter(include);
   for (const r of rows) {
-    if (autoPublish && !r.tabCapture && (r.upload === "uploading" || r.upload === "pending") &&
-        (r.captureState === "complete" || r.captureState === "recovered") && settings.autoUpload && user && C.automaticCloudAllowed(r)) {
-      publisher.publish(r, { expectedOwnerUID: ownerUid });
-    }
-    if (r.transcriptStatus === "pending" && ["complete", "recovered"].includes(r.captureState)) processRecording(r);
+    const finalized = ["complete", "recovered"].includes(r.captureState);
+    const publishing = autoPublish && !r.tabCapture && ["uploading", "pending"].includes(r.upload) &&
+      finalized && settings.autoUpload && user && C.automaticCloudAllowed(r);
+    const cloudTranscript = C.canTranscribeSharedRecording(CLOUD_CONFIG, r) &&
+      ((r.upload === "uploaded" && r.playback.mp4) || (publishing && settings.uploadMP4));
+    const publish = publishing && publisher.publish(r, { expectedOwnerUID: ownerUid });
+    if (r.transcriptStatus === "pending" && finalized && !cloudTranscript) processRecording(r);
+    else if (publish && cloudTranscript) publish.then(published => {
+      const saved = library.get(r.id);
+      if (!published && isCurrent() && saved?.transcriptStatus === "pending" && visibleToCurrentAccount(saved)) processRecording(saved);
+    });
   }
   resumeMeetingDelivery();
   if (autoPublish) for (const r of rows.slice(0, 20)) publisher.refreshViews(r, ownerUid).catch(() => {});

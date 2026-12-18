@@ -3,9 +3,9 @@
 // starts and segments stream up during capture, so the link is copied the moment recording stops
 // and plays within seconds. Then video.mp4 (assembled locally from the segments), the thumbnail
 // and meta are uploaded in the background. Same remote layout as the Mac app.
-import * as C from "./core.js?v=20261204-tab-share";
+import * as C from "./core.js?v=20261217-shared-transcript";
 import * as store from "./store.js?v=20261204-tab-share";
-import { StorageClient, FirestoreClient, SegmentUploader, CloudError, concurrently } from "./cloud.js?v=20261204-tab-share";
+import { StorageClient, FirestoreClient, SegmentUploader, CloudError, concurrently } from "./cloud.js?v=20261217-shared-transcript";
 import { remux, parseInit, fragmentDuration } from "./fmp4.js";
 
 export const APP_VERSION = "1.2.9";
@@ -463,7 +463,7 @@ export class Publisher {
     // must agree before final metadata can advertise a completed transcript.
     r = this.library.get(id);
     // The entry guard above still requires explicit sharing for every meeting.
-    if (["ready", "none"].includes(r.transcriptStatus)) {
+    if (["ready", "none"].includes(r.transcriptStatus) && !await this.completedCloudTranscript(r, storage)) {
       for (const file of [C.File.transcriptJSON, C.File.transcriptText]) {
         const transcript = await store.getFile(id, file);
         if (!transcript) {
@@ -546,11 +546,28 @@ export class Publisher {
     if (transition) await store.updateRow(r.id, { protectedRoomTransition: { ...transition, activated: true } });
   }
 
+  async completedCloudTranscript(r, storage) {
+    if (this.cfg.sharedRecorderTranscription !== true || C.isMeeting(r) || r.localImport || r.access.key || !r.playback.mp4) return null;
+    const remote = await storage.readJSON(r.shareID, C.File.meta);
+    return remote?.id === r.shareID && remote.transcriptSource === "cloud" &&
+      (["ready", "none"].includes(remote.transcriptStatus) ||
+        (remote.transcriptStatus === "failed" && ["pending", "failed"].includes(r.transcriptStatus))) ? remote : null;
+  }
+
   /** meta.json at the recording's location, plus the locked stub for protected recordings. */
   async uploadMeta(r, status, storage, owner) {
     await this.prepareProtectedRoom(r, storage);
     const options = { expiresAt: r.access.expiresAt };
-    await storage.upload(r.shareID, C.File.meta, C.encodeJSON(C.remoteMeta(r, status, owner, APP)), { key: r.access.key, options });
+    const meta = C.remoteMeta(r, status, owner, APP);
+    const completed = await this.completedCloudTranscript(r, storage);
+    if (completed) {
+      Object.assign(meta, { transcriptSource: "cloud", transcriptStatus: completed.transcriptStatus,
+        summary: completed.summary ?? null, chapters: completed.chapters ?? null });
+    } else if (status === "ready" && meta.playback.mp4 && C.canTranscribeSharedRecording(this.cfg, r)) {
+      meta.transcriptSource = "cloud";
+      meta.transcriptStatus = "pending";
+    }
+    await storage.upload(r.shareID, C.File.meta, C.encodeJSON(meta), { key: r.access.key, options });
     if (r.access.key && r.access.passwordSalt) {
       await storage.upload(r.shareID, C.File.meta, C.encodeJSON(C.lockedStub(r.shareID, r.access.passwordSalt, r.access.expiresAt, status)), { key: null, options });
     }

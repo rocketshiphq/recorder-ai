@@ -57,6 +57,15 @@ export function desktopProductURL(action, org) {
     : action === 'openNotetaker' ? '/notetaker' : null;
   if (!path) throw Error('Unknown product launch.');
   if (!org?.webBase) throw Error('The organization has not configured its web URLs.');
+  // Use the same direct capture endpoint as Mac, avoiding legacy /record redirects.
+  if (action === 'openRecorder' && org.tabRecorderURL) {
+    const capture = new URL(org.tabRecorderURL);
+    if (capture.protocol !== 'https:' || ![org.webBase, org.viewerBase].includes(capture.origin)
+        || capture.username || capture.password || capture.search || capture.hash || capture.pathname === '/') {
+      throw Error('Invalid recorder URL.');
+    }
+    return capture.href;
+  }
   return org.webBase + path;
 }
 

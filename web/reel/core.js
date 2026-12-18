@@ -50,6 +50,16 @@ export function isMeeting(recording) {
 
 export function automaticCloudAllowed(recording) { return !isMeeting(recording); }
 
+export function canTranscribeSharedRecording(cfg, recording) {
+  return cfg.sharedRecorderTranscription === true && !!recording && !isMeeting(recording) && !recording.localImport &&
+    /^r2[0-9a-f]{38}$/.test(recording.shareID) && !recording.trim && !recording.access.key && !recording.access.expiresAt &&
+    ["pending", "failed"].includes(recording.transcriptStatus);
+}
+
+export function transcriptPollDelay(attempt) {
+  return Math.min(60_000, 5_000 * 2 ** Math.min(attempt, 4));
+}
+
 /** Normalize incoming meeting metadata while preserving a marker for malformed non-null values. */
 export function decodeMeeting(value) {
   if (value == null) return { attendees: [] };

@@ -41,6 +41,9 @@ class AssistantUnitTests(unittest.TestCase):
         self.assertNotIn('Open questions', text)
         sent = seen[0]
         self.assertIn('Client call', sent['instructions']); self.assertIn('Spanish', sent['instructions'])
+        self.assertIn('never invent a deadline', sent['instructions'])
+        self.assertIn('only when the transcript explicitly states them', sent['instructions'])
+        self.assertIn('clearly label them as proposals or recommendations', sent['instructions'])
         self.assertEqual(json.loads(sent['input'])['notes_taken_by_the_reader'], 'Ask about pricing')
         self.assertFalse(sent['store'])
 
@@ -146,17 +149,17 @@ if __name__ == '__main__':
     unittest.main()
 
 
-def test_rewritten_tasks_always_have_an_owner():
+def test_rewritten_tasks_keep_owner_empty_when_not_stated():
     import httpx, json as _json
     notes = {'summary': 'Done.', 'key_points': [], 'decisions': [], 'open_questions': [],
              'action_items': [{'owner': '', 'task': 'Send the deck', 'due': ''}]}
     def handler(request):
         body = _json.loads(request.content)
-        assert 'Never leave owner empty' in body['instructions']
+        assert 'leave owner and due empty' in body['instructions']
         return httpx.Response(200, json={'status': 'completed', 'output': [{'type': 'message', 'content': [
             {'type': 'output_text', 'text': _json.dumps(notes)}]}]})
     import os
     os.environ.setdefault('OPENAI_API_KEY', 'test')
     from assistant import regenerate_summary
     text = regenerate_summary({'transcript_text': 'We will send the deck.'}, transport=httpx.MockTransport(handler), meeting_owner='Jordan')
-    assert 'Jordan: Send the deck' in text and 'Owner unconfirmed' not in text
+    assert 'Jordan: Send the deck' not in text and 'Owner unconfirmed: Send the deck' in text

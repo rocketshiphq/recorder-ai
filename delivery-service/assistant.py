@@ -14,7 +14,7 @@ MAX_QUESTION_CHARS = 1_000
 MAX_NOTES_CHARS = 20_000
 
 TEMPLATES = {
-    'standard': ('Standard', 'Balanced notes for any meeting.'),
+    'standard': ('Standard', 'Write concise, outcome-first notes. State the result or current status first, then organize details under clear topic headings.'),
     'client': ('Client call', 'Lead with what the client needs, what was promised to them, and commercial details '
                '(budget, pricing, scope, dates). Put commitments made to the client first in action items.'),
     'internal': ('Team sync', 'Lead with status changes, blockers and owners. Keep it brief; skip pleasantries and background.'),
@@ -107,13 +107,15 @@ def regenerate_summary(note, template='standard', language='', my_notes='', tran
     instructions = (
         'Write meeting notes from the transcript. Lines that start with "Name:" were attributed to that speaker by the '
         'meeting platform. Lines starting "Speaker unknown:" have no known speaker. '
-        'summary is the outcome in one or two sentences, at most 60 words. key_points have a short topic and one concise '
-        'sentence each. Put explicit decisions in decisions and unresolved questions in open_questions. '
+        'For Standard notes, be concise and outcome first: summary states the result or current status in one or two sentences, at most 60 words. '
+        'Organize key_points as short topic headings with one concise sentence each. Put only explicit decisions in decisions; '
+        'keep proposals, options and recommendations in key_points and clearly label them as proposals or recommendations. '
+        'Put unresolved questions in open_questions. '
         'Preserve numbers, dates, constraints and negations. '
-        'action_items are only follow-ups that were explicitly agreed or assigned; each task is a short verb-led sentence. '
-        'Every action item has an owner. Prefer a person the transcript clearly shows taking or being given the task (a named '
-        'speaker committing to it, or someone named as responsible); otherwise name the person most clearly responsible '
-        '(who was asked, who volunteered, or who raised it); if nobody fits, use meeting_owner. Never leave owner empty. '
+        'For Standard notes, action_items are only follow-ups that were explicitly agreed or assigned; each task is a short verb-led sentence. '
+        'For Standard notes, use an owner and deadline only when the transcript explicitly states them; otherwise leave owner and due empty. '
+        'Never infer an owner from who raised a topic, and never invent a deadline. '
+        'For other templates, keep the requested template guidance and do not force a missing owner or deadline. '
         'If notes_taken_by_the_reader are present, they are what the reader wrote during the call: use them to decide what '
         'matters most and to keep their points, but do not add facts that are not supported by the transcript. '
         f'Template: {TEMPLATES[template][0]}. {TEMPLATES[template][1]} '
@@ -132,8 +134,9 @@ def regenerate_summary(note, template='standard', language='', my_notes='', tran
     except (TypeError, ValueError, KeyError):
         raise AssistantError('The assistant returned notes in an unexpected shape. Try again.')
     labels = {'outcome': 'Outcome', 'key_points': 'Key points', 'decisions': 'Decisions', 'open_questions': 'Open questions'}
-    for item in notes['action_items']:
-        item['owner'] = _line(item['owner']) or meeting_owner or 'Meeting owner'
+    if template != 'standard':
+        for item in notes['action_items']:
+            item['owner'] = _line(item['owner']) or meeting_owner or 'Meeting owner'
     return format_summary(notes, labels)
 
 

@@ -1028,6 +1028,93 @@ async function noteChange(path, body) {
   const data = await deliveryPost(`/delivery/meetings/${id}/${path}`, body);
   if (data?.meeting?.id === id && selectedNote() === id) { note = data.meeting; render(); }
 }
+// Only link a verbatim phrase to a single matching transcript passage. A
+// paraphrase or an ambiguous match is not a reliable timestamp.
+function transcriptLinks(transcript, jump) {
+  const phrases = new Map();
+  function windows(text) {
+    const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    return words.slice(5).map((_, i) => words.slice(i, i + 6).join(" "));
+  }
+  for (const passage of transcript.querySelectorAll(".nt-turn p")) {
+    for (const phrase of new Set(windows(passage.textContent))) {
+      phrases.set(phrase, phrases.has(phrase) ? null : passage);
+    }
+  }
+  return (target, text) => {
+    const hits = new Set(windows(text).map(key => phrases.get(key)).filter(Boolean));
+    if (hits.size !== 1) return;
+    const [passage] = hits;
+    const stamp = passage.closest(".nt-turn").querySelector(".nt-stamp")?.textContent;
+    const link = node("button", "nt-text-button nt-source", stamp || "View passage");
+    link.type = "button";
+    link.setAttribute("aria-label", stamp ? "Show transcript at " + stamp : "Show matching transcript passage");
+    link.addEventListener("click", () => jump(passage));
+    target.append(" ", link);
+  };
+}
+
+function renderRecap(summary, blocks, checklist, people, cite) {
+  const groups = [];
+  for (const block of blocks) {
+    if (block.type === "heading" || !groups.length) groups.push({ title: block.type === "heading" ? block.text : "", rows: [] });
+    if (block.type !== "heading") groups.at(-1).rows.push(block);
+  }
+  const structured = groups.some(g => /^(outcome|overview|summary)$/i.test(g.title) && g.rows.length);
+  const draw = (parent, group) => {
+    if (group.title) parent.append(node("h3", "", group.title));
+    let list = null;
+    for (const block of group.rows) {
+      const bullet = block.type === "bullet";
+      if (!bullet) list = null;
+      if (bullet && !list) { list = node("ul", "nt-points"); parent.append(list); }
+      const item = node(bullet ? "li" : "p");
+      if (block.label) item.append(node("strong", "", block.label + ": "));
+      item.append(block.text); cite(item, block.text);
+      (list || parent).append(item);
+    }
+  };
+  const actions = () => {
+    if (!checklist.children.length) return;
+    const email = (currentUser.email || '').toLowerCase();
+    const names = [email, currentUser.displayName, email && personName(email)].filter(Boolean).map(x => x.trim().toLowerCase());
+    const mine = node("ul", "nt-checklist"), team = node("ul", "nt-checklist"), pending = node("ul", "nt-checklist");
+    const first = names.filter(n => !n.includes("@")).map(n => n.split(" ")[0]);
+    for (const row of [...checklist.children]) {
+      const owner = row.querySelector(".nt-owner")?.textContent.toLowerCase();
+      if (!owner || owner.startsWith("suggested · ")) { pending.append(row); continue; }
+      const uniqueName = !people.some(p => {
+        const other = personName(p).toLowerCase();
+        return p.toLowerCase() !== email && (other === owner || other.split(" ")[0] === owner);
+      });
+      const direct = owner === email || (uniqueName && (names.includes(owner) ||
+        (first.includes(owner) && people.some(p => p.toLowerCase() === email))));
+      (direct ? mine : team).append(row);
+    }
+    for (const [title, rows] of [["My action items", mine], ["Team action items", team], ["Owner unconfirmed", pending]]) {
+      if (rows.children.length) summary.append(node("h3", "", title + " (" + rows.children.length + ")"), rows);
+    }
+  };
+  // Tasks already have a checklist. Preserve all other text in custom notes.
+  const body = groups.map(g => ({ title: g.title, rows: g.rows.filter(b => b.type !== "todo") }))
+    .filter((g, i) => g.rows.length || !groups[i].rows.length);
+  if (!structured) {
+    for (const group of body) draw(summary, group);
+    actions();
+    return;
+  }
+  const lead = body.filter(g => /^(outcome|overview|summary|decisions|confirmed decisions)$/i.test(g.title));
+  for (const g of lead) draw(summary, g);
+  actions();
+  const details = node("details", "nt-discussion");
+  details.append(node("summary", "", "Discussion details"));
+  for (const g of body) {
+    if (lead.includes(g)) continue;
+    draw(/^(key points|discussion|topics|highlights)$/i.test(g.title) ? details : summary, g);
+  }
+  if (details.children.length > 1) summary.append(details);
+}
+
 function renderNote() {
   const list = el("recordings"); list.classList.add("nt-home");
   el("result-count").textContent = "";
@@ -1133,6 +1220,8 @@ function renderNote() {
   const panels = {};
 
   const summary = node("section", "nt-panel"); panels.Summary = summary;
+  const recapList = node("ul", "nt-checklist");
+  const recap = node("div", "nt-recap");
   if (editingSummary && canEdit) {
     const area = node("textarea", "nt-editor"); area.id = "summary-editor"; area.value = summaryText; area.setAttribute("aria-label", "Summary");
     const buttons = node("div", "nt-actions"), save = node("button", "", "Save summary"), cancel = node("button", "secondary", "Cancel");
@@ -1151,7 +1240,7 @@ function renderNote() {
       if (edited) { const restore = node("button", "nt-text-button", "Restore original"); restore.type = "button"; restore.addEventListener("click", () => noteChange("summary", { restore: true })); info.append(" · ", restore); }
     }
     if (edited?.generated) info.append(` · Rewritten (${TEMPLATE_NAMES[edited.generated.template] || "Standard"}${edited.generated.language ? `, ${LANGUAGE_NAMES[edited.generated.language] || edited.generated.language}` : ""}${edited.generated.with_my_notes ? ", with my notes" : ""})`);
-    summary.append(info);
+    summary.append(recap, info);
     if (canEdit && transcriptText) {
       const rewrite = node("div", "nt-rewrite");
       const template = filterControl("Summary style", "standard", Object.entries(TEMPLATE_NAMES), () => {});
@@ -1165,23 +1254,12 @@ function renderNote() {
         rewriteBusy = false; render();
       });
       rewrite.append(template, language, mineLabel, go);
-      summary.append(rewrite);
+      const options = node("details", "nt-discussion");
+      options.append(node("summary", "", "Customize summary"), rewrite);
+      options.open = rewriteBusy; summary.append(options);
     }
     if (!blocks.length) summary.append(node("p", "nt-empty", "No summary for this meeting. There may have been no speech to summarise."));
-    let listNode = null;
-    for (const block of blocks) {
-      if (block.type === "bullet" || block.type === "todo") {
-        const kind = block.type === "todo" ? "nt-todo" : "nt-points";
-        if (!listNode || listNode.className !== kind) { listNode = node("ul", kind); summary.append(listNode); }
-        const item = node("li");
-        if (block.type === "todo") { const { owner, task } = taskParts(block.text); if (owner) item.append(node("span", "nt-owner", owner)); item.append(task); }
-        else { if (block.label) item.append(node("strong", "", block.label + ": ")); item.append(block.text); }
-        listNode.append(item);
-        continue;
-      }
-      listNode = null;
-      summary.append(node(block.type === "heading" ? "h3" : "p", "", block.text));
-    }
+
   }
 
   const added = Array.isArray(ws?.added_tasks) ? ws.added_tasks.filter((task) => task && typeof task.text === "string" && typeof task.id === "string") : [];
@@ -1195,20 +1273,27 @@ function renderNote() {
     const doneCount = tasks.filter(isDone).length + added.filter((task) => task.done).length;
     taskPanel.append(node("p", "nt-read", `${doneCount} of ${total} done. ${ws ? "Everyone on this note sees what is ticked." : "Ticks are saved in this browser only."}`));
     const checklist = node("ul", "nt-checklist");
-    const line = (key, text, done, who, removable) => {
+    const line = (target, key, text, done, who, removable) => {
       const item = node("li"), box = node("input"), label = taskLabel(text);
-      box.type = "checkbox"; box.id = `note-task-${checklist.children.length}`; box.checked = done; box.disabled = !!ws && !canEdit; label.htmlFor = box.id;
+      box.type = "checkbox"; box.id = `${target === checklist ? "note" : "recap"}-task-${target.children.length}`; box.checked = done; box.disabled = !!ws && !canEdit; label.htmlFor = box.id;
       box.addEventListener("change", () => {
-        if (ws) noteChange("tasks", { task: key, done: box.checked });
+        if (ws) {
+          box.disabled = true;
+          noteChange("tasks", { task: key, done: box.checked }).finally(() => {
+            if (box.isConnected) { box.checked = done; box.disabled = !canEdit; }
+          });
+        }
         else { if (box.checked) local.add(key); else local.delete(key); saveTasks(note.id, local); render(); }
       });
       item.classList.toggle("done", done); item.append(box, label);
       if (done && who) item.append(node("span", "nt-role", personName(who)));
       if (removable && canEdit) { const remove = node("button", "nt-text-button", "Remove"); remove.type = "button"; remove.addEventListener("click", () => noteChange("tasks", { remove: key })); item.append(remove); }
-      checklist.append(item);
+      target.append(item);
     };
-    for (const task of tasks) line(task, task, isDone(task), ws?.tasks?.[task]?.by, false);
-    for (const task of added) line(task.id, task.text, task.done === true, task.by, true);
+    for (const target of editingSummary ? [checklist] : [checklist, recapList]) {
+      for (const task of tasks) line(target, task, task, isDone(task), ws?.tasks?.[task]?.by, false);
+      for (const task of added) line(target, task.id, task.text, task.done === true, task.by, target === checklist);
+    }
     taskPanel.append(checklist);
   }
   if (canEdit) {
@@ -1234,6 +1319,7 @@ function renderNote() {
     const needle = noteSearch.trim().toLocaleLowerCase(); let hits = 0;
     for (const panel of Object.values(panels)) for (const block of panel.querySelectorAll("p:not(.nt-read):not(.nt-empty), li, h3")) {
       const hit = !needle || block.textContent.toLocaleLowerCase().includes(needle);
+      if (needle && hit && block.closest(".nt-discussion")) block.closest(".nt-discussion").open = true;
       block.hidden = !hit && block.tagName !== "H3"; if (hit && needle && !panel.hidden) hits++;
     }
     find.title = needle ? `${hits} matching passages in this tab` : "";
@@ -1244,6 +1330,14 @@ function renderNote() {
     for (const tab of tabs.children) { const on = tab.textContent === name; tab.classList.toggle("active", on); tab.setAttribute("aria-selected", String(on)); }
     applySearch();
   };
+  if (!editingSummary) {
+    const cite = transcriptLinks(transcript, passage => {
+      noteSearch = find.value = ""; show("Transcript");
+      passage.tabIndex = -1; passage.focus({ preventScroll: true }); passage.scrollIntoView({ block: "center" });
+    });
+    for (const row of recapList.children) cite(row, row.querySelector("label").lastChild.textContent);
+    renderRecap(recap, blocks, recapList, people, cite);
+  }
   for (const name of names) { const tab = node("button", "nt-tab", name); tab.type = "button"; tab.setAttribute("role", "tab"); tab.addEventListener("click", () => show(name)); tabs.append(tab); }
   find.addEventListener("input", () => { noteSearch = find.value; applySearch(); });
   article.append(back, head, actions, ...(sharing ? [sharing] : []), bar, ...Object.values(panels)); list.append(article);
@@ -1288,7 +1382,7 @@ if (!publicSignup && notetaker) {
 async function loadNote() {
   const id = selectedNote(); if (publicSignup || !id || !validUser(currentUser)) return;
   const user = currentUser, uid = user.uid, number = ++noteLoadNumber;
-  note = null; noteError = ""; noteLoading = true; noteSearch = ""; editingSummary = false; sharingOpen = false; invitationNote = ""; rewriteBusy = false;
+  note = null; noteError = ""; noteLoading = true; noteTab = "Summary"; noteSearch = ""; editingSummary = false; sharingOpen = false; invitationNote = ""; rewriteBusy = false;
   if (askState.scope) askState = { question: "", answer: null, citations: [], busy: false, error: "", scope: null };
   render();
   const current = () => number === noteLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid && selectedNote() === id;

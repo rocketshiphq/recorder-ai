@@ -803,3 +803,13 @@ test('switching calendar sources requires fresh consent and holds back old setti
   assert.equal(disabled.calendarAvailable,false);
   assert.deepEqual(disabled.calendars,[]);
 });
+
+test('Recorder launches the configured capture screen directly on trusted organization hosts', () => {
+  const tabRecorderURL = org.viewerBase + '/recorder/capture';
+  const config = { ...org, tabRecorderURL };
+  assert.deepEqual(desktopBrowserAppArguments('openRecorder', config), ['--app=' + tabRecorderURL]);
+  assert.equal(desktopProductURL('openNotetaker', config), org.webBase + '/notetaker');
+  for (const url of ['https://other.example/capture', tabRecorderURL + '?mode=meeting', 'http://library.northwind.example/capture']) {
+    assert.throws(() => desktopProductURL('openRecorder', { ...org, tabRecorderURL: url }));
+  }
+});

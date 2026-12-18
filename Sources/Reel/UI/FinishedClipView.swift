@@ -69,13 +69,9 @@ struct FinishedClipCard: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Group {
-                if let thumbnailURL, let image = NSImage(contentsOf: thumbnailURL) {
-                    Image(nsImage: image).resizable().scaledToFill()
-                } else {
-                    ReelPanelPalette.Dark.salmon.opacity(0.13)
-                        .overlay(Image(systemName: "video.fill").foregroundStyle(ReelPanelPalette.Dark.salmon))
-                }
+            RecordingThumbnail(url: thumbnailURL) {
+                ReelPanelPalette.Dark.salmon.opacity(0.13)
+                    .overlay(Image(systemName: "video.fill").foregroundStyle(ReelPanelPalette.Dark.salmon))
             }
             .frame(width: 64, height: 45)
             .clipShape(RoundedRectangle(cornerRadius: 7))

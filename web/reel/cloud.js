@@ -46,6 +46,13 @@ export class StorageClient {
     return new C.StorageRequests({ auth: { firebase: await this.session.getIdToken() }, ownerUID: this.session.uid, recordingNonce: this.recordingNonce, cfg: this.cfg });
   }
 
+  async readJSON(shareID, file) {
+    const request = (await this.requests()).getMetadata(shareID, file);
+    const response = await send({ ...request, url: request.url + "?alt=media" }, { timeout: 10000 });
+    if (response.status === 404) return null;
+    return (await check(response, file)).json();
+  }
+
   /** Small object (meta, playlist, segment, thumbnail) in one multipart request, with retries. */
   async upload(shareID, file, data, { key = null, options = {}, attempts = 6 } = {}) {
     for (let attempt = 1; ; attempt++) {

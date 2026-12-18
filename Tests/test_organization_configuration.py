@@ -14,6 +14,23 @@ render = runpy.run_path(str(ROOT / "scripts/configure-organization.py"))["render
 
 
 class OrganizationConfigurationTests(unittest.TestCase):
+    def test_shared_recorder_transcription_is_an_explicit_web_only_flag(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = json.loads((ROOT / "organization.example.json").read_text())
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root)
+            self.assertNotIn("sharedRecorderTranscription", json.loads((root / "web/organization.json").read_text()))
+            for value in (True, False):
+                source.write_text(json.dumps(config | {"sharedRecorderTranscription": value}))
+                render(source, root=root)
+                self.assertIs(json.loads((root / "web/organization.json").read_text())["sharedRecorderTranscription"], value)
+                self.assertNotIn("sharedRecorderTranscription", json.loads((root / ".reel/organization.json").read_text()))
+            source.write_text(json.dumps(config | {"sharedRecorderTranscription": "true"}))
+            with self.assertRaisesRegex(ValueError, "sharedRecorderTranscription"):
+                render(source, root=root)
+
     def test_download_pages_default_to_public_releases_and_follow_the_configuration(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -80,6 +97,16 @@ class OrganizationConfigurationTests(unittest.TestCase):
             source.write_text(json.dumps(config))
             render(source, root=root)
             self.assertNotIn("__REQUIRE_SHARE_GRANT__", rules.read_text())
+
+    def test_older_public_uploads_only_during_protected_organization_rollout(self):
+        config = json.loads((ROOT / "organization.example.json").read_text())
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            for value in (True, "false", 1):
+                source.write_text(json.dumps(config | {"allowOlderPublicUploads": value}))
+                with self.assertRaisesRegex(ValueError, "allowOlderPublicUploads"):
+                    render(source, root=root)
 
     def test_legacy_create_owner_hashes_render_only_into_rules(self):
         config = json.loads((ROOT / "organization.example.json").read_text())

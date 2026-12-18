@@ -47,7 +47,8 @@ struct LibraryView: View {
                     .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
             }.frame(maxWidth: .infinity, alignment: .leading).padding([.horizontal, .bottom], 12)
             Divider()
-            if filtered.isEmpty {
+            let results = filtered
+            if results.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "video.badge.plus").font(ReelTypography.ui(36)).foregroundStyle(ReelPanelPalette.muted)
                     Text(search.isEmpty ? (meetingVideos ? "No meeting recordings saved on this Mac" : "No screen recordings yet") : "No matches")
@@ -55,7 +56,7 @@ struct LibraryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(filtered) { r in
+                List(results) { r in
                     LibraryRow(model: model, recording: r,
                                rename: { renaming = r; newTitle = r.title },
                                delete: { deleting = r },
@@ -254,12 +255,12 @@ private struct LibraryRow: View {
     }
 
     @ViewBuilder private var thumbnail: some View {
-        if recording.hasThumbnail, let img = NSImage(contentsOf: model.library.thumbnailURL(for: recording)) {
-            Image(nsImage: img).resizable().aspectRatio(contentMode: .fill).frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 6))
-        } else {
-            RoundedRectangle(cornerRadius: 6).fill(ReelPanelPalette.muted.opacity(0.15)).frame(width: 112, height: 63)
+        RecordingThumbnail(url: recording.hasThumbnail ? model.library.thumbnailURL(for: recording) : nil) {
+            ReelPanelPalette.muted.opacity(0.15)
                 .overlay(Image(systemName: "video").foregroundStyle(ReelPanelPalette.muted))
         }
+        .frame(width: 112, height: 63)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     @ViewBuilder private var status: some View {

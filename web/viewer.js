@@ -6,7 +6,7 @@
 
 import { googleSignInProvider, observeReelAccount, BUCKET, FB_CDN, FIREBASE_CONFIG, EMU, STORAGE_ORIGIN, CLOUD_CONFIG } from "./reel/firebase.js?v=20261121-public-signup";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
-import { viewerURL, viewerShareID } from "./reel/core.js?v=20261215-recorder-viewer";
+import { viewerURL, viewerShareID, transcriptPollDelay } from "./reel/core.js?v=20261217-shared-transcript";
 import { displayedSharedTitle, saveSharedTitle, editSharedTitle, closeSharedTitleEditor } from "./reel/shared-title.js?v=20261105-parity2";
 const viewOptions = new URLSearchParams(location.search);
 // A newly stopped recorder can share before its first metadata upload is acknowledged.
@@ -411,11 +411,12 @@ async function loadTranscript(meta) {
   if (S.transcriptLoaded) return;
   try {
     const r = await fetchJSON(S.base + "transcript.json");
+    if (S.meta !== meta) return;
     if (r.status === 200) { S.transcriptLoaded = true; renderTranscript(r.data); return; }
-  } catch (e) { setSegmentsMessage("Transcript unavailable."); return; }
+  } catch (e) { if (S.meta !== meta) return; }
   const st = meta && meta.transcriptStatus;
   if (st === "none") { S.transcriptLoaded = true; setSegmentsMessage("No speech was detected in this recording."); }
-  else if (st === "failed") { S.transcriptLoaded = true; setSegmentsMessage("Transcript unavailable for this recording."); }
+  else if (st === "failed") setSegmentsMessage("Transcript unavailable for this recording.");
   else setSegmentsMessage("Transcript is being prepared…");
 }
 
@@ -651,6 +652,7 @@ function relock() {
   $("comment-form").hidden = true; $("comment-shortcut").hidden = true;
   closeSharedTitleEditor(); $("rename-shared-title").hidden = true;
   S.sourceSet = false; S.hlsOnly = false; S.keyed = false; S.gatewayMedia = false; S.base = null; S.meta = null; S.transcriptLoaded = false;
+  S.pendingPolls = 0;
   showGate("Enter the recording password to continue.");
   fetchJSON("reel/v/" + id + "/meta.json").then(r => {
     if (S.keyed) return;
@@ -730,7 +732,7 @@ async function refresh() {
       return;
     }
   } catch (e) {}
-  schedule(5000);
+  schedule(S.meta?.status === "ready" ? transcriptPollDelay(S.pendingPolls++) : 5000);
 }
 function applyMeta(meta) {
   const firstMeta = !S.meta;
@@ -742,10 +744,15 @@ function applyMeta(meta) {
   if (st === "processing") { showStatus("Finishing upload…"); setSegmentsMessage("No transcript yet."); return schedule(3000); }
   if (st !== "ready") { showStatus("This recording isn't available."); return schedule(10000); }
   if (!ensurePlayback(meta)) return schedule(3000);
-  loadTranscript(meta);
   startSocial(meta);
-  const pending = meta.transcriptStatus === "pending" && S.pendingPolls++ < 150;
-  if (S.hlsOnly || pending) schedule(S.hlsOnly ? 10000 : 5000);
+  loadTranscript(meta).finally(() => {
+    if (S.meta !== meta) return;
+    const waitingForMP4 = S.hlsOnly && !meta.playback?.mp4;
+    const waitingForTranscript = !S.transcriptLoaded && (["pending", "ready"].includes(meta.transcriptStatus) ||
+      (meta.transcriptStatus === "failed" && meta.transcriptSource !== "cloud" &&
+        CLOUD_CONFIG.sharedRecorderTranscription === true && meta.linkPreviewAllowed === true && /\(web\)$/.test(meta.app ?? "")));
+    if (waitingForMP4 || waitingForTranscript) schedule(waitingForMP4 ? 10000 : transcriptPollDelay(S.pendingPolls++));
+  });
 }
 
 function loadHlsJs() {

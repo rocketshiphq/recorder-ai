@@ -195,6 +195,35 @@ test('a host with one address per product keeps each page on its own address', a
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     await page.getByText(phoneNote.title).waitFor();
     assert.equal(await page.getByText(phoneNote.summary).count(), 1);
+    const task = 'Owner: Send the signed contract to finance today (due: Friday)';
+    const detail = { ...phoneNote, summary: 'Outcome\nThe renewal is moving ahead.\n\nKey points\n• Budget: A pause was recommended for the winter pilot.\n\nDecisions\n• Renew for one year.\n\nAction items\n• ' + task + '\n• Alex: Update the plan.\n• Owner unconfirmed: Confirm the venue.\n\nOpen questions\n• Is hiring approved?',
+      segments: [{start: 65, text: 'Send the signed contract to finance today.'}], workspace: { access: 'recipient', can_edit: true, tasks: {} } };
+    const endpoint = 'https://delivery.example.test/delivery/meetings/' + phoneNote.id;
+    await page.route(endpoint, route => route.fulfill({ json: { meeting: detail } }));
+    await page.route(endpoint + '/tasks', route => {
+      assert.deepEqual(route.request().postDataJSON(), { task, done: true });
+      detail.workspace.tasks[task] = { done: true };
+      return route.fulfill({ json: { meeting: detail } });
+    });
+    await page.getByText(phoneNote.title).click();
+    const recap = page.locator('.nt-recap');
+    await recap.getByText('The renewal is moving ahead.').waitFor({timeout: 5000});
+    assert.deepEqual(await recap.locator(':scope > h3').allTextContents(), ['Outcome', 'Decisions', 'My action items (1)', 'Team action items (1)', 'Owner unconfirmed (1)', 'Open questions']);
+    assert.equal(await recap.getByText(/winter pilot/).isVisible(), false);
+    await recap.getByText('Discussion details').click();
+    assert.equal(await recap.getByText(/winter pilot/).isVisible(), true);
+    await recap.getByRole('checkbox').first().check();
+    await recap.locator('li.done').waitFor({timeout: 5000});
+    assert.equal(await recap.locator('.nt-source').count(), 1);
+    await recap.getByRole('button', { name: 'Show transcript at 1:05' }).click();
+    assert.equal(await page.locator('.nt-turn p:focus').textContent(), detail.segments[0].text);
+    await page.getByRole('tab', { name: 'Action items (3)' }).click();
+    assert.equal(await page.locator('#note-task-0').isChecked(), true);
+    await page.getByRole('tab', { name: 'Summary' }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByText('← All meetings').click();
     await page.locator('#nav-calendar').click();
     await page.locator('#meeting-calendar-panel .mc-card').waitFor();
     assert.equal(new URL(page.url()).pathname, '/notetaker-page');

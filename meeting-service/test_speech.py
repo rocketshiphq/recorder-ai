@@ -130,6 +130,7 @@ def test_summary_full_input_and_structured_output(setup):
     assert response.status_code == 200
     # Nobody took the task in the transcript, so it goes to whoever recorded the meeting.
     assert response.json['summary'].startswith('Outcome\nDecision: proceed.\n\nAction items\n• ')
+    assert 'Suggested · ' in response.json['summary']
     assert 'Owner unconfirmed' not in response.json['summary']
     body = json.loads(requests[0].content)
     assert json.loads(body['input'])['transcript'] == transcript
@@ -140,6 +141,10 @@ def test_summary_full_input_and_structured_output(setup):
     assert schema['properties']['has_meeting_content'] == {'type': 'boolean'}
     assert 'Approved' in body['instructions'] and 'Move it to Friday' in body['instructions']
     assert 'regardless of length or language' in body['instructions']
+    assert 'outcome first' in body['instructions']
+    assert 'only decisions explicitly agreed or approved' in body['instructions']
+    assert 'recommendations' in body['instructions']
+    assert 'owner or due date only when the transcript explicitly states it' in body['instructions']
 
 
 def test_provider_errors_are_safe(monkeypatch):
