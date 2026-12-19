@@ -62,7 +62,7 @@ def key(email):
 def test_everyone_in_the_company_is_enrolled_once_and_opt_outs_are_kept(org, monkeypatch):
     store = Store()
     monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "jordan@northwind.example")
-    store.data[key("jordan@northwind.example")] = {"config": {"enabled": True, "calendar_ids": ["x"], "owner_uid": "u1"},
+    store.data[key("jordan@northwind.example")] = {"config": {"enabled": True, "calendar_ids": ["x"], "owner_uid": "u1", "consent_mode": "approved"},
         "events": {"e": {"attendees": ["avery@northwind.example", "client@example.com"]}}}
     store.data[key("bo@northwind.example")] = {"config": {"enabled": False, "calendar_ids": ["bo@northwind.example"], "owner_uid": "u2"}, "events": {}}
     store.data[key("harper@northwind.example")] = {"identity": {"owner_email": "harper@northwind.example", "owner_uid": "real-k"}, "config": None, "events": {}}
@@ -73,9 +73,10 @@ def test_everyone_in_the_company_is_enrolled_once_and_opt_outs_are_kept(org, mon
     enrolled = calendar_runtime.enroll_organization(store, factory)
     assert enrolled == ["avery@northwind.example", "harper@northwind.example", "new@northwind.example"]
     avery = store.data[key("avery@northwind.example")]["config"]
-    assert avery["enabled"] and avery["consent_mode"] == "approved" and avery["calendar_ids"] == ["primary"]
+    assert avery["enabled"] and avery["consent_mode"] == "ask" and avery["calendar_ids"] == ["primary"]
     assert avery["owner_uid"] == org_placeholder_uid("avery@northwind.example")
     assert store.data[key("harper@northwind.example")]["config"]["owner_uid"] == "real-k"
+    assert store.data[key("jordan@northwind.example")]["config"]["consent_mode"] == "approved"
     assert store.data[key("bo@northwind.example")]["config"]["enabled"] is False  # switched off stays off
     assert key("client@example.com") not in store.data and key("gone@northwind.example") not in store.data
     # Runs at most hourly.

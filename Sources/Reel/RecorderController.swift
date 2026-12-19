@@ -194,6 +194,17 @@ final class RecorderController {
     }
 
     @discardableResult
+    func startInPersonMeeting() -> Bool {
+        var settings = MeetingCapturePolicy.settings(from: model.settings)
+        settings.audio = .micOnly
+        settings.countdownSeconds = 0
+        return start(openMeeting: OpenMeetingCapture(
+            target: nil, calendar: nil, title: "In-person conversation", attendees: "",
+            settings: settings, accountGeneration: model.accountGeneration, accountID: model.account?.userID,
+            automaticAttendedStart: false, attendedAuthorization: nil))
+    }
+
+    @discardableResult
     func startOpenMeeting(_ target: ActiveMeeting?, calendar: CalendarMeeting?, title: String, attendees: String,
                           automaticAttendedStart: Bool = false, attendedAuthorization: (() -> Bool)? = nil,
                           resumeRecordingID: String? = nil, continuationClaim: MeetingContinuationClaim? = nil,
@@ -348,8 +359,9 @@ final class RecorderController {
         if automaticAttended && (!Permissions.screenRecording || (s.audio.usesMic && Permissions.status(.audio) != .authorized)) {
             return bail("Recording skipped. Check Notetaker’s recording permissions in Settings.")
         }
+        let microphoneOnly = isMeeting && s.audio == .micOnly
         var content: SCShareableContent?
-        if s.mode != .camera {
+        if s.mode != .camera && !microphoneOnly {
             do { content = try await ScreenCapture.shareableContent() }
             catch {
                 let e = error as NSError
@@ -393,7 +405,7 @@ final class RecorderController {
         }
         var area: CGRect?
         var screen = targetScreen()
-        if s.mode != .camera {
+        if s.mode != .camera && !microphoneOnly {
             switch s.mode {
             case .window where window == nil:
                 guard let content else { return bail("No windows available") }
@@ -505,6 +517,16 @@ final class RecorderController {
             MeetingContinuation.segments(for: $0, recording: recording, in: model.library)
         } ?? folder.appendingPathComponent(SegmentLog.directoryName, isDirectory: true)
         let session = RecordingSession(request: request, segmentsDirectory: segmentsDirectory, overlays: overlays)
+        session.onProlongedSilence = { [weak self, weak session] in
+            Task { @MainActor in
+                guard let self, let session, self.session === session, self.model.phase == .recording else { return }
+                let message = session.request.audio == .micOnly
+                    ? "No sound detected for 45 seconds. Check your microphone."
+                    : "No sound detected for 45 seconds. Check your call audio and microphone."
+                Toast.show(message, isError: true)
+                Notifier.post(title: "Check your recording", body: message, url: nil)
+            }
+        }
         session.onFatalError = { [weak self, weak session] error in
             Task { @MainActor in
                 guard let self, let session, self.session === session,
@@ -521,7 +543,7 @@ final class RecorderController {
 
         // Reel must own its recording windows before the capture filter is built, so that
         // ScreenCaptureKit lists the app and excludes all of them.
-        controlBar = ControlBarWindow(showsWindow: s.mode == .window)
+        controlBar = ControlBarWindow(showsWindow: s.mode == .window && !microphoneOnly)
         if !isMeeting && s.mode != .camera { drawingOverlay = DrawingOverlay(screen: screen, store: overlays) }
         // Countdown while the local capture devices warm up.
         let seconds = skipCountdown ? 0 : s.countdownSeconds

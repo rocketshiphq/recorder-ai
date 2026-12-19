@@ -403,7 +403,9 @@ class CalendarMeetings:
 
     @staticmethod
     def _public_settings(config):
-        return {k: v for k, v in config.items() if k not in {"owner_uid", "grant_id"}}
+        settings = {k: v for k, v in config.items() if k not in {"owner_uid", "grant_id"}}
+        settings["consent_mode"] = "approved" if config.get("consent_mode") == "approved" else "ask"
+        return settings
 
     def _mutate(self, owner, callback):
         for _ in range(5):
@@ -579,7 +581,10 @@ class CalendarMeetings:
                 changed = not old or old.get("calendar_excluded") or any(old.get(key) != new.get(key) for key in
                     ("start", "end", "join_url", "attendees", "ical_uid", "organizer_email", "participant_roster"))
                 if changed:
-                    new["status"] = "scheduled"
+                    if old and old.get("manual_desktop"):
+                        new.update(status="awaiting_consent", manual_desktop=True)
+                    else:
+                        new["status"] = "scheduled"
                     if old and old.get("calendar_excluded"):
                         # An ACKed task can retain its old name during the de-duplication window.
                         new["task_generation"] = uuid4().hex
@@ -656,6 +661,8 @@ class CalendarMeetings:
         elif event.get("continuation_stop_reason"):
             public["continuation_status"] = "released"
             public["continuation_stop_reason"] = event.get("continuation_stop_reason", "unknown")
+        if event.get("manual_desktop"):
+            public["manual_desktop"] = True
         if event.get("stop_reason"):
             public["stop_reason"] = event["stop_reason"]
         # Match a browser tab to a specific occurrence without relaying the join URL or passcode.
@@ -691,10 +698,10 @@ class CalendarMeetings:
         def reserve(current):
             latest_config = current.get("config") or {}
             event = current.get("events", {}).get(event_id)
-            if not event or event.get("status") != "awaiting_consent":
+            if not event or event.get("manual_desktop") or event.get("status") != "awaiting_consent":
                 raise CalendarMeetingError("This meeting is no longer awaiting consent")
             if (not latest_config.get("enabled") or event.get("calendar_id") not in latest_config.get("calendar_ids", [])
-                    or latest_config.get("consent_mode") != "ask"
+                    or latest_config.get("consent_mode") == "approved"
                     or latest_config.get("scope_revision") != config.get("scope_revision")
                     or not self.grant_active(owner, latest_config)):
                 raise CalendarMeetingError("Calendar settings changed before approval")
@@ -741,7 +748,7 @@ class CalendarMeetings:
             return self._current_status(owner, event_id)
         start = _parse_time({"dateTime": target["start"]})
         end = _parse_time({"dateTime": target["end"]})
-        if desktop_retry and (config.get("consent_mode") != "approved" or not end or now >= end):
+        if desktop_retry and (not end or now >= end):
             return self._current_status(owner, event_id)
         if (self.desktop_preference and config.get("consent_mode") == "approved"
                 and target.get("status") == "scheduled" and not target.get("attempted")
@@ -778,7 +785,6 @@ class CalendarMeetings:
                     return True, None
                 return False, None
             if (latest_config.get("scope_revision") != config.get("scope_revision")
-                    or (desktop_retry and latest_config.get("consent_mode") != "approved")
                     or not self.grant_active(owner, latest_config)):
                 return False, None
             if not cloud_capture_enabled(owner, event.get("join_url")):
@@ -787,7 +793,7 @@ class CalendarMeetings:
                     ("join_url", "ical_uid", "organizer_email", "participant_roster")):
                 raise CalendarMeetingError("Calendar invitation changed; retry the current occurrence")
             reserved = self._reserve_occurrence(
-                state, event, awaiting_consent=latest_config.get("consent_mode") == "ask")
+                state, event, awaiting_consent=latest_config.get("consent_mode") != "approved")
             if reserved:
                 event["automatic_approval_scope"] = latest_config.get("scope_revision", "legacy")
             return True, reserved

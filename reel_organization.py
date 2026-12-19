@@ -8,6 +8,17 @@ def public_account_access():
     return os.getenv("REEL_ACCOUNT_ACCESS") == "public"
 
 
+def public_staging_uid_allowed(uid):
+    """Keep a public Notetaker staging deployment limited to named Firebase principals."""
+    mode = os.getenv("REEL_PUBLIC_STAGING")
+    if mode is None:
+        return True
+    if mode != "1":
+        return False
+    allowed = [value.strip() for value in os.getenv("REEL_PUBLIC_STAGING_UIDS", "").split(",")]
+    return uid in allowed and all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) for value in allowed)
+
+
 def public_google_account(claims):
     if not isinstance(claims, dict) or claims.get("email_verified") is not True:
         return False

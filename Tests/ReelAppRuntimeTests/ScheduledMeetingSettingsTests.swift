@@ -39,11 +39,13 @@ final class ScheduledMeetingSettingsTests: XCTestCase {
         XCTAssertEqual(ScheduledMeetingMode.current(settingsChecked: true, local: true, cloud: approved.cloudApproved), .automatic)
         XCTAssertEqual(ScheduledMeetingMode.current(settingsChecked: true, local: false, cloud: approved.cloudApproved), .automatic)
         XCTAssertEqual(ScheduledMeetingMode.current(settingsChecked: true, local: false, cloud: false), .manual)
+        XCTAssertEqual(ScheduledMeetingMode.current(settingsChecked: true, local: true, cloud: false), .manual)
         XCTAssertNil(ScheduledMeetingMode.current(settingsChecked: false, local: true, cloud: false))
     }
 
     func testLocalFirstWireContractDistinguishesReadinessAndLegacyEntry() throws {
         let base = URL(string: "https://calendar-fixture.example")!
+        XCTAssertEqual(ScheduledDesktopCalendarRequest.feed(base: base, localFirst: true, botFirst: true).query, "local_entry=1&bot_first=1")
         XCTAssertEqual(ScheduledDesktopCalendarRequest.feed(base: base, localFirst: true).query, "local_entry=1&local_first=1")
         XCTAssertEqual(ScheduledDesktopCalendarRequest.feed(base: base, localFirst: false).query, "local_entry=1")
         let ready = try ScheduledDesktopCalendarRequest.readiness(base: base, token: "fixture-token", scopeRevision: "selected-scope")

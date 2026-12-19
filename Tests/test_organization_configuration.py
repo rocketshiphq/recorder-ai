@@ -189,6 +189,8 @@ class OrganizationConfigurationTests(unittest.TestCase):
             backend = (root / ".reel/backend.env").read_text()
             self.assertIn("REEL_ACCOUNT_ACCESS=public", backend)
             self.assertNotIn("REEL_MEETING_ALLOWED_DOMAIN", backend)
+            self.assertNotIn("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", backend)
+            self.assertNotIn("REEL_PUBLIC_STAGING", backend)
             for name in ("firestore.rules", "storage.rules"):
                 rules = (root / ".reel/firebase" / name).read_text()
                 self.assertIn("request.auth.token.firebase.sign_in_provider == 'google.com'", rules)
@@ -196,6 +198,92 @@ class OrganizationConfigurationTests(unittest.TestCase):
             source.write_text(json.dumps(config | {"deliveryServiceURL": "https://delivery.example.org"}))
             with self.assertRaises(ValueError):
                 render(source, root=root)
+
+    def test_public_staging_renders_only_exact_project_origin_and_backend_uids(self):
+        config = json.loads((ROOT / "organization.example.json").read_text())
+        for key in ("allowedEmailDomain", "deliveryServiceURL", "speechServiceURL",
+                    "googleClientID", "googleDesktopClientId"):
+            config.pop(key)
+        stage_origin = "https://preview.example"
+        config.update(accountAccess="public", projectID="demo-reel", webBase=stage_origin,
+                      viewerBase=stage_origin, allowedOrigins=[stage_origin],
+                      meetingServiceURL="https://staging-api.example",
+                      notesBaseURL=stage_origin + "/notetaker",
+                      publicStagingUIDs=["first-tester", "second-tester"])
+        options = {"staging_project": "demo-reel", "live_web_origin": "https://recorder.example"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                render(source, root=root)
+            render(source, root=root, **options)
+            backend = (root / ".reel/backend.env").read_text()
+            self.assertIn("REEL_PUBLIC_STAGING=1", backend)
+            self.assertIn("REEL_PUBLIC_STAGING_UIDS=first-tester,second-tester", backend)
+            self.assertIn("MEETING_SERVICE_URL=https://staging-api.example", backend)
+            self.assertIn("REEL_ALLOWED_ORIGINS=https://preview.example", backend)
+            self.assertIn("REEL_CALENDAR_OAUTH_REDIRECT_URI=https://staging-api.example/calendar/oauth/callback", backend)
+            self.assertNotIn("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", backend)
+            self.assertNotIn("first-tester", (root / "web/organization.json").read_text())
+
+        cases = [
+            {"publicStagingUIDs": None}, {"publicStagingUIDs": []},
+            {"publicStagingUIDs": ["first-tester", "*"]},
+            {"projectID": "other-project"}, {"webBase": options["live_web_origin"]},
+            {"allowedOrigins": [stage_origin, options["live_web_origin"]]},
+            {"meetingServiceURL": ""}, {"notesBaseURL": options["live_web_origin"] + "/notetaker"},
+        ]
+        for override in cases:
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "input.json"
+                source.write_text(json.dumps(config | override))
+                with self.assertRaises(ValueError):
+                    render(source, root=root, **options)
+                self.assertFalse((root / "web").exists())
+
+    def test_public_staging_can_render_a_separate_exact_calendar_callback_origin(self):
+        config = json.loads((ROOT / "organization.example.json").read_text())
+        for key in ("allowedEmailDomain", "deliveryServiceURL", "speechServiceURL",
+                    "googleClientID", "googleDesktopClientId"):
+            config.pop(key)
+        stage_origin = "https://preview.example"
+        callback_origin = "https://oauth-gateway.example.net"
+        config.update(accountAccess="public", projectID="demo-reel", webBase=stage_origin,
+                      viewerBase=stage_origin, allowedOrigins=[stage_origin],
+                      meetingServiceURL="https://staging-api.example",
+                      notesBaseURL=stage_origin + "/notetaker",
+                      publicStagingUIDs=["first-tester"],
+                      calendarOAuthCallbackOrigin=callback_origin)
+        options = {"staging_project": "demo-reel", "live_web_origin": "https://recorder.example"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            render(source, root=root, **options)
+            backend = (root / ".reel/backend.env").read_text()
+            self.assertIn("MEETING_SERVICE_URL=https://staging-api.example", backend)
+            self.assertIn("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN=https://oauth-gateway.example.net", backend)
+            self.assertIn("REEL_CALENDAR_OAUTH_REDIRECT_URI=https://oauth-gateway.example.net/calendar/oauth/callback", backend)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.json"
+            source.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                render(source, root=root)
+            self.assertFalse((root / "web").exists())
+
+        for bad_origin in ("http://oauth-gateway.example.net", "https://oauth-gateway.example.net/path",
+                           "https://preview.example", "https://staging-api.example"):
+            with self.subTest(bad_origin=bad_origin), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source = root / "input.json"
+                source.write_text(json.dumps(config | {"calendarOAuthCallbackOrigin": bad_origin}))
+                with self.assertRaises(ValueError):
+                    render(source, root=root, **options)
+                self.assertFalse((root / "web").exists())
 
     def test_firebase_deployment_selects_configured_database_and_rule_paths(self):
         with tempfile.TemporaryDirectory() as temp:

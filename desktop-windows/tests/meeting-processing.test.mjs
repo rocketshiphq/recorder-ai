@@ -209,6 +209,58 @@ test('empty local transcription completes without inventing a title or summary',
   assert.deepEqual(result.chapters,[]);assert.equal(result.receipt,undefined);assert.equal(f.calls.length,0);assert.equal(f.tokenCount(),0);
 });
 
+test('local Whisper silence markers never become transcript text or notes', async t => {
+  const marker = '[BLANK_AUDIO]';
+  const f = await fixture(t, { mode: 'local', localTranscribe: async () => ({
+    text: marker, chunks: [{ timestamp: [0, 1], text: marker }], engine: 'Whisper large-v3-turbo q8'
+  }) });
+  const result = await f.processor.process({ ownerUserID, id });
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.noSpeech, true);
+  assert.equal(result.text, '');
+  assert.deepEqual(result.segments, []);
+  assert.equal(result.summary, null);
+  assert.equal(result.suggestedTitle, null);
+  assert.ok(f.writes.every(write => !write.text?.includes(marker)));
+});
+
+test('local Whisper keeps speech timing while removing markers from new and saved segments', async t => {
+  const f = await fixture(t, { mode: 'local', frames: 32_000, localTranscribe: async ({ samples }) => {
+    assert.equal(samples.length, 16_000);
+    return {
+      text: '[BLANK_AUDIO] Review the test plan.', engine: 'Whisper large-v3-turbo q8',
+      chunks: [{ timestamp: [0, 0.25], text: '[BLANK_AUDIO]' },
+        { timestamp: [0.25, 0.75], text: 'Review [blank_audio] the test plan.' }]
+    };
+  } });
+  f.set({ ...f.get(), phase: 'transcribing', transcriptionMode: 'local', nextFrame: 16_000,
+    transcribedFrames: 16_000, text: '[BLANK_AUDIO] Schedule a follow-up.',
+    segments: [{ start: 0, end: 0.25, text: '[BLANK_AUDIO]' },
+      { start: 0.25, end: 1, text: 'Schedule a follow-up.' }] });
+
+  const [{ value: result }] = await f.processor.resume();
+  assert.equal(result.noSpeech, false);
+  assert.equal(result.text, 'Schedule a follow-up. Review the test plan.');
+  assert.deepEqual(result.segments, [{ start: 0.25, end: 1, text: 'Schedule a follow-up.' },
+    { start: 1.25, end: 1.75, text: 'Review the test plan.' }]);
+  assert.doesNotMatch(result.summary, /blank_audio/i);
+});
+
+test('local retry cleans a saved transcript even when all audio has already been processed', async t => {
+  const f = await fixture(t, { mode: 'local', localTranscribe: async () => {
+    assert.fail('Completed transcription must not invoke Whisper again');
+  } });
+  f.set({ ...f.get(), phase: 'failed', transcriptionMode: 'local', transcriptComplete: true,
+    text: '[BLANK_AUDIO]', segments: [{ start: 0, end: 1, text: '[BLANK_AUDIO]' }] });
+
+  const result = await f.processor.process({ ownerUserID, id });
+  assert.equal(result.phase, 'completed');
+  assert.equal(result.noSpeech, true);
+  assert.equal(result.text, '');
+  assert.deepEqual(result.segments, []);
+  assert.equal(result.suggestedTitle, null);
+});
+
 test('local model failure is recorded locally and never falls back to cloud',async t=>{
   const f=await fixture(t,{mode:'local',fetcher:async()=>{throw Error('Cloud must not be called.');},localTranscribe:async()=>{throw Error('Local model is unavailable offline.');}});
   await assert.rejects(f.processor.process({ownerUserID,id}),/unavailable offline/);

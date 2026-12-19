@@ -182,6 +182,34 @@ def test_due_callback_prompts_immediately_and_approval_dispatches_once(setup):
     assert len(joined) == 1 and joined[0][1]["join_url"].startswith("https://meet.google.com/")
 
 
+@pytest.mark.parametrize("desktop_retry", [False, True])
+@pytest.mark.parametrize("change", ["revoked_during_read", "missing_mode", "unknown_mode"])
+def test_pending_callback_requires_per_meeting_approval_without_standing_consent(setup, desktop_retry, change):
+    service, _, calendar, scheduler, joined, clock = setup
+    connect(service)
+    service.set_consent_mode(CLAIMS, "approved", True, service.settings(CLAIMS)["scope_revision"])
+    service.sync(CLAIMS)
+    task = scheduler.tasks[0]
+    if change == "revoked_during_read":
+        calendar.on_list = lambda: service.set_consent_mode(CLAIMS, "ask")
+    else:
+        state, generation = service._load(OWNER)
+        if change == "missing_mode":
+            del state["config"]["consent_mode"]
+        else:
+            state["config"]["consent_mode"] = "unknown"
+        service._save(OWNER, state, generation)
+        assert service.settings(CLAIMS)["consent_mode"] == "ask"
+
+    clock["now"] += timedelta(minutes=10, seconds=40)
+    for _ in range(2):
+        assert service.dispatch_callback(CLAIMS, task["event"], task["start"], task["generation"],
+                                         desktop_retry=desktop_retry) == "awaiting_consent"
+    assert not joined
+    assert service.approve(CLAIMS, task["event"])["status"] == "requesting_entry"
+    assert len(joined) == 1
+
+
 def test_early_approval_decline_and_wrong_occurrence_never_join(setup):
     service, _, _, scheduler, joined, clock = setup
     connect(service); service.sync(CLAIMS)

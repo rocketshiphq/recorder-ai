@@ -18,15 +18,21 @@ struct SettingsView: View {
             ReelAppearancePicker()
             if isNotetaker {
                 Section("Call detection") {
-                    Toggle("Automatically detect calls", isOn: $model.detectAttendedCalls)
-                    Toggle("Take notes automatically on calls I join", isOn: $model.autoStartAttendedCalls)
-                        .disabled(!model.detectAttendedCalls)
+                    Toggle("Offer to record calls without a bot", isOn: $model.detectAttendedCalls)
                     Toggle("Include my microphone in detected calls", isOn: $model.detectedCallMicrophoneEnabled)
                         .disabled(!model.detectAttendedCalls)
-                    Text(model.autoStartAttendedCalls
-                         ? "When you join Google Meet in Safari, Chrome, or Edge, you have 5 seconds to skip. Other audible tabs in the same browser may be included. No video is captured."
-                         : "When you join Google Meet in Safari, Chrome, or Edge, choose Start Notetaker to record on this Mac.")
+                    Text("You decide whether to start recording on this Mac. Other audible tabs in the same browser may be included. No video is captured.")
                         .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
+                }
+                if let owner = model.account?.userID, !ProductOwnership.localOnlyNotetaker {
+                    Section("Private web library") {
+                        Toggle("Sync Mac meetings to my account", isOn: Binding(
+                            get: { MeetingPortalIndex.syncEnabled(owner) },
+                            set: { MeetingPortalIndex.setSync($0, owner: owner); model.objectWillChange.send() }
+                        ))
+                        Text("Includes audio and notes from up to 200 recent meetings and future recordings. On-device transcripts stay local. Turning this off stops future sync and keeps existing copies.")
+                            .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
+                    }
                 }
                 Section("Meeting transcription") {
                     Toggle("Transcribe meetings on this Mac", isOn: $model.onDeviceMeetingTranscription)

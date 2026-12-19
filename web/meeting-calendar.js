@@ -5,8 +5,8 @@ import * as org from "./organization.js?v=20261202-notetaker-entry";
 // Display state from the service receipt. Admission and confirmed capture are separate events.
 const statuses = {
   scheduled: "Scheduled", awaiting_consent: "Awaiting your consent", dispatching: "Asking to join",
-  requesting_entry: "Asking to join", awaiting_admission: "Waiting for host", joined: "Joined",
-  recording: "Taking notes", completed: "Completed", failed: "Capture unavailable",
+  requesting_entry: "Asking to join", awaiting_admission: "Waiting for host", joined: "Joined · waiting for audio",
+  recording: "Recording audio", completed: "Completed", failed: "Capture unavailable",
   declined: "Not recording", cancelled: "Cancelled",
 };
 const failures = {
@@ -22,6 +22,9 @@ const reasons = {
 };
 
 export function meetingStatus(event, now = Date.now()) {
+  if (event.audio_warning === "prolonged_silence") return "No sound detected";
+  if (["source_lost", "permission_revoked", "capture_failed"].includes(event.stop_reason)) return "Recording interrupted";
+  if (event.manual_desktop && event.status === "awaiting_consent") return "Bot off · start recording manually";
   if (event.continuation_status === "begun") return "Local recorder in use";
   if (event.continuation_status === "released") return "Local session ended";
   if (event.status === "failed") return failures[event.failure_category] || statuses.failed;
@@ -30,7 +33,7 @@ export function meetingStatus(event, now = Date.now()) {
 }
 
 export function canRequestLiveNotetaker(event, now = Date.now()) {
-  return /^[a-f0-9]{64}$/.test(event.id) && event.capture_provider === "cloud"
+  return /^[a-f0-9]{64}$/.test(event.id) && event.capture_provider === "cloud" && !event.manual_desktop
     && event.status === "awaiting_consent" && event.consent_mode !== "approved"
     && Date.parse(event.start) <= now && Date.parse(event.end) > now;
 }
@@ -50,6 +53,8 @@ export function recordingCopyStatus(copy) {
 }
 
 export function stopExplanation(event) {
+  if (event.audio_warning === "prolonged_silence") return "No audio for 90 seconds. Check that the bot is still in your meeting.";
+  if (["lobby_denied", "lobby_timeout"].includes(event.failure_category)) return "The bot isn’t recording. You can start a separate recording with permission.";
   const reason = event.continuation_stop_reason || event.stop_reason;
   return ["completed", "failed"].includes(event.status) && Object.hasOwn(reasons, reason) ? reasons[reason] : "";
 }
@@ -251,7 +256,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     const isWindows = /^win/.test(platform);
     const localJoiningHelp = isWindows
       ? "To join eligible meetings automatically on Windows, open Reel Companion from Start, connect Google Calendar and turn on automatic joining. Keep the app open and this computer awake. You can still record manually in the browser."
-      : isMac ? "Configure automatic joining in Notetaker AI. Keep the app open and this Mac awake."
+      : isMac ? "Start a recording on your Mac only when you want to record without a bot."
       : "To record a meeting from this browser, open the meeting and capture it manually.";
     q(".mc-subtitle").textContent = publicSignup ? "Connect Google Calendar to find meetings and access your private notes."
       : "Choose which Google calendars to use for meetings and recaps.";
@@ -304,12 +309,12 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     q("[data-settings]").innerHTML = connected && canSelectCalendars ? !cloudCalendar ? `
       <div class="mc-consent-controls"><button type="button" data-action="sync" ${state.busy ? "disabled" : ""}>Sync calendar</button><button type="button" data-action="disconnect" ${state.busy ? "disabled" : ""}>Disconnect calendar</button></div>` : `
       <div class="mc-consent-controls">
-        <label class="mc-select-label" for="mc-consent-mode">Calendar consent</label>
+        <label class="mc-select-label" for="mc-consent-mode">How Notetaker joins meetings</label>
         <select id="mc-consent-mode" data-field="consent" ${state.busy ? "disabled" : ""}>
           <option value="ask" ${mode === "ask" ? "selected" : ""}>Ask me for each meeting</option>
-          <option value="approved" ${mode === "approved" ? "selected" : ""}>Standing consent for scheduled meetings</option>
+          <option value="approved" ${mode === "approved" ? "selected" : ""}>Send the bot to eligible meetings automatically (audio only)</option>
         </select>
-        <label class="mc-check"><input type="checkbox" data-field="standing-attest" ${state.busy ? "disabled" : ""}> I confirm participants have agreed to recording under this standing consent.</label>
+        <label class="mc-check"><input type="checkbox" data-field="standing-attest" ${state.busy ? "disabled" : ""}> I confirm participants have agreed to recordings started automatically.</label>
         <button type="button" data-action="save-consent" ${state.busy ? "disabled" : ""}>Save consent setting</button>
         <button type="button" data-action="sync" ${state.busy ? "disabled" : ""}>Sync calendar</button>
         ${calendarAuthorized ? connectGoogle : ""}
@@ -335,7 +340,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         ? RECOVERY_STATUSES[event.recovery_status] : "";
       const recovery = failed && event.recovery_available === true && event.recovery_status !== "processing"
         ? `<button type="button" data-action="recover" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Transcribe partial recording</button>` : "";
-      const downloads = [event.video_available ? 'video' : null, event.transcript_available ? 'transcript' : null,
+      const downloads = [event.audio_available ? 'audio' : null, event.video_available ? 'video' : null, event.transcript_available ? 'transcript' : null,
         (failed && event.recovery_summary_available === true || publicSignup && event.summary_available === true) ? 'summary' : null].filter(Boolean)
         .map(kind => `<button type="button" data-action="download-${kind}" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Download ${failed ? "partial " : ""}${kind === "summary" ? "notes" : kind}</button>`).join('');
       const notion = failed || publicSignup ? "" : event.notion_url && /^https:\/\/(?:www\.)?notion\.so\//i.test(event.notion_url)
@@ -343,7 +348,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         : event.transcript_available ? `<button type="button" data-action="retry-notion" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Send notes to Notion</button>` : '';
       const cloudEvent = event.capture_provider === "cloud";
       const eventDesktop = desktop && !cloudEvent;
-      const actionable = (!publicSignup || calendarAuthorized) && dueById.has(event.id) && event.status === "awaiting_consent" && (cloudEvent ? (botAvailable || hybridCloud) : (!desktop && botAvailable));
+      const actionable = !event.manual_desktop && (!publicSignup || calendarAuthorized) && dueById.has(event.id) && event.status === "awaiting_consent" && (cloudEvent ? (botAvailable || hybridCloud) : (!desktop && botAvailable));
       const desktopJoin = eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && isMac && /^[a-f0-9]{64}$/i.test(String(event.id || ""))
         ? `<a class="mc-primary" href="reel-notetaker://join-meeting?id=${encodeURIComponent(event.id)}">Open Notetaker AI for Mac</a>`
         : eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && !isMac ? `<a href="${manualCapture()}">Record in browser</a>` : "";
@@ -486,7 +491,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         const mode = selectedMode;
         const payload = { consent_mode: mode };
         if (mode === "approved") {
-          if (!standingAttested) throw new Error("Confirm participant consent before enabling standing consent.");
+          if (!standingAttested) throw new Error("Confirm participant consent before enabling automatic joining.");
           payload.participant_consent_attested = true;
           payload.scope_revision = scopeRevision;
         }

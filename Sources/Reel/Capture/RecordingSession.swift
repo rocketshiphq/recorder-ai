@@ -21,6 +21,22 @@ struct RecordingRequest {
     var audioOnly = false
 }
 
+/// Uses elapsed recording time, excluding pauses. Never discards quiet samples.
+struct MeetingSilenceMonitor {
+    private var lastSound: Double = 0
+    private var warned = false
+
+    mutating func shouldWarn(samples: [Float], elapsed: Double) -> Bool {
+        if samples.contains(where: { abs($0) >= 0.003 }) {
+            lastSound = elapsed
+            warned = false
+        }
+        guard !warned, elapsed - lastSound >= 45 else { return false }
+        warned = true
+        return true
+    }
+}
+
 struct RecordingResult {
     var segmentsDirectory: URL
     var log: SegmentLog
@@ -80,6 +96,8 @@ final class RecordingSession: @unchecked Sendable {
     /// Captured area in AppKit global coordinates (screen, area and window modes).
     private(set) var captureRect: CGRect = .zero
     private var bubbleScreenFrame: CGRect?
+    private var silenceMonitor = MeetingSilenceMonitor()
+    var onProlongedSilence: (() -> Void)?
     var onFatalError: ((Error) -> Void)?
     var onSegment: ((SegmentEntry?, SegmentLog) -> Void)?
     /// Audio is handed to the writer this far behind the video clock, so late mic/system buffers
@@ -108,6 +126,8 @@ final class RecordingSession: @unchecked Sendable {
         var source = PixelSize(width: 1920, height: 1080)
         var target: ScreenCapture.Target?
         switch request.mode {
+        case .window where request.audioOnly && request.audio == .micOnly:
+            guard request.microphone != nil else { throw err("No microphone available") }
         case .screen:
             guard let display = request.display else { throw err("No display to record") }
             let screen = Self.screen(for: display)
@@ -147,8 +167,8 @@ final class RecordingSession: @unchecked Sendable {
         writer.onStorageError = { [weak self] error in self?.onFatalError?(error) }
         try writer.start()
 
-        if request.audioOnly {
-            guard wantsSystem, let pid = request.window?.owningApplication?.processID else { throw err("Choose a meeting app to capture audio.") }
+        if request.audioOnly && wantsSystem {
+            guard let pid = request.window?.owningApplication?.processID else { throw err("Choose a meeting app to capture audio.") }
             let capture = MeetingAppAudio(pid: pid) { [weak self] pts, samples in
                 self?.mixAudio(pts: pts, samples: samples, channels: 2, source: 1)
             }
@@ -289,7 +309,12 @@ final class RecordingSession: @unchecked Sendable {
 
     private func drainAudio(until seconds: Double) {
         let mixed = lock.withLock { mixer.drain(upToSeconds: seconds) }
-        if let mixed { writer.appendAudio(samples: mixed.samples, startFrame: mixed.start) }
+        if let mixed {
+            writer.appendAudio(samples: mixed.samples, startFrame: mixed.start)
+            if request.audioOnly, silenceMonitor.shouldWarn(samples: mixed.samples, elapsed: seconds) {
+                onProlongedSilence?()
+            }
+        }
     }
 
     private func handleAudio(_ sample: CMSampleBuffer, clock syncClock: CMClock?, source: Int) {

@@ -54,7 +54,7 @@ final class MeetingJoinCoordinator: ObservableObject {
     private var verifiedGoogleScopeRevision: String?
 
     var localAutomationEnabled: Bool {
-        MeetingSetupJoining.allowsAutomaticJoining(localOptIn: autoJoin,
+        ReelProduct.current != .notetaker && MeetingSetupJoining.allowsAutomaticJoining(localOptIn: autoJoin,
             localFirstApproved: localFirstApproved && hasScopedGoogleConsent,
             standingConsent: hasStandingConsentForCurrentScope, manuallyPaused: macJoiningPaused)
     }
@@ -237,6 +237,7 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     func setAutomaticJoining(_ enabled: Bool) {
+        guard !enabled || ReelProduct.current != .notetaker else { return }
         guard !enabled || hasStandingConsentForCurrentScope else { return }
         let defaults = OrganizationState.defaults
         if let owner = AppModel.shared.account?.userID {
@@ -405,14 +406,15 @@ final class MeetingJoinCoordinator: ObservableObject {
             do {
                 let current = try await CloudAuth.shared.validSession()
                 guard current.userID == session.userID else { return }
-                let localFirst = hasStandingConsentForCurrentScope && hasScopedGoogleConsent && !macJoiningPaused && macIsAvailable
+                let localFirst = ReelProduct.current != .notetaker && hasStandingConsentForCurrentScope && hasScopedGoogleConsent && !macJoiningPaused && macIsAvailable
                 if localFirst && localFirstApproved {
                     readinessAttempted = true
                     await sendDesktopReadiness(token: current.idToken, scope: scope, scopeRevision: verifiedGoogleScopeRevision)
                 }
                 guard refreshScope == scope, AppModel.shared.account?.userID == owner else { return }
                 let coordinated = localFirst && !macJoiningPaused && hasStandingConsentForCurrentScope && macIsAvailable
-                var request = URLRequest(url: ScheduledDesktopCalendarRequest.feed(base: base, localFirst: coordinated), timeoutInterval: 15)
+                var request = URLRequest(url: ScheduledDesktopCalendarRequest.feed(
+                    base: base, localFirst: coordinated, botFirst: ReelProduct.current == .notetaker), timeoutInterval: 15)
                 request.setValue("Bearer \(current.idToken)", forHTTPHeaderField: "Authorization")
                 let (data, response) = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
                 guard await CloudAuth.shared.current?.userID == current.userID, refreshScope == scope else { return }
@@ -488,6 +490,7 @@ final class MeetingJoinCoordinator: ObservableObject {
                     verifiedGoogleIDs.isEmpty {
             calendarStatus = discovery.authorizationMessage
         }
+        else if ReelProduct.current == .notetaker { calendarStatus = "Only the bot can join automatically. Recording on this Mac is manual." }
         else if !hasStandingConsentForCurrentScope { calendarStatus = "Set up automatic joining for your selected calendars." }
         else if !localAutomationEnabled { calendarStatus = "Joining in Chrome on this Mac is paused." }
         else if !AXIsProcessTrusted() { calendarStatus = "To join in Chrome, allow \(ReelProduct.current.displayName) in System Settings → Privacy & Security → Accessibility." }
@@ -502,6 +505,33 @@ final class MeetingJoinCoordinator: ObservableObject {
                 join(due, confirmed: true, includeMicrophone: false, automatic: true)
             }
         }
+    }
+
+    func chooseManualDesktop(_ meeting: CloudCalendarMeeting) async throws -> String {
+        let generation = AppModel.shared.accountGeneration
+        let session = try await CloudAuth.shared.validSession()
+        guard hasCurrentAccount, AppModel.shared.accountGeneration == generation,
+              session.userID == AppModel.shared.account?.userID,
+              visibleCloudMeetings.contains(where: { $0.id == meeting.id && $0.start == meeting.start }),
+              meeting.id.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else { throw CancellationError() }
+        var request = URLRequest(url: base.appendingPathComponent("calendar/meetings/\(meeting.id)/manual-desktop"), timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(session.idToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["recording_enabled_by_user": true])
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
+        guard generation == AppModel.shared.accountGeneration else { throw CancellationError() }
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              body["id"] as? String == meeting.id, body["manual_desktop"] as? Bool == true else {
+            throw CloudError.message("Couldn’t switch to this Mac. The bot may already be joining. Refresh the meeting before recording.")
+        }
+        await refresh()
+        guard generation == AppModel.shared.accountGeneration,
+              let entry = visibleMeetings.first(where: { $0.id == meeting.calendarInvitation.id }) else {
+            throw CloudError.message("The bot was turned off for this call. Refresh Meetings to start recording manually.")
+        }
+        return entry.id
     }
 
     func select(id: String) async {

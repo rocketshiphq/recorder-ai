@@ -39,7 +39,7 @@ def valid_storage_bucket(value):
             and not (len(parts) == 4 and all(part.isdigit() and int(part) <= 255 for part in parts)))
 
 
-def render(source, storage_fragment=None, root=ROOT):
+def render(source, storage_fragment=None, root=ROOT, *, staging_project=None, live_web_origin=None):
     config = json.loads(source.read_text(encoding="utf-8"))
     access = config.get("accountAccess", "organization")
     if access not in ("organization", "public"):
@@ -124,6 +124,30 @@ def render(source, storage_fragment=None, root=ROOT):
     if is_public:
         env["REEL_ACCOUNT_ACCESS"] = "public"
         del env["REEL_MEETING_ALLOWED_DOMAIN"]
+    callback_origin_value = config.get("calendarOAuthCallbackOrigin", "")
+    if callback_origin_value and not (staging_project and live_web_origin):
+        raise ValueError("a Calendar OAuth callback origin is allowed only for explicit public staging")
+    if staging_project is not None or live_web_origin is not None or "publicStagingUIDs" in config:
+        if not is_public or not staging_project or client["projectID"] != staging_project or not live_web_origin:
+            raise ValueError("public staging requires the explicit matching public Firebase project and live web origin")
+        web_origin = url(client["webBase"], origin=True)
+        live_origin = url(live_web_origin, origin=True)
+        meeting_origin = client["meetingServiceURL"]
+        callback_origin = url(callback_origin_value, origin=True) if callback_origin_value else meeting_origin
+        if (web_origin == live_origin or origins != [web_origin] or client["viewerBase"] != web_origin
+                or notes != web_origin + "/notetaker" or meeting_origin in (web_origin, live_origin, "https://unconfigured.invalid")
+                or (callback_origin_value and callback_origin in (web_origin, live_origin, meeting_origin))):
+            raise ValueError("public staging requires its own HTTPS web and meeting API origins")
+        uids = config.get("publicStagingUIDs")
+        if (not isinstance(uids, list) or not uids
+                or not all(isinstance(uid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid) for uid in uids)
+                or len(uids) != len(set(uids))):
+            raise ValueError("public staging requires a nonempty list of distinct Firebase UIDs")
+        env.update(REEL_PUBLIC_STAGING="1", REEL_PUBLIC_STAGING_UIDS=",".join(uids),
+                   MEETING_SERVICE_URL=meeting_origin,
+                   REEL_CALENDAR_OAUTH_REDIRECT_URI=callback_origin + "/calendar/oauth/callback")
+        if callback_origin_value:
+            env["REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN"] = callback_origin
     rules = {}
     # DNS labels contain only letters, digits and internal hyphens. Quote every dot in RE2.
     domain_pattern = client["allowedEmailDomain"].replace(".", "[.]")
@@ -266,8 +290,11 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, nargs="?", default=ROOT / "organization.local.json")
     parser.add_argument("--storage-fragment", type=Path, help="deployment-owned rules inside the bucket match")
     parser.add_argument("--output-dir", type=Path, default=ROOT, help="output tree for a staged build or emulator test")
+    parser.add_argument("--staging-project", help="expected Firebase project for a public Notetaker staging build")
+    parser.add_argument("--live-web-origin", help="existing public Recorder HTTPS origin excluded from staging")
     args = parser.parse_args()
     try:
-        render(args.source, args.storage_fragment, args.output_dir)
+        render(args.source, args.storage_fragment, args.output_dir,
+               staging_project=args.staging_project, live_web_origin=args.live_web_origin)
     except (KeyError, ValueError, OSError, TypeError) as exc:
         parser.exit(1, f"Could not configure organization: {exc}\n")

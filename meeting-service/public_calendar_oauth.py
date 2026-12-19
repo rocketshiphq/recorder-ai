@@ -15,7 +15,7 @@ from google.auth.transport.requests import Request
 from google.oauth2.id_token import verify_oauth2_token
 
 from calendar_meetings import CalendarMeetingError, CalendarProviderError, CalendarUnavailable, _GoogleCalendar
-from reel_organization import _safe_url, public_google_account, trusted_origins
+from reel_organization import _safe_url, public_google_account, public_staging_uid_allowed, trusted_origins
 
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -43,10 +43,18 @@ def _email(value):
 
 
 def _binding(claims):
-    if not public_google_account(claims):
+    if not public_google_account(claims) or not public_staging_uid_allowed(claims["sub"]):
         raise CalendarOAuthError("Sign in with your verified Google account to connect Calendar")
     return {"email": claims["email"].lower(), "uid": claims["sub"],
             "google_subject": claims["firebase"]["identities"]["google.com"][0]}
+
+
+def _valid_staging_uid_configuration():
+    if os.getenv("REEL_PUBLIC_STAGING") != "1":
+        return False
+    uids = os.getenv("REEL_PUBLIC_STAGING_UIDS", "").split(",")
+    return bool(uids) and len(uids) == len(set(uids)) and all(
+        re.fullmatch(r"[A-Za-z0-9_-]{1,128}", uid) for uid in uids)
 
 
 def _configuration():
@@ -54,11 +62,20 @@ def _configuration():
     secret = os.getenv("REEL_CALENDAR_OAUTH_CLIENT_SECRET", "")
     redirect = os.getenv("REEL_CALENDAR_OAUTH_REDIRECT_URI", "")
     service = _safe_url(os.getenv("MEETING_SERVICE_URL", ""), origin_only=True)
+    callback_origin_value = os.getenv("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", "")
+    callback_origin = _safe_url(callback_origin_value, origin_only=True) if callback_origin_value else ""
+    callback_service = service
+    if callback_origin_value:
+        if (not _valid_staging_uid_configuration() or not callback_origin.startswith("https://")
+                or callback_origin != callback_origin_value or callback_origin == service
+                or callback_origin in trusted_origins()):
+            raise CalendarProviderError("Google Calendar authorization is not configured")
+        callback_service = callback_origin
     if (os.getenv("REEL_ACCOUNT_ACCESS") != "public"
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}\.apps\.googleusercontent\.com", client_id)
             or not _is_opaque(secret, 512)
             or not service.startswith("https://")
-            or redirect != service + "/calendar/oauth/callback"
+            or redirect != callback_service + "/calendar/oauth/callback"
             or not any(origin.startswith("https://") for origin in trusted_origins())):
         raise CalendarProviderError("Google Calendar authorization is not configured")
     try:
@@ -160,6 +177,8 @@ class PublicCalendarOAuth:
             return origin, False
         try:
             binding = transaction["binding"]
+            if not public_staging_uid_allowed(binding["uid"]):
+                return origin, False
             key, grant, generation = self._grant(binding)
             if grant.get("pending") != attempt:
                 return origin, False
@@ -194,7 +213,7 @@ class PublicCalendarOAuth:
 
     def grant_id(self, owner_email, owner_uid):
         email = _email(owner_email)
-        if not email or not owner_uid:
+        if not email or not owner_uid or not public_staging_uid_allowed(owner_uid):
             return None
         grant, _ = self.store.load(self._grant_key(email))
         binding = (grant or {}).get("binding") or {}
@@ -226,7 +245,7 @@ class PublicCalendarOAuth:
 
     def factory(self, owner_email, calendar_ids, owner_uid):
         email = _email(owner_email)
-        if not email or not isinstance(owner_uid, str) or not owner_uid:
+        if not email or not isinstance(owner_uid, str) or not owner_uid or not public_staging_uid_allowed(owner_uid):
             raise CalendarUnavailable("Connect your Google Calendar first")
         key = self._grant_key(email)
         grant, generation = self.store.load(key)

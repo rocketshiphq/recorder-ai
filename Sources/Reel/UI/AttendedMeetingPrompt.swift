@@ -144,7 +144,7 @@ private struct MeetingPromptView: View {
     private let borderColor = ReelPanelPalette.MeetingPrompt.boundary
     private let actionColor = ReelPanelPalette.MeetingPrompt.salmon
     private let mutedText = ReelPanelPalette.MeetingPrompt.muted
-    private var actionTitle: String { countdown.secondsRemaining == nil ? "Start notes" : "Record now" }
+    private var actionTitle: String { countdown.secondsRemaining == nil ? "Record audio" : "Record now" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -204,7 +204,7 @@ private struct MeetingPromptView: View {
                 .help(title)
             HStack(spacing: 5) {
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(ReelPanelPalette.MeetingPrompt.live)
+                    .fill(mutedText)
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
                 if let seconds = countdown.secondsRemaining {
@@ -212,7 +212,7 @@ private struct MeetingPromptView: View {
                         .monospacedDigit()
                         .accessibilityLabel("Recording in \(seconds) seconds")
                 } else {
-                    Text("Now")
+                    Text("Open call")
                 }
             }
             .font(ReelTypography.ui(12))
@@ -234,7 +234,7 @@ private struct MeetingPromptView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(actionTitle)
                             .font(ReelTypography.ui(12, weight: .semibold))
-                        Text(countdown.secondsRemaining == nil ? "for this meeting" : "& take notes")
+                        Text(countdown.secondsRemaining == nil ? "without bot" : "& take notes")
                             .font(ReelTypography.ui(10, weight: .medium))
                             .foregroundStyle(ReelPanelPalette.MeetingPrompt.navyInk.opacity(0.78))
                     }
@@ -251,9 +251,6 @@ private struct MeetingPromptView: View {
                 .frame(width: 1, height: 48)
                 .accessibilityHidden(true)
             Menu {
-                if countdown.secondsRemaining == nil, allowsAutoStartOptIn {
-                    Button("Turn on auto-start", action: enableAutoStart)
-                }
                 Button("Skip this call", action: skip)
             } label: {
                 Image(systemName: "chevron.up")

@@ -74,7 +74,7 @@ export function buildMeetingSummary(segments, maxSentences = 3) {
     .filter((text) => text.length > 20);
   if (!sentences.length) return "No summary available: transcript was too short.";
   // Deterministic lead-in summary. This is extractive, not AI-generated.
-  return `Extractive summary (not AI-generated): ${sentences.slice(0, maxSentences).join(" ")}`;
+  return `Transcript excerpt — ${sentences.slice(0, maxSentences).join(" ")}`;
 }
 
 export function transcribePCM(pcm, { onProgress = () => {}, signal, language = "en" }) {

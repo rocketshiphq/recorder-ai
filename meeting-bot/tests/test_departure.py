@@ -13,7 +13,7 @@ IN_CALL = dict(IDLE, in_call=True)
 
 
 class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
-    async def watch(self, timeline, *, end=None, duration=7200, provider='meet'):
+    async def watch(self, timeline, *, end=None, duration=7200, provider='meet', report_silence=None):
         """timeline(now) -> (participants, silent_seconds); returns (reason, seconds watched)."""
         self.now = 0
         page = MagicMock()
@@ -30,8 +30,15 @@ class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
              patch('providers.participant_count', AsyncMock(side_effect=lambda *_: timeline(self.now)[0])), \
              patch('builtins.print'):
             reason = await providers.monitor(page, provider, duration, lambda: False, ffmpeg,
-                                             silent_seconds=lambda: timeline(self.now)[1], scheduled_end=end)
+                                             silent_seconds=lambda: timeline(self.now)[1], scheduled_end=end, report_silence=report_silence)
         return reason, self.now
+
+    async def test_prolonged_silence_warns_once_and_clears_without_stopping(self):
+        report = AsyncMock(side_effect=[RuntimeError('callback_unavailable'), None, None])
+        reason, _ = await self.watch(lambda now: (2, now if now < 150 else 0),
+                                     duration=200, report_silence=report)
+        self.assertEqual(reason, 'duration_limit')
+        self.assertEqual([call.args for call in report.await_args_list], [(True,), (True,), (False,)])
 
     async def ended_text(self, state):
         page = MagicMock()

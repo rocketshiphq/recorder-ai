@@ -101,6 +101,9 @@ def organization_config(monkeypatch):
 
 
 class FakeStore:
+    def remove_private(self, key, generation=None):
+        self.data.pop(key, None)
+
     def __init__(self):
         self.data = {}
 
@@ -854,3 +857,33 @@ def test_required_upload_finalization_cannot_succeed_for_absent_expiring_object(
     route = "/protected-share/owner-access"
     assert client.post(route, json=body).status_code == 204
     assert client.post(route, json={**body, "required": True}).status_code == 404
+
+
+def test_private_meeting_sync_is_owner_only_resumable_and_separate_from_delivery(setup):
+    client, store, _, claims = setup
+    entry = index_entry(recording_source="mac", interrupted=True)
+    path = f"/meetings/{entry['id']}/private"
+    headers = {"Authorization": "Bearer valid"}
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers=headers).status_code == 404
+    assert post(client, "/meetings", entry).status_code == 200
+    assert client.get(path, headers=headers).json["meeting"]["interrupted"]
+    body = dict(summary="Sample", transcript="Testing", audio_bytes=4, audio_version="a" * 64)
+    assert post(client, path, dict(body, owner="other")).status_code == 400
+    assert post(client, path, body).json == {"uploaded": 0}
+    chunk = path + "/0?version=" + body["audio_version"]
+    assert client.get(chunk, headers=headers).status_code == 409
+    assert client.post(chunk, headers=headers, data=b"x").status_code == 409
+    assert client.post(chunk, headers=headers, data=b"test").status_code == 200
+    assert client.post(chunk, headers=headers, data=b"test").json == {"uploaded": 4}
+    assert client.post(chunk, headers=headers, data=b"oops").status_code == 409
+    assert client.get(chunk[:-64] + "b" * 64, headers=headers).status_code == 409
+    assert post(client, path, body).json == {"uploaded": 4}
+    assert client.get(chunk, headers=headers).data == b"test"
+    assert "transcript" not in client.get("/meetings", headers=headers).json["meetings"][0]
+    claims["sub"] = "different-uid"
+    assert client.get(path, headers=headers).status_code == 404
+    assert client.get(chunk, headers=headers).status_code == 404
+    claims["sub"] = "firebase-uid"
+    assert client.delete(path[:-8], headers=headers).status_code == 200
+    assert not any(key.startswith("private-meetings/") for key in store.data)

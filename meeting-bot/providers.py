@@ -307,7 +307,7 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
 
 
 async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *,
-                  silent_seconds=None, scheduled_end=None):
+                  silent_seconds=None, scheduled_end=None, report_silence=None):
     """Watch a recording until it should stop.
 
     silent_seconds() reports how long the captured audio has been quiet and
@@ -321,6 +321,8 @@ async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *
     alone_since = None
     last_presence_log = started
     ended_notice_logged = False
+    silence_reported = False
+    retry_after = 0
     while not stopped() and time.monotonic() - started < duration:
         if ffmpeg.poll() is not None:
             raise RuntimeError('recorder_exited')
@@ -355,6 +357,14 @@ async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *
             else:
                 alone_since = alone_since or checked
             quiet = silent_seconds()
+            warning = quiet >= 90
+            if report_silence and warning != silence_reported and checked >= retry_after:
+                try:
+                    await report_silence(warning)
+                    silence_reported = warning
+                except RuntimeError:
+                    # A status outage must not interrupt the recording.
+                    retry_after = checked + 30
             past_end = scheduled_end is not None and checked >= scheduled_end
             if checked - last_presence_log >= 60:
                 last_presence_log = checked

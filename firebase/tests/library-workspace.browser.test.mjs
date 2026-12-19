@@ -14,7 +14,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(html);
   }
   if (path === '/recorder' || path === '/notetaker-page') {
-    const metas = '<base href="/reel/assets/"><meta name="reel-recorder-url" content="/recorder"><meta name="reel-notetaker-url" content="/notetaker-page">';
+    const metas = '<base href="/reel/assets/"><meta name="reel-recorder-url" content="/recorder"><meta name="reel-capture-url" content="/recorder/capture"><meta name="reel-notetaker-url" content="/notetaker-page">';
     const html = (await readFile(join(web, path === '/recorder' ? 'library.html' : 'notetaker-meetings.html'), 'utf8')).replace('<head>', '<head>' + metas);
     res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(html);
   }
@@ -119,7 +119,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     assert.match(await page.locator('#status').textContent(), /Sign in/);
     await page.addInitScript(() => Object.defineProperty(navigator, 'platform', {value:'Win32'}));
     await page.route('https://meetings.example.test/meetings', route => route.fulfill({json:{meetings:[
-      {id:'mac-only-clip',title:'Mac recording fixture',started_at:'2026-11-26T09:00:00Z',recording_source:'mac'},
+      {id:'11111111-1111-4111-8111-111111111111',title:'Mac recording fixture',started_at:'2026-11-26T09:00:00Z',recording_source:'mac'},
       {id:'browser-only-clip',title:'Browser recording fixture',started_at:'2026-11-26T08:00:00Z',recording_source:'browser'},
     ]}}));
     await page.goto('about:blank');
@@ -130,8 +130,20 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     assert.equal(await page.locator('#record-meeting').isVisible(), true);
     const macRecording = page.locator('.nt-past').filter({hasText:'Mac recording fixture'});
     await macRecording.waitFor();
-    assert.equal(await macRecording.getAttribute('href'), null);
-    assert.match(await macRecording.textContent(), /Open Notetaker AI on that Mac/);
+    assert.equal(await macRecording.getAttribute('href'), hosted + '/reel/notetaker#meetings/11111111-1111-4111-8111-111111111111');
+    assert.match(await macRecording.textContent(), /View meeting details/);
+    const privateCopy = 'https://meetings.example.test/meetings/11111111-1111-4111-8111-111111111111/private';
+    await page.route(privateCopy, route => {
+      assert.equal(route.request().headers().authorization, 'Bearer token');
+      return route.fulfill({json:{meeting:{id:'11111111-1111-4111-8111-111111111111',
+        title:'Mac recording fixture',private_copy:true,interrupted:true,started_at:'2026-11-26T09:00:00Z',
+        duration_seconds:42,summary:'Private recap',transcript:'A synthetic transcript.',audio_bytes:0}}});
+    });
+    await macRecording.click();
+    await page.getByText('A synthetic transcript.').waitFor();
+    assert.match(await page.locator('.nt-warning').textContent(), /Partial recording/);
+    assert.equal(await page.getByText('Private recap').count(), 1);
+    await page.getByText('← All meetings').click();
     const browserRecording = page.getByRole('link').filter({hasText:'Browser recording fixture'});
     assert.equal(await browserRecording.getAttribute('href'), 'https://example.test/record#local-recordings');
     await page.locator('#nav-calendar').click();
@@ -164,7 +176,13 @@ test('a host with one address per product keeps each page on its own address', a
     });
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
       export const getFirestore=()=>({}); export const collection=(...x)=>x; export const query=x=>x;
-      export const orderBy=()=>null; export const onSnapshot=(_q,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
+      export const orderBy=()=>null; export const onSnapshot=(q,cb)=>{
+        if(q.at(-1)==="recordings"){
+          window.sendVideos=title=>cb({docs:[{data:()=>({id:"a".repeat(32),title,status:"ready",durationSeconds:42})}]});
+          if (!sessionStorage.hold) queueMicrotask(()=>window.sendVideos("First recording"));
+        } else queueMicrotask(()=>cb({docs:[]}));
+        return ()=>{};
+      };
     `}));
     let syncRequests = 0;
     await page.route('https://meetings.example.test/**', route => {
@@ -173,6 +191,25 @@ test('a host with one address per product keeps each page on its own address', a
     });
     await page.route('https://delivery.example.test/**', route => route.fulfill({json:{meetings:[],next_cursor:null}}));
     const hosted = `http://127.0.0.1:${server.address().port}`;
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', {value:'Win32'}));
+    await page.goto(`${hosted}/recorder`);
+    await page.getByText('First recording', {exact:true}).waitFor();
+    assert.equal(await page.locator('#nav-recent').count(), 0);
+    assert.equal(await page.locator('[data-recorder-download]').textContent(), 'Download Recorder AI for Windows');
+    assert.equal(await page.locator('.record-menu [data-mac-app]').textContent(), 'Get Recorder AI for Windows');
+    assert.equal(await page.locator('.record-menu [data-recorder]').first().getAttribute('href'), hosted + '/recorder/capture');
+    assert.equal(await page.locator('.record-menu [data-recorder]').last().getAttribute('href'), hosted + '/notetaker-page/record');
+    await page.evaluate(() => { sessionStorage.hold = '1'; });
+    await page.reload();
+    await page.getByText('First recording', {exact:true}).waitFor({timeout:5000});
+    assert.equal(await page.locator('.recording-actions').count(), 0);
+    await page.waitForFunction(() => !!window.sendVideos);
+    await page.evaluate(() => window.sendVideos('Updated recording'));
+    await page.getByText('Updated recording', {exact:true}).waitFor();
+    assert.equal(await page.getByText('First recording', {exact:true}).count(), 0);
+    await page.locator('#sign-out').click();
+    assert.equal(await page.locator('.recording').count(), 0);
+    assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(k => k.includes('library-preview'))), false);
     await page.goto(`${hosted}/recorder`);
     await page.locator('#nav-library[aria-current="page"]').waitFor();
     assert.equal(await page.title(), 'Screen recordings · Recorder AI');
@@ -181,7 +218,7 @@ test('a host with one address per product keeps each page on its own address', a
     // Old meeting links that land on the Recorder page move to the Notetaker page.
     await page.goto('about:blank');
     await page.goto(`${hosted}/recorder#meetings`);
-    await page.waitForURL(`${hosted}/notetaker-page#meetings`);
+    await page.waitForURL(`${hosted}/notetaker-page`); // The fixed workspace normalizes #meetings to its home URL.
     await page.locator('#nav-meetings[aria-current="page"]').waitFor();
     assert.equal(await page.title(), 'Meetings · Notetaker AI');
     assert.equal(await page.locator('.brand').getAttribute('href'), `${hosted}/notetaker-page`);

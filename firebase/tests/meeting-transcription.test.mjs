@@ -82,6 +82,6 @@ test("summary is deterministic, extractive, and labels its non-AI origin", () =>
     { text: "The next review is scheduled for Friday morning." },
   ];
   const summary = buildMeetingSummary(segments, 2);
-  assert.equal(summary, "Extractive summary (not AI-generated): The team approved the launch plan for the second week of November. Maya will prepare the final budget and send it by Tuesday.");
+  assert.equal(summary, "Transcript excerpt — The team approved the launch plan for the second week of November. Maya will prepare the final budget and send it by Tuesday.");
   assert.equal(buildMeetingSummary([]), "No summary available: transcript was too short.");
 });

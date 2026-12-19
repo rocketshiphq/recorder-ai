@@ -1,8 +1,8 @@
-import { canRequestLiveNotetaker, meetingStatus, mountMeetingCalendar, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261217-inline-startup";
+import { canRequestLiveNotetaker, meetingStatus, mountMeetingCalendar, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261218-bot-first";
 import * as firebase from "./reel/firebase.js?v=20261217-inline-startup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
-import { clearTeamSignOut, recentTeamSignOut, recordTeamSignOut, teamWorkspaceHash } from "./reel/notetaker-workspace.js?v=1";
+import { clearTeamSignOut, recentTeamSignOut, recordTeamSignOut, teamWorkspaceHash } from "./reel/notetaker-workspace.js?v=2";
 
 import { displayedSharedTitle, resolveTitleRoom, saveSharedTitle, editSharedTitle, closeSharedTitleEditor } from "./reel/shared-title.js?v=20261105-parity2";
 
@@ -28,14 +28,22 @@ const observeReelAccount = firebase.observeReelAccount ?? ((am, auth, receive) =
   receive(candidate?.emailVerified && firebase.isOrganizationEmail(candidate.email) ? candidate : null, candidate)));
 
 const el = (id) => document.getElementById(id);
-const platform = navigator.platform || "";
-const isMac = /^(Mac|Darwin)/i.test(platform);
+const platform = navigator.platform || navigator.userAgentData?.platform || "";
+const isMac = /^(Mac|Darwin)/i.test(platform) && navigator.maxTouchPoints <= 1;
 const isWindows = /^Win/i.test(platform);
+const recorderDownload = document.querySelector("a[data-recorder-download]");
+if (recorderDownload) recorderDownload.textContent = isMac ? "Download Recorder AI for Mac" : isWindows ? "Download Recorder AI for Windows" : "Recorder AI for Desktop";
 for (const link of document.querySelectorAll("[data-mac-app]")) link.hidden = !isMac;
+const desktopAction = document.querySelector(".record-menu [data-mac-app]");
+if (isWindows && desktopAction && recorderDownload) {
+  desktopAction.href = recorderDownload.href;
+  desktopAction.textContent = "Get Recorder AI for Windows";
+  desktopAction.hidden = false;
+}
 const windowsHistory = el("windows-local-history");
 if (windowsHistory) windowsHistory.hidden = !isWindows;
 const status = el("status");
-let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), recent = [], loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
+let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), preview = [], loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
 let preferences = new Map(), folders = [], recordingPreferencesReady = false, organizationReady = false, organizationError = "", organizationMessage = "", creatingFolder = false, accountNumber = 0;
 let rejectedAccount = false;
 let signingOut = false;
@@ -66,20 +74,28 @@ function ownerInitials(name) {
   const words = String(name || "").trim().split(/\s+/).filter(Boolean);
   return (words.length > 1 ? words[0][0] + words[words.length - 1][0] : (words[0] || "?").slice(0, 2)).toLocaleUpperCase();
 }
-// Recent contains only IDs/times, scoped to this organization and account and intersected with its
-// authenticated index before rendering. Never restore private metadata pre-auth.
-const recentStorageKey = uid => organizationStorageKey(`reel-recent:${uid}`);
-function readRecent(uid) {
-  try {
-    const value = JSON.parse(localStorage.getItem(recentStorageKey(uid)) || "[]");
-    return Array.isArray(value) ? value.filter((v) => v && /^[a-z0-9]{16,40}$/.test(v.id) && Number.isFinite(v.openedAt) && v.openedAt > 0).slice(0, 50) : [];
-  } catch { return []; }
+// A short-lived, read-only first screen for same-tab returns. Never store
+// transcripts, share keys, URLs, or media. Wait for verified auth before reading.
+const previewKey = uid => organizationStorageKey("library-preview:" + uid);
+function clearPreview(uid) {
+  try { sessionStorage.removeItem(previewKey(uid)); } catch { /* storage disabled */ }
 }
-function rememberRecording(id) {
-  if (!validUser(currentUser)) return;
-  recent = [{ id, openedAt: Date.now() }, ...recent.filter((v) => v.id !== id)].slice(0, 50);
-  try { localStorage.setItem(recentStorageKey(currentUser.uid), JSON.stringify(recent)); }
-  catch { /* Storage may be disabled; keep Recent working for this visit. */ }
+function readPreview(uid) {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(previewKey(uid)));
+    if (cached?.expires > Date.now() && Array.isArray(cached.rows)) {
+      return cached.rows.slice(0, 8).filter(r => /^[a-z0-9]{16,40}$/.test(r?.id) && typeof r.title === "string")
+        .map(r => ({ ...r, createdAt: { toMillis: () => r.time } }));
+    }
+  } catch { /* use live results */ }
+  return [];
+}
+function savePreview(uid, recordings) {
+  const rows = recordings.slice(0, 8).map(r => ({
+    id: r.id, title: r.title, durationSeconds: r.durationSeconds, time: createdMillis(r), status: r.status
+  }));
+  try { sessionStorage.setItem(previewKey(uid), JSON.stringify({ expires: Date.now() + 300000, rows })); }
+  catch { /* storage disabled */ }
 }
 // One shell serves two products. Recorder AI holds screen recordings; Reel
 // Notetaker holds meetings, notes and the meeting calendar. Each shows only its
@@ -95,6 +111,12 @@ const hostPage = name => {
   return /^\/[A-Za-z0-9][A-Za-z0-9/_-]*$/.test(path) ? location.origin + path : null;
 };
 const hostRecorder = hostPage("reel-recorder-url"), hostNotetaker = hostPage("reel-notetaker-url");
+const screenCapture = hostPage("reel-capture-url");
+if (screenCapture && hostRecorder && screenCapture.startsWith(hostRecorder + "/")) {
+  for (const link of document.querySelectorAll(".record-menu [data-recorder]")) {
+    link.href = link.dataset.recorder === "?mode=meeting" ? meetingCaptureURL() : screenCapture;
+  }
+}
 const hostNotetakerSignIn = document.querySelector('meta[name="reel-notetaker-sign-in-url"]')?.content;
 const hostPages = !!(hostRecorder && hostNotetaker);
 const proxied = !hostPages && !fixedNotetaker && !!organization && sameOrigin(location.href, organization.notesBaseURL) && !sameOrigin(location.href, organization.webBase);
@@ -128,9 +150,8 @@ function showProduct() {
   other.firstChild.textContent = notetaker ? "Recorder AI " : "Notetaker AI ";
   other.querySelector("small").textContent = notetaker ? "Screen recordings and share links" : "Meetings, notes and calendar";
 }
-const isRecent = () => !notetaker && location.hash === "#recent";
 const isCalendar = () => location.hash === "#calendar" || (notetaker && /^#(?:calendar-meeting|meeting-request)=/.test(location.hash));
-const selectedNote = () => /^#meetings\/(reel_[a-f0-9]{64})$/.exec(location.hash)?.[1] || null;
+const selectedNote = () => /^#meetings\/(reel_[a-f0-9]{64}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/.exec(location.hash)?.[1] || null;
 const isTasks = () => notetaker && location.hash === "#tasks";
 const isConnect = () => notetaker && location.hash === "#connect";
 const isMeetings = () => location.hash === "#meetings" || !!selectedNote() || (notetaker && !isCalendar());
@@ -189,7 +210,6 @@ function updateView() {
   if (fixedNotetaker && location.hash === "#meetings") history.replaceState(null, "", libraryURL("meetings"));
   showProduct();
   openManagement.clear();
-  const recentView = isRecent();
   const meetingsView = isMeetings();
   const calendarView = isCalendar();
   if (notetaker ? publicSignup : meetingsView || calendarView) {
@@ -198,9 +218,9 @@ function updateView() {
     return;
   }
   const folder = folders.find((f) => f.id === selectedFolder());
-  const title = calendarView ? "Meeting calendar" : isTasks() ? "Tasks" : isConnect() ? "Connect an AI assistant" : meetingsView ? "Meetings" : recentView ? "Recently viewed videos" : isArchived() ? "Archive" : isPinned() ? "Pinned recordings" : selectedFolder() ? folder?.name || "Folder" : "Screen recordings";
+  const title = calendarView ? "Meeting calendar" : isTasks() ? "Tasks" : isConnect() ? "Connect an AI assistant" : meetingsView ? "Meetings" : isArchived() ? "Archive" : isPinned() ? "Pinned recordings" : selectedFolder() ? folder?.name || "Folder" : "Screen recordings";
   el("view-title").textContent = title;
-  el("view-description").hidden = !recentView && !isArchived();
+  el("view-description").hidden = !isArchived();
   el("view-description").textContent = isArchived() ? "Archived recordings are hidden from your other library views. Existing share links still work." : "Videos opened from this library on this browser.";
   el("meeting-description").hidden = !meetingsView;
   el("recordings").setAttribute("aria-label", meetingsView ? "Meetings" : "Screen recordings");
@@ -220,7 +240,7 @@ function updateView() {
   if (wasNotetaker && !notetaker && validUser(currentUser)) { refresh(); loadMeetings(); }
   el("search").placeholder = meetingsView ? "Search meetings" : "Search recordings";
   document.title = `${title} · ${productName()}`;
-  for (const [id, selected] of [["nav-library", !recentView && !meetingsView && !calendarView && !isPinned() && !isArchived() && !selectedFolder()], ["nav-recent", recentView], ["nav-meetings", meetingsView && !isTasks() && !isConnect()], ["nav-tasks", isTasks()], ["nav-connect", isConnect()], ["nav-calendar", calendarView], ["nav-pinned", isPinned()], ["nav-archive", isArchived()]]) {
+  for (const [id, selected] of [["nav-library", !meetingsView && !calendarView && !isPinned() && !isArchived() && !selectedFolder()], ["nav-meetings", meetingsView && !isTasks() && !isConnect()], ["nav-tasks", isTasks()], ["nav-connect", isConnect()], ["nav-calendar", calendarView], ["nav-pinned", isPinned()], ["nav-archive", isArchived()]]) {
     // Use a fragment when returning from another tab so the browser keeps the active session.
     el(id).href = fixedNotetaker && id === "nav-meetings" ? new URL("#meetings", location.href).href : libraryURL(id.slice(4));
     el(id).classList.toggle("active", selected);
@@ -229,8 +249,7 @@ function updateView() {
   el("video-tab").textContent = title;
   const tabURL = new URL(location.href);
   el("video-tab").href = tabURL.href;
-  el("recent-sort").hidden = !recentView;
-  el("sort").value = recentView ? "recent" : "newest";
+  el("sort").value = "newest";
   ++noteLoadNumber; note = null; noteLoading = false; noteError = "";
   renderFolders();
   render();
@@ -269,12 +288,12 @@ const dialog = el("player-dialog");
 let activeRecording = null, activeTrigger = null, playerOrigin = null;
 function closePlayer() { if (dialog.open) dialog.close(); }
 function playRecording(r, trigger) {
-  rememberRecording(r.id);
   activeRecording = r.id; activeTrigger = trigger;
   el("player-title").textContent = r.title;
   el("player-open").href = shareURL(r.id);
   const playerBase = organization.protectedShareUnlock === true ? organization.viewerBase : organization.webBase;
-  const url = new URL(`/v/${r.id}`, EMU ? location.origin : playerBase);
+  const url = hostPage("reel-share-base") && !EMU ? new URL(shareURL(r.id))
+    : new URL(`/v/${r.id}`, EMU ? location.origin : playerBase);
   url.searchParams.set("embed", "1"); url.searchParams.set("autoplay", "1");
   if (EMU) url.searchParams.set("emulator", "1");
   playerOrigin = url.origin;
@@ -288,7 +307,6 @@ el("close-player").addEventListener("click", closePlayer);
 dialog.addEventListener("close", () => {
   // Removing the browsing context stops playback and releases media/network resources.
   el("inline-player").replaceChildren();
-  if (isRecent() && validUser(currentUser)) render();
   const trigger = activeTrigger?.isConnected ? activeTrigger
     : Array.from(document.querySelectorAll(".recording")).find((card) => card.dataset.recordingId === activeRecording)?.querySelector(".thumbnail-button");
   (trigger || el("search")).focus();
@@ -327,20 +345,25 @@ function render() {
   document.documentElement.removeAttribute("data-note");
   list.replaceChildren();
   const term = el("search").value.trim().toLocaleLowerCase();
-  const visits = new Map(recent.map((v) => [v.id, v.openedAt]));
   const folderID = selectedFolder();
   if (folderID) {
     const title = folders.find((f) => f.id === folderID)?.name || "Folder";
     el("view-title").textContent = title; el("video-tab").textContent = title; document.title = `${title} · ${productName()}`;
   }
   const screenEntries = recordingPreferencesReady ? entries.map((r) => ({ ...r, title: displayedSharedTitle(preferenceFor(r.id).titleOverride, r.title) })).filter((r) => !meetingShareIDs.has(r.id) && preferenceFor(r.id).archived === isArchived()) : [];
-  const available = screenEntries.filter((r) => (!isRecent() || visits.has(r.id)) && (!isPinned() || preferenceFor(r.id).pinned) && (!folderID || preferenceFor(r.id).folderId === folderID));
+  const home = !notetaker && !folderID && !isArchived() && !isPinned() && !term && el("sort").value === "newest";
+  const previewing = home && (loading || !recordingPreferencesReady) && !loadError && !organizationError && preview.length > 0;
+  el("loading-grid").hidden = !loading || previewing;
+  if (home && !loading && recordingPreferencesReady && !loadError && !organizationError && validUser(currentUser)) {
+    preview = [];
+    savePreview(currentUser.uid, screenEntries);
+  }
+  const available = previewing ? preview.filter(r => !meetingShareIDs.has(r.id)) : screenEntries.filter((r) => (!isPinned() || preferenceFor(r.id).pinned) && (!folderID || preferenceFor(r.id).folderId === folderID));
   const filtered = available.filter((r) => r.title.toLocaleLowerCase().includes(term));
   const sort = el("sort").value;
   const ordered = [...filtered].sort((a, b) => {
     let order = 0;
-    if (sort === "recent") order = (visits.get(b.id) || 0) - (visits.get(a.id) || 0);
-    else if (sort === "title") order = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
+    if (sort === "title") order = a.title.localeCompare(b.title, undefined, { sensitivity: "base" });
     else order = sort === "oldest" ? createdMillis(a) - createdMillis(b) : createdMillis(b) - createdMillis(a);
     return order || String(a.id).localeCompare(String(b.id));
   });
@@ -356,7 +379,7 @@ function render() {
     const placeholderText = document.createElement("span"); placeholderText.textContent = "Preview unavailable";
     placeholder.append(placeholderIcon, placeholderText);
     const image = document.createElement("img"); image.className = "thumbnail-image";
-    image.alt = ""; image.loading = "lazy"; image.decoding = "async";
+    image.alt = ""; image.loading = list.childElementCount < 4 ? "eager" : "lazy"; image.decoding = "async";
     // Only the public thumbnail location is used. Protected files stay behind their
     // password-derived path; a missing/expired public preview simply falls back.
     image.addEventListener("load", () => { thumbnail.classList.add("has-preview"); });
@@ -387,11 +410,9 @@ function render() {
     info.append(ownerRow, h, details);
     const preference = preferenceFor(r.id);
     if (preference.pinned) { const badge = document.createElement("p"); badge.className = "pinned-label"; badge.textContent = "Pinned"; info.append(badge); }
+    if (previewing) { row.append(thumbnail, info); list.append(row); continue; }
     const actions = document.createElement("div"); actions.className = "recording-actions";
     const open = document.createElement("a"); open.href = shareURL(r.id); open.className = "button secondary"; open.textContent = "Open full page";
-    const opened = () => { rememberRecording(r.id); if (isRecent()) setTimeout(render, 0); };
-    open.addEventListener("click", opened);
-    open.addEventListener("auxclick", (event) => { if (event.button === 1) opened(); });
     const copy = document.createElement("button"); copy.textContent = "Copy link"; copy.type = "button";
     copy.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(shareURL(r.id)); copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy link"; }, 1800); }
@@ -440,7 +461,7 @@ function render() {
   }
   if (loadError) message(loadError, true);
   else if (validUser(currentUser) && !recordingPreferencesReady) message(organizationError ? "Library organization is unavailable. Click Refresh to try again." : "Loading library organization…", !!organizationError);
-  else if (validUser(currentUser) && !loading) message(!entries.length ? "No uploaded recordings yet. Choose New video to start recording." : !available.length && isRecent() ? "Videos you open from this library appear here, most recent first. Recent is saved in this browser for your account." : !available.length && isArchived() ? "No archived recordings. Archiving organizes your library and does not revoke share links." : !available.length && isPinned() ? "Pin a recording to find it here." : !available.length && folderID ? "No recordings in this folder. Move a recording here from its folder menu." : !filtered.length ? "No recordings match your search." : "");
+  else if (validUser(currentUser) && !loading) message(!entries.length ? "No uploaded recordings yet. Choose New video to start recording." : !available.length && isArchived() ? "No archived recordings. Archiving organizes your library and does not revoke share links." : !available.length && isPinned() ? "Pin a recording to find it here." : !available.length && folderID ? "No recordings in this folder. Move a recording here from its folder menu." : !filtered.length ? "No recordings match your search." : "");
 }
 // ---- Notetaker AI: coming up, past meetings by day, and the note reader ----
 const node = (tag, className, text) => { const n = document.createElement(tag); if (className) n.className = className; if (text !== undefined) n.textContent = text; return n; };
@@ -516,10 +537,10 @@ async function joinMeeting(event, button) {
 }
 function upcomingStatus(event, now) {
   if (event.status !== "scheduled" || event.continuation_status) return meetingStatus(event, now);
-  if (event.capture_provider === "desktop") return "Check desktop auto-join";
+  if (event.capture_provider === "desktop") return "Manual recording";
   if (event.capture_provider === "cloud") {
-    if (event.consent_mode === "ask") return "Approval needed to join";
-    if (event.consent_mode === "approved") return "Automatic entry scheduled";
+    if (event.consent_mode === "ask") return "Approve bot to record";
+    if (event.consent_mode === "approved") return "Bot will join · audio only";
   }
   return "On your calendar";
 }
@@ -552,9 +573,36 @@ function eventRow(event, now, conflicts = new Set()) {
     side.append(action);
   }
   if (/^[0-9a-f]{64}$/.test(String(event.id)) && end > now && minutes <= 15 && !["cancelled", "declined", "failed", "completed"].includes(event.status)) {
-    const join = node("button", "nt-join", "Join"); join.type = "button"; join.title = "Open the meeting in a new tab";
+    const join = node("button", "nt-join", "Join meeting"); join.type = "button"; join.title = "Open the meeting in a new tab";
     join.addEventListener("click", () => joinMeeting(event, join)); side.append(join);
   }
+  if (event.capture_provider === "cloud" && !event.manual_desktop && event.status === "scheduled"
+      && event.consent_mode === "approved" && /^[a-f0-9]{64}$/.test(event.id)) {
+    const options = node("details", "nt-options");
+    options.append(node("summary", "", "Options"));
+    const manual = node("button", "secondary", "Turn off bot for this meeting");
+    manual.type = "button";
+    manual.addEventListener("click", async () => {
+      const user = currentUser;
+      manual.disabled = true;
+      try {
+        const token = await user.getIdToken();
+        if (currentUser !== user) return;
+        const response = await fetch(organization.meetingServiceURL + "/calendar/meetings/" + event.id + "/manual-desktop", {
+          method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+          body: JSON.stringify({ recording_enabled_by_user: true })
+        });
+        if (!response.ok) throw new Error();
+        if (user === currentUser) await loadUpcoming();
+      } catch { manual.disabled = false; manual.textContent = "Couldn’t switch. Refresh to check bot status."; }
+    });
+    options.append(manual); side.append(options);
+  }
+  if (event.manual_desktop && event.status === "awaiting_consent") {
+    const link = node("a", "nt-link", "Record without bot");
+    link.href = meetingCaptureURL(); side.append(link);
+  }
+  if (event.audio_warning || event.status === "failed") main.setAttribute("role", "alert");
   row.append(main, peopleChips(event.attendees), side);
   return row;
 }
@@ -600,7 +648,7 @@ function renderMeetings() {
     const shown = showAllUpcoming || term ? upcoming : upcoming.slice(0, 3);
     if (shown.some(event => event.status === "scheduled" && event.capture_provider === "desktop" && !event.continuation_status)) {
       const help = isWindows ? "In Notetaker AI Companion settings, check “Automatically join and record eligible meetings”. Keep the app open and this PC awake."
-        : isMac && navigator.maxTouchPoints <= 1 ? "Check automatic joining in Notetaker AI on your Mac. Keep the app open and your Mac awake."
+        : isMac && navigator.maxTouchPoints <= 1 ? "To record without a bot, start recording manually on your Mac."
         : "Check automatic joining in the Notetaker desktop app on the computer that will record.";
       section.append(node("p", "nt-meta", help));
     }
@@ -687,14 +735,14 @@ function renderMeetings() {
     if (label !== pastDay) { pastDay = label; past.append(node("h3", "nt-day", label)); }
     const fromMac = m.recording_source === "mac", fromBrowser = m.recording_source === "browser";
     const href = m.participantNote ? libraryURL(`meetings/${m.id}`)
-      : fromMac && isMac ? "reel-notetaker://home"
+      : fromMac ? libraryURL(`meetings/${m.id.toLowerCase()}`)
       : fromBrowser ? meetingCaptureURL("#local-recordings") : null;
     const row = node(href ? "a" : "div", "nt-row nt-past");
     if (href) row.href = href;
     row.append(node("span", "nt-time", Number.isNaN(started.getTime()) ? "" : timeOf(started)));
     const main = node("span", "nt-main"); main.append(node("strong", "", m.title));
     const hit = term && transcriptHits.get(m.id);
-    const localPreview = fromMac ? "Recorded on a Mac. Open Notetaker AI on that Mac to view it."
+    const localPreview = fromMac ? (m.interrupted ? "Recording stopped early. Open to review what was saved." : "View meeting details")
       : fromBrowser ? "Open the browser that captured this meeting to view the recording."
       : "Open Notetaker AI on the device that captured this meeting.";
     const preview = hit ? `Transcript: ${hit}` : m.participantNote ? summaryPreview(m.summary) : localPreview;
@@ -704,7 +752,7 @@ function renderMeetings() {
     if (m.shared_with_me) main.querySelector("strong").append(node("span", "nt-soon nt-maybe", "Shared with you"));
     if (m.tasks_done) main.querySelector("strong").append(node("span", "nt-soon nt-done", `${m.tasks_done} done`));
     row.append(main, peopleChips(m.attendees), node("span", "nt-length", lengthLabel(m.duration_seconds)));
-    if (!ready && !m.participantNote) row.append(node("span", "nt-chip nt-chip-off", fromMac ? "On a Mac" : fromBrowser ? "In browser" : "Saved locally"));
+    if (!ready && !m.participantNote) row.append(node("span", "nt-chip nt-chip-off", fromMac ? (m.interrupted ? "Partial recording" : "Mac recording") : fromBrowser ? "In browser" : "Saved locally"));
     past.append(row);
   }
   if (!filtered.length && !busy) past.append(node("p", "nt-empty", term || pastPerson || pastRange !== "any" ? "No meetings match. Try a different search or filter." : "No meeting notes yet. Record a meeting or sync a recording from your phone."));
@@ -1130,6 +1178,25 @@ function renderNote() {
   const started = new Date(note.started_at);
   const meta = Number.isNaN(started.getTime()) ? "Date unavailable" : `${dayLabel(started)}, ${started.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })} · ${timeOf(started)} · ${lengthLabel(note.duration_seconds)}`;
   const head = node("header", "nt-note-head"); head.append(node("h2", "", note.title), node("p", "nt-meta", meta));
+  if (note.private_copy) {
+    article.append(back, head);
+    if (note.interrupted) article.append(node("p", "nt-warning", "Partial recording · Audio stopped early. These notes cover only the saved portion."));
+    if (note.audio_bytes === undefined) {
+      article.append(node("p", "nt-meta", "Only meeting details have synced. Enable “Sync Mac meetings to my account” in Notetaker AI settings on the recording Mac, then refresh here."));
+    } else {
+      article.append(node("p", "nt-meta", "Private to you · Recorded on Mac"));
+      if (note.audio_bytes > 0 && note.uploaded === note.audio_bytes) article.append(audioControl(note));
+      else article.append(node("p", "nt-meta", note.audio_bytes ? "Audio is syncing. Refresh to check progress." : "No audio available."));
+      for (const [title, text] of [["Summary", note.summary], ["Transcript", note.transcript]]) {
+        article.append(node("h3", "", title), node("div", "nt-private-text", text || "Nothing available yet."));
+      }
+    }
+    list.append(article); return;
+  }
+  const localAudioID = note.local_recording_ids?.find(id => /^[0-9a-f-]{36}$/i.test(id));
+  if (localAudioID) head.append(audioControl({ id: localAudioID.toLowerCase() }));
+  const recorded = upcomingEvents.find(e => e.audio_available && e.note_id === note.id);
+  if (recorded) head.append(audioControl({ event: recorded.id }));
   const unique = (value) => [...new Set((Array.isArray(value) ? value : []).filter((item) => typeof item === "string" && item))];
   const people = unique(note.attendees), recipients = unique(note.recipients), invited = unique(ws?.shared_with);
   if (people.length) {
@@ -1379,7 +1446,58 @@ if (!publicSignup && notetaker) {
     }
   });
 }
+let audioURL;
+function releaseAudio() {
+  if (audioURL) URL.revokeObjectURL(audioURL);
+  audioURL = null;
+}
+function audioControl(source) {
+  const button = node("button", "nt-join", "Load audio");
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    const user = currentUser;
+    button.disabled = true;
+    const check = () => currentUser === user && button.isConnected;
+    const get = async path => {
+      const token = await user.getIdToken();
+      if (!check()) throw new Error();
+      const response = await fetch(path, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+      if (!response.ok) throw new Error();
+      return response;
+    };
+    try {
+      const player = node("audio", "nt-player");
+      player.controls = true; player.preload = "metadata";
+      player.setAttribute("aria-label", "Meeting audio");
+      if (source.event) {
+        const response = await get(organization.meetingServiceURL + "/calendar/meetings/" + encodeURIComponent(source.event) + "/artifacts/audio");
+        const url = new URL((await response.json()).url);
+        if (!check() || url.protocol !== "https:" || url.hostname !== "storage.googleapis.com") throw new Error();
+        player.src = url.href;
+      } else {
+        const path = MEETINGS_API + "/" + source.id + "/private";
+        const data = source.audio_bytes ? source : (await (await get(path)).json()).meeting;
+        if (!data.audio_bytes || data.uploaded !== data.audio_bytes) throw new Error();
+        const parts = [];
+        for (let offset = 0; offset < data.audio_bytes; offset += 4194304) {
+          button.textContent = "Loading audio · " + Math.floor(100 * offset / data.audio_bytes) + "%";
+          parts.push(await (await get(path + "/" + parts.length + "?version=" + data.audio_version)).blob());
+        }
+        if (!check()) return;
+        releaseAudio();
+        audioURL = URL.createObjectURL(new Blob(parts, { type: "audio/mp4" }));
+        player.src = audioURL;
+      }
+      player.addEventListener("error", () => {
+        button.disabled = false; button.textContent = "Audio unavailable · Retry"; player.replaceWith(button);
+      });
+      button.replaceWith(player);
+    } catch { button.disabled = false; button.textContent = "Audio unavailable · Retry"; }
+  });
+  return button;
+}
 async function loadNote() {
+  releaseAudio();
   const id = selectedNote(); if (publicSignup || !id || !validUser(currentUser)) return;
   const user = currentUser, uid = user.uid, number = ++noteLoadNumber;
   note = null; noteError = ""; noteLoading = true; noteTab = "Summary"; noteSearch = ""; editingSummary = false; sharingOpen = false; invitationNote = ""; rewriteBusy = false;
@@ -1388,12 +1506,17 @@ async function loadNote() {
   const current = () => number === noteLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid && selectedNote() === id;
   try {
     const token = await user.getIdToken(); if (!current()) return;
-    const response = await fetch(`${DELIVERY_API}/${id}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+    const privateCopy = !id.startsWith("reel_");
+    const response = await fetch(privateCopy ? `${MEETINGS_API}/${id}/private` : `${DELIVERY_API}/${id}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
     if (response.status === 404 || response.status === 403) { if (current()) { noteLoading = false; noteError = "Meeting notes not found or you don't have access."; render(); } return; }
     if (!response.ok) throw new Error();
     const data = await response.json(); if (!current()) return;
     if (!data.meeting || data.meeting.id !== id || typeof data.meeting.title !== "string") throw new Error();
     note = data.meeting; noteLoading = false; render();
+    if (!privateCopy && !upcomingLoaded) {
+      await loadUpcoming();
+      if (current() && upcomingEvents.some(e => e.audio_available && e.note_id === id)) render();
+    }
   } catch { if (current()) { noteLoading = false; noteError = "Couldn't load meeting notes. Check your connection and click Refresh."; render(); } }
 }
 async function loadParticipantMeetings({ background = false } = {}) {
@@ -1481,6 +1604,7 @@ async function refresh() {
   function organizationLoaded() { recordingPreferencesReady = preferencesLoaded; organizationReady = preferencesLoaded && foldersLoaded && !organizationReadFailed; renderFolders(); render(); }
   function organizationFailed() {
     if (!current()) return;
+    preview = []; clearPreview(uid);
     organizationReadFailed = true; organizationReady = false; organizationError = "Couldn't load library organization. Check your connection and click Refresh.";
     renderFolders(); render();
   }
@@ -1501,6 +1625,7 @@ async function refresh() {
     if (!current()) return;
     el("refresh").disabled = false;
     setLoading(false);
+    preview = []; clearPreview(uid);
     loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + error.message;
     render();
     return;
@@ -1517,8 +1642,9 @@ async function refresh() {
     el("refresh").disabled = false;
     setLoading(false);
     el("result-count").textContent = entries.length ? `${entries.length} videos` : "Unavailable";
+    preview = []; clearPreview(uid);
     loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + e.message;
-    message(loadError, true);
+    render();
   }));
   listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryPreferences"), (snapshot) => {
     if (!current()) return;
@@ -1531,7 +1657,7 @@ async function refresh() {
     foldersLoaded = true; organizationLoaded();
   }, organizationFailed));
 }
-window.addEventListener("hashchange", updateView);
+window.addEventListener("hashchange", () => { releaseAudio(); updateView(); });
 updateView();
 el("search").addEventListener("input", render);
 el("sort").addEventListener("change", render);
@@ -1594,7 +1720,9 @@ try {
     stopListening();
     closePlayer();
     if (!publicSignup && notetaker && currentUser?.uid !== user?.uid) relayMeetingSchedule(null, "ask", []);
-    currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; recent = validUser(user) ? readRecent(user.uid) : []; el("recordings").replaceChildren();
+    if (currentUser && currentUser.uid !== user?.uid) clearPreview(currentUser.uid);
+    releaseAudio();
+    currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; preview = validUser(user) && !notetaker ? readPreview(user.uid) : []; el("recordings").replaceChildren();
     preferences = new Map(); folders = []; recordingPreferencesReady = false; organizationReady = false; organizationError = ""; organizationMessage = ""; pendingOrganization.clear(); creatingFolder = false;
     noteFolders = []; sharedFolders = []; savedPrompts = { mine: [], team: [] }; pastFolder = "";
     el("folder-form").hidden = true; el("folder-name").value = ""; el("folder-form").querySelector('button[type="submit"]').disabled = false; renderFolders(); organizationStatus();

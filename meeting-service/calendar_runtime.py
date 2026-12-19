@@ -103,6 +103,18 @@ def desktop_claims_enabled(email):
             and not os.getenv("MEETING_CLOUD_PROVIDERS", "").strip())
 
 
+def delivery_note_id(event, record):
+    """Match canonical_delivery.app.deliver using the original series occurrence."""
+    if event.get("ical_uid") and event.get("desktop_occurrence_start"):
+        original = datetime.fromisoformat(event["desktop_occurrence_start"]).astimezone(UTC)
+        identity = ["calendar", event["ical_uid"], original.isoformat().replace("+00:00", "Z")]
+    elif event.get("calendar_id") == "browser" and record.get("owner_email") and record.get("meeting_id"):
+        identity = ["manual", record["owner_email"], record["meeting_id"]]
+    else:
+        return None
+    return "reel_" + digest(json.dumps(identity, separators=(",", ":"), ensure_ascii=False))
+
+
 def shared_cloud_capture_key(event):
     if not all(event.get(key) for key in ("ical_uid", "organizer_email", "participant_roster", "join_url")):
         return ""
@@ -392,7 +404,10 @@ def reconcile_gce_team_queue(store):
 
 
 def desktop_local_first_enabled(owner):
-    return (organization_desktop(owner) and bool(effective_cloud_providers(owner))
+    # A ready Mac is not a request to replace the bot. Allow older self-hosted
+    # installations to restore their prior policy only by explicit configuration.
+    return (os.getenv("REEL_LEGACY_DESKTOP_FIRST") == "1"
+            and organization_desktop(owner) and bool(effective_cloud_providers(owner))
             and bool(os.getenv("BOT_JOB_NAME") and os.getenv("BOT_BUCKET") and os.getenv("CALENDAR_TASK_QUEUE")))
 
 
@@ -425,8 +440,7 @@ def mark_desktop_ready(store, owner, event, now, *, defer_until=None):
 
 
 def desktop_preference(store, owner, event, now):
-    if not desktop_local_first_enabled(owner):
-        return None, None
+    # Honor reservations already made before a policy change.
     lease, _ = store.load(desktop_entry_key(owner, event), timeout=2)
     if lease and not lease.get("execution_id"):
         if lease.get("status") in {"begun", "denied"}:
@@ -436,6 +450,8 @@ def desktop_preference(store, owner, event, now):
             # the previous lease is still valid.
             expiry = datetime.fromtimestamp(int(lease["expires_at"]) + 1, UTC)
             return "reserved", expiry
+    if not desktop_local_first_enabled(owner):
+        return None, None
     start = datetime.fromisoformat(event["start"].replace("Z", "+00:00"))
     fallback_at = start + timedelta(seconds=LOCAL_FIRST_GRACE_SECONDS)
     if now < fallback_at and mark_desktop_ready(store, owner, event, now, defer_until=fallback_at.timestamp()) is not False:
@@ -976,7 +992,7 @@ def org_auto_enroll_domain():
 
 
 def enroll_organization(store, calendar_factory=None, now=None, budget_seconds=20):
-    """Switch the bot on for every colleague who hasn't set it up and hasn't switched it off.
+    """Connect calendars for colleagues without settings, with per-meeting approval.
 
     Colleagues come from the company directory (when that permission is granted),
     MEETING_ORG_ENROLL_EMAILS, and company addresses invited to meetings already
@@ -1036,7 +1052,7 @@ def enroll_organization(store, calendar_factory=None, now=None, budget_seconds=2
             if state.get("config"):
                 continue
             uid = (state.get("identity") or {}).get("owner_uid") or org_placeholder_uid(email)
-            state["config"] = {"enabled": True, "calendar_ids": ["primary"], "owner_uid": uid, "consent_mode": "approved",
+            state["config"] = {"enabled": True, "calendar_ids": ["primary"], "owner_uid": uid, "consent_mode": "ask",
                                "consent_basis": "organization", "scope_revision": uuid.uuid4().hex,
                                "enrolled_at": now.isoformat()}
             state["identity"] = {"owner_email": email, "owner_uid": uid}
@@ -1160,11 +1176,14 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         result = []
         for event in visible:
             public = CalendarMeetings._public(event, claims["email"].lower())
+            record = None
             if event.get("launch_uncertain"):
                 public["detail"] = "Entry request outcome is unconfirmed; a duplicate request is blocked."
             if event.get("execution_id"):
                 record, _ = load("executions/" + event["execution_id"])
-                if record and same_account(record.get("owner_id"), claims):
+                if record and not same_account(record.get("owner_id"), claims):
+                    record = None
+                if record:
                     if record.get("gce_team") is True and record.get("status") == "requesting_entry":
                         public["detail"] = CLOUD_QUEUE_PENDING_DETAIL
                     if record.get("stop_reason"):
@@ -1173,6 +1192,11 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     public["notion_url"] = "" if public_account_access() else record.get("notion_url", "")
                     if record.get("attendee_copy"):
                         public["attendee_copy"] = record["attendee_copy"]
+                    public["audio_available"] = bool(record.get("artifacts", {}).get("system-audio.wav")
+                                                     and record.get("audio_generation"))
+                    note_id = delivery_note_id(event, record)
+                    if note_id and not public_account_access():
+                        public["note_id"] = note_id
                     public["video_available"] = bool(record.get("artifacts", {}).get("recording.mp4"))
                     public["transcript_available"] = bool(record.get("artifacts", {}).get("transcript.txt"))
                     if public_account_access():
@@ -1231,6 +1255,13 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                         "delivered": f"Meeting notes for this invitation are available in {notes_location()}.",
                     }.get((record or {}).get("processing_status"),
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
+            if record and record.get("status") == "recording" and record.get("audio_warning") == "prolonged_silence":
+                public["audio_warning"] = "prolonged_silence"
+                public["detail"] = "No sound detected for at least 90 seconds. Check the meeting audio."
+            elif record and record.get("processing_status") == "no_speech":
+                public["detail"] = "No meeting speech was captured for this invitation."
+            elif public.get("stop_reason") in {"source_lost", "capture_failed", "permission_revoked"}:
+                public["detail"] = "Recording interrupted. Only part of the meeting may have been saved."
             result.append(public)
         return result, next_history_before
 
@@ -1393,8 +1424,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         return jsonify(url=url)
 
     def desktop_takeover_allowed(config, event, *, local_first=False):
-        mode = "approved" if local_first else "ask"
-        return (config.get("consent_mode", "ask") == mode and not event.get("attempted")
+        automatic = config.get("consent_mode") == "approved" and not event.get("manual_desktop")
+        return (automatic == local_first and not event.get("attempted")
                 and not event.get("execution_id") and not event.get("calendar_excluded")
                 and event.get("status") in {"scheduled", "awaiting_consent"})
 
@@ -1446,7 +1477,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         owner = claims["email"].lower()
         selected = config.get("calendar_ids", []) if (config.get("enabled") and
             service().grant_active(owner, config)) else []
-        local_first_approved = bool(selected and config.get("consent_mode") == "approved"
+        bot_first = request.args.get("bot_first") == "1"
+        local_first_approved = bool(not bot_first and selected and config.get("consent_mode") == "approved"
                                     and desktop_local_first_enabled(owner))
         local_entry = request.args.get("local_entry") == "1"
         local_first = local_entry and request.args.get("local_first") == "1" and local_first_approved
@@ -1455,7 +1487,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         visible = [event for event in (state or {}).get("events", {}).values()
                    if event.get("status") != "cancelled" and event.get("join_url")]
         active_keys = {event["id"]: desktop_entry_key(owner, event) for event in visible
-                       if local_first and cloud_capture_enabled(owner, event["join_url"])
+                       if (local_first or event.get("manual_desktop")) and cloud_capture_enabled(owner, event["join_url"])
                        and datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now + timedelta(seconds=DISPATCH_LEAD_SECONDS + 30)
                        and _parse_join_end(event) + timedelta(minutes=5) > now}
         active_claims = prefetch(active_keys.values())
@@ -1495,7 +1527,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             item["cloud_owns_entry"] = owns_cloud
             # Older clients still treat configured providers as cloud-owned.
             if local_entry and item["capture_provider"] == "cloud" and not owns_cloud and not blocked:
-                if desktop_takeover_allowed(config, event):
+                if (not bot_first or event.get("manual_desktop")) and desktop_takeover_allowed(config, event):
                     item.update(capture_provider="desktop", desktop_entry_required=True)
                 elif local_first and desktop_takeover_allowed(config, event, local_first=True):
                     item.update(capture_provider="desktop", desktop_entry_required=True, desktop_local_first=True)
@@ -1510,6 +1542,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         result = {"calendar_ids": selected, "events": events, "cloud_events": cloud_events,
                   "cloud_providers": capabilities(claims)["cloud_providers"], "local_first_approved": local_first_approved,
                   "scope_revision": config.get("scope_revision", "legacy") if selected else None}
+        if bot_first:
+            result["consent_mode"] = config.get("consent_mode", "ask")
         if organization_desktop(claims["email"]):
             result["desktop_claims"] = desktop_claims_enabled(claims["email"])
         return jsonify(result)
@@ -1821,6 +1855,34 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             return "", 204
         claims = calendar_claims()
         data = payload()
+        if action == "manual-desktop":
+            if set(data) != {"recording_enabled_by_user"} or data["recording_enabled_by_user"] is not True:
+                raise CalendarMeetingError("Confirm manual recording for this meeting")
+            owner = claims["email"].lower()
+            core = service()
+            def switch(state):
+                core._verify_binding(state, claims)
+                config = state.get("config") or {}
+                event = state.get("events", {}).get(event_id) or {}
+                if (not config.get("enabled") or event.get("calendar_id") not in config.get("calendar_ids", [])
+                        or not core.grant_active(owner, config) or event.get("attempted") or event.get("execution_id")
+                        or event.get("status") not in {"scheduled", "awaiting_consent"}
+                        or not cloud_capture_enabled(owner, event.get("join_url"))
+                        or _parse_join_end(event) <= datetime.now(UTC)):
+                    raise DesktopClaimConflict("This meeting is no longer available for manual recording")
+                # The dispatcher reserves only scheduled occurrences, in the same CAS store.
+                # No automatic recording permission is granted by changing the route.
+                occurrence = owner_occurrence(owner, event)
+                copies = [item for item in state["events"].values()
+                          if item.get("join_url") and item.get("calendar_id") in config["calendar_ids"]
+                          and owner_occurrence(owner, item) == occurrence]
+                if any(item.get("attempted") or item.get("execution_id") or item.get("status")
+                       not in {"scheduled", "awaiting_consent"} for item in copies):
+                    raise DesktopClaimConflict("Another calendar already started this meeting")
+                for item in copies:
+                    item.update(status="awaiting_consent", manual_desktop=True)
+                return True, {"id": event_id, "status": "awaiting_consent", "manual_desktop": True}
+            return jsonify(core._mutate(owner, switch))
         if action == "recover":
             original = event_execution(claims, event_id)
             execution = original["execution_id"]
@@ -1883,8 +1945,9 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             return "", 204
         claims = calendar_claims()
         record = event_execution(claims, event_id)
-        name = {"video": "recording.mp4", "transcript": "transcript.txt", "summary": "summary.json"}.get(kind)
+        name = {"audio": "system-audio.wav", "video": "recording.mp4", "transcript": "transcript.txt", "summary": "summary.json"}.get(kind)
         if (not name or not record.get("artifacts", {}).get(name)
+                or (kind == "audio" and (not record.get("audio_generation") or record.get("event_id") != event_id))
                 or (kind == "summary" and not public_account_access() and record.get("recover_partial") is not True)):
             return jsonify(error="Artifact is not available"), 404
         import google.auth
@@ -1895,10 +1958,11 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         blob = storage.Client().bucket(record["output_bucket"]).blob(record["output_prefix"] + name)
         blob.reload()
         filename = "reel-partial-meeting" if record.get("status") == "failed" else "reel-meeting"
-        extension = {"video": "mp4", "transcript": "txt", "summary": "json"}[kind]
+        extension = {"audio": "wav", "video": "mp4", "transcript": "txt", "summary": "json"}[kind]
         url = blob.generate_signed_url(version="v4", expiration=timedelta(minutes=5), method="GET",
             service_account_email=os.environ["INTERNAL_SERVICE_ACCOUNT"], access_token=credentials.token,
-            response_disposition=f'attachment; filename="{filename}.{extension}"')
+            response_disposition=f'{"inline" if kind == "audio" else "attachment"}; filename="{filename}.{extension}"',
+            **({"generation": str(record["audio_generation"]), "response_type": "audio/wav"} if kind == "audio" else {}))
         return jsonify(url=url, expires_in=300)
 
     @app.route("/calendar/browser", methods=["POST", "OPTIONS"])
@@ -2146,6 +2210,10 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                                   attendee_copy_started_at=time.time())
         record["status"] = status
         record["sequence"] = sequence
+        if status == "recording" and data.get("audio_warning") == "prolonged_silence":
+            record["audio_warning"] = "prolonged_silence"
+        else:
+            record.pop("audio_warning", None)
         if isinstance(data.get("artifacts"), dict):
             expected = "gs://" + record.get("output_bucket", "") + "/" + record.get("output_prefix", "")
             artifacts = record.setdefault("artifacts", {})

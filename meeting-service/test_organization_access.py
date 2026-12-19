@@ -183,3 +183,49 @@ def test_public_history_is_paginated_and_remains_private_after_disconnect(organi
     claims.update(email="other@gmail.com", sub="different-uid")
     assert client.get(page_url, headers=AUTH).status_code == 400
     assert client.get("/calendar/settings", headers=AUTH).json["events"] == []
+
+
+@pytest.mark.parametrize("allowlist", [None, "", "*", "pilot-uid,*"])
+def test_public_staging_fails_closed_for_missing_or_invalid_uid_allowlist(
+    organization_service, monkeypatch, allowlist,
+):
+    client, claims = organization_service
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    if allowlist is None:
+        monkeypatch.delenv("REEL_PUBLIC_STAGING_UIDS", raising=False)
+    else:
+        monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", allowlist)
+    claims.update(email="pilot@gmail.com", sub="pilot-uid", firebase={
+        "sign_in_provider": "google.com", "identities": {"google.com": ["123456"]},
+    })
+    assert client.get("/meetings", headers=AUTH).status_code == 403
+    assert client.get("/calendar/settings", headers=AUTH).status_code == 403
+
+
+def test_public_staging_admits_only_listed_verified_uids(organization_service, monkeypatch):
+    client, claims = organization_service
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", " pilot-uid , workspace-uid ")
+    monkeypatch.setenv("REEL_ALLOWED_ORIGINS", "https://public.example")
+    claims.update(email="pilot@gmail.com", sub="pilot-uid", firebase={
+        "sign_in_provider": "google.com", "identities": {"google.com": ["123456"]},
+    })
+    assert client.get("/meetings", headers=AUTH).status_code == 200
+    claims["sub"] = "workspace-uid"
+    assert client.get("/calendar/settings", headers=AUTH).status_code == 200
+    claims["sub"] = "pilot-uid-other"
+    assert client.get("/meetings", headers=AUTH).status_code == 403
+    assert client.get("/calendar/settings", headers=AUTH).status_code == 403
+    assert client.post("/calendar/oauth/start", json={}, headers={
+        **AUTH, "Origin": "https://public.example"
+    }).status_code == 403
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "invalid-mode")
+    claims["sub"] = "pilot-uid"
+    assert client.get("/meetings", headers=AUTH).status_code == 403
+    monkeypatch.delenv("REEL_PUBLIC_STAGING")
+    claims["sub"] = "public-customer"
+    assert client.get("/meetings", headers=AUTH).status_code == 200
+    claims["firebase"]["sign_in_provider"] = "password"
+    assert client.get("/meetings", headers=AUTH).status_code == 403

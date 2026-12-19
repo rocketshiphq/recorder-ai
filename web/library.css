@@ -385,3 +385,19 @@ html[data-product="notetaker"] #meeting-calendar-panel .mc-check input[type="che
 .nt-source { white-space: nowrap; }
 .nt-turn p:focus { background: var(--reel-surface-subtle); outline: 2px solid var(--reel-accent); outline-offset: 3px; }
 .nt-recap .nt-checklist input { flex-shrink: 0; }
+.nt-player { display: block; width: 100%; margin: 16px 0; }
+.nt-private-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; }
+.nt-warning { padding: 12px 16px; border-radius: 10px; background: #fff0d6; color: #703900; }
+.nt-options { position: relative; font-size: 13px; }
+.nt-options summary { cursor: pointer; }
+.nt-options button { position: absolute; right: 0; z-index: 2; width: 220px; background: var(--reel-surface, white); }
+.nt-row-actions { flex-wrap: wrap; }
+@media (max-width: 960px) {
+  .nt-row.nt-upcoming { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .nt-upcoming .nt-people { display: none; }
+  .nt-upcoming .nt-main strong, .nt-upcoming .nt-chip { white-space: normal; overflow-wrap: anywhere; }
+  .nt-upcoming .nt-meta { margin: 0; }
+  .nt-options[open] { flex-basis: 100%; }
+  .nt-options button { position: static; max-width: 100%; }
+  .nt-row-actions .nt-join, .nt-options summary { display: inline-flex; align-items: center; min-height: 40px; }
+}

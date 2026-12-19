@@ -202,7 +202,7 @@ function renderHead(meta) {
 // ---------- summary + chapters ----------
 function renderSummary(meta) {
   const card = $("summary-card"), list = $("chapters");
-  const summary = typeof meta.summary === "string" ? meta.summary.trim() : "";
+  const summary = typeof meta.summary === "string" ? meta.summary.trim().replace(/^Extractive summary \(not AI-generated\):\s*/i, "Transcript excerpt — ") : "";
   const chapters = Array.isArray(meta.chapters) ? meta.chapters.filter((c) => c && typeof c.start === "number" && typeof c.title === "string") : [];
   S.chapters = chapters;
   card.hidden = !summary && !chapters.length;

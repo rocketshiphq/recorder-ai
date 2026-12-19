@@ -7,7 +7,7 @@ enum ScheduledMeetingMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .automatic: "Automatic meeting notes"
+        case .automatic: "Record with the Notetaker bot"
         case .manual: "Let me start notes myself"
         }
     }
@@ -15,7 +15,7 @@ enum ScheduledMeetingMode: String, CaseIterable, Identifiable {
     var explanation: String {
         switch self {
         case .automatic:
-            "Notetaker tries to join in Chrome when this Mac is available. If it’s asleep or unavailable, cloud Notetaker can ask to join supported Google Calendar calls as a visible participant."
+            "The bot joins supported Google Calendar calls as a visible participant and records audio after admission, even when your Mac is asleep. Your Mac never starts recording automatically."
         case .manual:
             "You decide when to start taking notes for scheduled meetings."
         }
@@ -23,14 +23,15 @@ enum ScheduledMeetingMode: String, CaseIterable, Identifiable {
 
     static func current(settingsChecked: Bool, local: Bool, cloud: Bool) -> Self? {
         guard settingsChecked else { return nil }
-        return local || cloud ? .automatic : .manual
+        return cloud ? .automatic : .manual
     }
 }
 
 enum ScheduledDesktopCalendarRequest {
-    static func feed(base: URL, localFirst: Bool) -> URL {
+    static func feed(base: URL, localFirst: Bool, botFirst: Bool = false) -> URL {
         var query = [URLQueryItem(name: "local_entry", value: "1")]
-        if localFirst { query.append(URLQueryItem(name: "local_first", value: "1")) }
+        if botFirst { query.append(URLQueryItem(name: "bot_first", value: "1")) }
+        else if localFirst { query.append(URLQueryItem(name: "local_first", value: "1")) }
         return base.appendingPathComponent("calendar/desktop").appending(queryItems: query)
     }
 

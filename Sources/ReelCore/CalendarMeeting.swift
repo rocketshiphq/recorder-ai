@@ -462,7 +462,9 @@ public struct DesktopCalendarRouting {
             if let title = event["title"] as? String, !title.isEmpty,
                let status = event["status"] as? String {
                 cloudMeetings.append(CloudCalendarMeeting(id: id, title: title, start: start, end: end,
-                    platform: link.platform, status: status, attendeeEmails: event["attendees"] as? [String] ?? [],
+                    platform: link.platform,
+                    status: status == "scheduled" && payload["consent_mode"] as? String == "ask" ? "awaiting_consent" : status,
+                    attendeeEmails: event["attendees"] as? [String] ?? [],
                     joinURL: link.url, failureCategory: event["failure_category"] as? String,
                     failedAt: Self.date(event["failed_at"]), continuationStatus: event["continuation_status"] as? String))
             }

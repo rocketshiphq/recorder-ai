@@ -3,7 +3,6 @@ import ReelCore
 import SwiftUI
 
 struct MeetingWorkspaceView: View {
-    @State private var detectionAllowed = ActiveMeetingDetector.accessibilityAvailable
     @ObservedObject var model: AppModel
     let recordOpenCall: (CalendarMeeting?) -> Void
     let recordCloudFailure: (String) -> Void
@@ -16,6 +15,9 @@ struct MeetingWorkspaceView: View {
     @State private var showAllUpcoming = false
     @State private var showAllHistory = false
     @State private var manualConsent = false
+    @State private var confirmInPerson = false
+    @State private var switchingToMac = false
+    @State private var confirmManual: CloudCalendarMeeting?
     @State private var transcriptSelected = false
     @State private var justFinishedID: String?
     @State private var readerFocused = false
@@ -150,7 +152,6 @@ struct MeetingWorkspaceView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            detectionAllowed = ActiveMeetingDetector.accessibilityAvailable
             Task { await refreshVisibleNotes() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
@@ -278,9 +279,21 @@ struct MeetingWorkspaceView: View {
                     .disabled(model.isBusy || joining.busy)
             }
             HStack(spacing: 8) {
-                Button("Record", systemImage: "record.circle") { recordOpenCall(nil) }
-                    .buttonStyle(.borderedProminent)
-                    .help("Record an open call").accessibilityLabel("Record an open call")
+                Menu("Record without bot") {
+                    Button("Open call…") { recordOpenCall(nil) }
+                    Button("In-person conversation…") { confirmInPerson = true }
+                }
+                .confirmationDialog("Record this conversation?", isPresented: $confirmInPerson) {
+                    Button("Start microphone recording") {
+                        guard !joining.busy, !model.isBusy, RecorderController.shared.startInPersonMeeting() else {
+                            Toast.show("Couldn’t start recording. Check that no other recording is active.", isError: true)
+                            return
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Confirm everyone agrees before recording. Only this Mac’s microphone will be used.")
+                }
                 Button("Join by link…", systemImage: "link") { joining.showsMeetingLinkEntry = true }
             }
             .disabled(model.isBusy || joining.busy)
@@ -549,27 +562,7 @@ struct MeetingWorkspaceView: View {
            MeetingWorkspaceHistory.canView(recording, ownerUserID: model.account?.userID) {
             return (Self.status(recording), "This meeting is already in Recent notes on this Mac.")
         }
-        if joining.isSkipped(meeting) {
-            return ("Mac auto-join skipped", "You can still join this meeting yourself.")
-        }
-        if !joining.hasStandingConsent(for: meeting) {
-            return ("Manual start", "Use Join & Record to open the call in Chrome and start recording on this Mac.")
-        }
-        if !joining.localAutomationEnabled {
-            return ("Manual start", "Open the call yourself and choose when to start taking notes.")
-        }
-        if !detectionAllowed {
-            return ("Accessibility needed", "Allow Accessibility before Notetaker can open this call in Chrome.")
-        }
-        if !joining.canScheduleAutomaticJoin(meeting) {
-            return ("Mac auto-join unavailable", "Notetaker needs to verify that this Mac can join this calendar event.")
-        }
-        if meeting.start <= Date() {
-            if joining.busy { return ("Mac is joining a call", "Notetaker is opening a meeting in Chrome.") }
-            if model.phase != .idle { return ("Mac busy recording", "This Mac can record one call at a time.") }
-            return ("Mac auto-join enabled", "Notetaker can open this call while this Mac is available. You can also join and record manually.")
-        }
-        return ("Opens in Chrome on this Mac", "Notetaker will try to join at the start time. Keep the app open and this Mac awake. The host may need to let you in.")
+        return ("Manual start", "The bot won’t join this meeting. Recording starts only when you choose to record on this Mac.")
     }
 
     private func upcomingDetail(_ meeting: CalendarMeeting) -> some View {
@@ -583,15 +576,10 @@ struct MeetingWorkspaceView: View {
                 people(meeting.attendeeEmails, title: "CALENDAR INVITEES")
                 MeetingProcessingDisclosure(model: model, manual: meeting.calendarID == "manual")
                     .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
-                Button("Record open call", systemImage: "record.circle") { recordOpenCall(meeting) }
+                Button("Record without bot", systemImage: "record.circle") { recordOpenCall(meeting) }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.isBusy || joining.busy)
                 Divider()
-                if joining.autoJoin && joining.hasStandingConsent(for: meeting) {
-                    Toggle("Automatically join this meeting on this Mac", isOn: Binding(
-                        get: { !joining.isSkipped(meeting) },
-                        set: { joining.setSkipped(!$0, for: meeting) }))
-                }
                 Text("Join and record").font(ReelTypography.headline)
                 Text("Opens the call in Chrome and records it on this Mac. The host may need to admit you.")
                     .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
@@ -615,11 +603,40 @@ struct MeetingWorkspaceView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 upcomingHeading(meeting.title, date: meeting.start, platform: meeting.platform, id: .cloud(meeting.id))
+                Link("Join meeting", destination: meeting.joinURL)
+                    .buttonStyle(.borderedProminent)
+                if meeting.status == "awaiting_consent", let url = CloudConfig.default.notetakerCalendarURL {
+                    Link("Review bot approval in Calendar", destination: url)
+                }
+                if ["scheduled", "awaiting_consent"].contains(meeting.status) {
+                    Button("Use this Mac instead…") { confirmManual = meeting }
+                        .disabled(switchingToMac || joining.busy || model.isBusy)
+                        .confirmationDialog("Turn off the bot for this meeting?", isPresented: Binding(
+                            get: { confirmManual?.id == meeting.id },
+                            set: { if !$0 { confirmManual = nil } }
+                        ), presenting: confirmManual) { target in
+                            Button("Turn off bot for this meeting") {
+                                switchingToMac = true
+                                Task {
+                                    defer { switchingToMac = false }
+                                    do {
+                                        let id = try await joining.chooseManualDesktop(target)
+                                        selectedMeeting = .upcoming(id)
+                                    } catch {
+                                        Toast.show(error.localizedDescription, isError: true)
+                                    }
+                                }
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: { target in
+                            Text("For “\(target.title)”, you’ll need to start recording on this Mac yourself. This change applies only to this meeting.")
+                        }
+                }
                 Label(cloudStatus(meeting), systemImage: "person.wave.2").font(ReelTypography.headline)
                 Text(cloudJoiningDescription(meeting)).font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
                 TimelineView(.periodic(from: .now, by: 15)) { context in
                     if meeting.permitsLocalFallback(at: context.date), !model.isBusy, !joining.busy {
-                        Button("Take notes on this Mac", systemImage: "record.circle") { recordCloudFailure(meeting.id) }
+                        Button("Record without bot", systemImage: "record.circle") { recordCloudFailure(meeting.id) }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -645,7 +662,7 @@ struct MeetingWorkspaceView: View {
         if let message = meeting.admissionMessage { return message }
         return switch meeting.status {
         case "scheduled": meeting.start <= Date() ? "Waiting to ask to join" : "Notetaker will ask to join"
-        case "recording": "Notetaker is recording"
+        case "recording": "Notetaker is recording audio"
         case "joined": "Notetaker joined"
         case "awaiting_admission": "Waiting for the host"
         case "awaiting_consent": "Recording approval needed"
@@ -659,10 +676,10 @@ struct MeetingWorkspaceView: View {
     private func cloudJoiningDescription(_ meeting: CloudCalendarMeeting) -> String {
         switch meeting.status {
         case "scheduled": "At the scheduled time, Notetaker asks to join as a visible participant. Your Mac can be asleep. The host may need to let it in."
-        case "awaiting_consent": "Notetaker needs recording approval before it can join."
+        case "awaiting_consent": "Joining the call won’t start recording. Approve the bot in Calendar, or choose to record without it."
         case "awaiting_admission": "The host needs to let Notetaker in before it can record."
         case "dispatching", "requesting_entry": "Notetaker is asking the host to join."
-        case "joined": "Notetaker is in the call."
+        case "joined": "Notetaker is in the call. Recording hasn’t started yet."
         case "recording": "Notes will appear in Recent notes after the call."
         case "completed": "Notes will appear in Recent notes once processing finishes."
         case "failed" where ["lobby_denied", "lobby_timeout", "denied", "timeout"].contains(meeting.failureCategory ?? ""):
@@ -751,6 +768,7 @@ struct MeetingWorkspaceView: View {
         if saveError != nil { return "Couldn’t save audio" }
         if recording.captureState == .recording { return "Recording" }
         if recording.captureState == .finalizing { return "Saving" }
+        if recording.meeting?.captureStopReason?.isInterruption == true { return "Partial recording" }
         if recording.transcriptStatus == .pending { return "Preparing notes…" }
         if recording.usesOnDeviceMeetingTranscription {
             switch recording.transcriptStatus {

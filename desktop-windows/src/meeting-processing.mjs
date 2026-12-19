@@ -7,6 +7,11 @@ const ID = /^[0-9a-f]{32}$/;
 const check = (value, message) => { if (!value) throw Error(message); };
 const cancelled = () => Object.assign(Error('Meeting processing was cancelled.'), { name: 'AbortError' });
 
+function localSpeech(text) {
+  // Keep a word boundary where Whisper inserts a silence marker between words.
+  return text.replace(/(?:[ \t]*\[BLANK_AUDIO\])+[ \t]*/gi, ' ').trim();
+}
+
 function wav(bytes) {
   const header = Buffer.alloc(44);
   header.write('RIFF'); header.writeUInt32LE(36 + bytes.length, 4); header.write('WAVEfmt ', 8);
@@ -171,6 +176,13 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
       if (processing.receipt && receiptOK(processing.receipt, allowedEmailDomain, onlyRecipient)) return processing;
       const attendees = calendar ? [...new Set((meeting.attendees ?? meeting.attendeeEmails ?? []).filter(x => typeof x === 'string'))] : [];
       check(Number.isFinite(Date.parse(processing.createdAt)), 'Meeting start time is missing.');
+      if (transcriptionMode === 'local' && Array.isArray(processing.segments)) {
+        // A previous app version may have saved markers before this run resumed.
+        processing.segments = processing.segments
+          .map(segment => ({ ...segment, text: localSpeech(segment.text) }))
+          .filter(segment => segment.text);
+        processing.text = processing.segments.map(segment => segment.text).join(' ');
+      }
       if (!processing.transcriptComplete) {
         const info = store.getAudioInfo({ ownerUserID, id });
         const segments = processing.segments ?? [];
@@ -191,12 +203,12 @@ export function createMeetingProcessor({ auth, store, fetch: fetcher = globalThi
               background:manualRecording && requestedMode===undefined});
             requireCurrent(ownerUserID,id,controller);
             check(typeof result?.text==='string'&&result.engine==='Whisper large-v3-turbo q8','Local meeting transcription returned an invalid response.');
-            text=result.text.trim();
+            text=localSpeech(result.text);
             const duration=(chunk.endFrame-chunk.startFrame)/RATE;
             const segments=(Array.isArray(result.chunks)?result.chunks:[]).map(segment=>{
               const [start,end]=segment.timestamp??[];
               return {start:Number.isFinite(start)?Math.max(0,Math.min(duration,start)):0,
-                end:Number.isFinite(end)&&end>start?Math.min(duration,end):duration,text:String(segment.text??'').trim()};
+                end:Number.isFinite(end)&&end>start?Math.min(duration,end):duration,text:localSpeech(String(segment.text??''))};
             }).filter(segment=>segment.text);
             if(segments.length)processing.segments.push(...segments.map(segment=>({...segment,start:segment.start+chunk.startFrame/RATE,end:segment.end+chunk.startFrame/RATE})));
             else if(text)processing.segments.push({start:chunk.startFrame/RATE,end:chunk.endFrame/RATE,text});

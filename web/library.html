@@ -12,15 +12,17 @@
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/12.19.0/firebase-firestore.js" crossorigin>
   <!-- Fetch the public configuration module while the library module downloads.
        These URLs match library.js imports so the browser reuses each module. -->
+  <link rel="modulepreload" href="./reel/core.js?v=20261105-parity2">
+  <link rel="modulepreload" href="./reel/organization.js?v=20261121-public-signup">
   <link rel="modulepreload" href="./organization.js?v=20261202-notetaker-entry">
   <link rel="modulepreload" href="./reel/firebase.js?v=20261217-inline-startup">
-  <link rel="modulepreload" href="./meeting-calendar.js?v=20261217-inline-startup">
-  <link rel="modulepreload" href="./reel/notetaker-workspace.js?v=1">
+  <link rel="modulepreload" href="./meeting-calendar.js?v=20261218-bot-first">
+  <link rel="modulepreload" href="./reel/notetaker-workspace.js?v=2">
   <link rel="modulepreload" href="./reel/shared-title.js?v=20261105-parity2">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
-  <link rel="stylesheet" href="./library.css?v=20261217-recap">
+  <link rel="stylesheet" href="./library.css?v=20261218-bot-first">
   <link rel="stylesheet" href="./meeting-calendar.css?v=20261210-brand">
-  <script type="module" src="./library.js?v=20261217-recap"></script>
+  <script type="module" src="./library.js?v=20261218-bot-first"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -34,7 +36,6 @@
         <a class="nav-link" id="nav-tasks" href="/library#tasks" data-library="#tasks"><span class="nav-icon" aria-hidden="true">☑</span> Tasks</a>
         <a class="nav-link" id="nav-connect" href="/library#connect" data-library="#connect"><span class="nav-icon" aria-hidden="true">⌘</span> Connect AI assistant</a>
         <a class="nav-link nav-child" id="nav-calendar" href="/library#calendar" data-library="#calendar"><span class="nav-icon" aria-hidden="true">↳</span> Meeting calendar</a>
-        <a class="nav-link nav-child" id="nav-recent" href="/library#recent" data-library="#recent"><span class="nav-icon" aria-hidden="true">↳</span> Recently viewed videos</a>
         <a class="nav-link" id="nav-pinned" href="#pinned"><span class="nav-icon" aria-hidden="true">☆</span> Pinned</a>
         <a class="nav-link" id="nav-archive" href="#archive"><span class="nav-icon" aria-hidden="true">▱</span> Archive</a>
       </nav>
@@ -46,7 +47,7 @@
     <main class="main-area">
       <header class="topbar">
         <label class="search" aria-label="Search"><span aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search recordings" disabled></label>
-        <div class="account-actions recorder-downloads"><a class="button secondary" data-recorder-download href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Desktop downloads</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span class="signin-disclosure" data-public-signin hidden>Sign in with Google to use your private library for recordings you choose to upload. No Calendar connection is needed. <a href="https://www.rocketshiphq.com/reel-privacy-policy/">Privacy policy</a></span><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
+        <div class="account-actions recorder-downloads"><a class="button secondary" data-recorder-download href="https://github.com/rocketshiphq/recorder-ai/releases/latest">Recorder AI for Desktop</a><button id="sign-in" type="button" hidden>Sign in with Google</button><span class="signin-disclosure" data-public-signin hidden>Sign in with Google to use your private library for recordings you choose to upload. No Calendar connection is needed. <a href="https://www.rocketshiphq.com/reel-privacy-policy/">Privacy policy</a></span><span id="account" class="muted"></span><button id="sign-out" class="secondary" type="button" hidden>Sign out</button></div>
       </header>
       <section class="page-content">
         <div class="heading-row">
@@ -60,7 +61,7 @@
         </div>
         <div class="toolbar">
           <div class="tabs"><a id="video-tab" class="tab active" href="/library#library" data-library="#library">Screen recordings</a></div>
-          <div class="view-controls"><p id="result-count" class="result-count" aria-live="polite" aria-atomic="true">Loading…</p><label class="sort-label"><span class="visually-hidden">Sort recordings</span><select id="sort" disabled><option id="recent-sort" value="recent" hidden>Recently viewed</option><option value="newest" selected>Newest first</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option></select></label><button id="refresh" class="refresh-button secondary" type="button" aria-label="Refresh library" title="Refresh" hidden>↻</button></div>
+          <div class="view-controls"><p id="result-count" class="result-count" aria-live="polite" aria-atomic="true">Loading…</p><label class="sort-label"><span class="visually-hidden">Sort recordings</span><select id="sort" disabled><option value="newest" selected>Newest first</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option></select></label><button id="refresh" class="refresh-button secondary" type="button" aria-label="Refresh library" title="Refresh" hidden>↻</button></div>
         </div>
         <p id="status" role="status" aria-live="polite">Loading your library</p>
         <p id="organization-status" role="status" aria-live="polite" hidden></p>

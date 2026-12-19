@@ -4,13 +4,13 @@ import Combine
 import ReelCore
 
 /// These are device preferences in the Notetaker app's own defaults domain.
-/// An absent value opts into detection and the visible countdown on upgrade.
+/// Legacy countdown preferences never authorize recording an attended call.
 enum AttendedMeetingPreferences {
     static let detectionKey = "meetings.detectAttendedCalls"
     static let autoStartKey = "meetings.autoStartAttendedCalls"
 
     static func enabled(_ key: String, in defaults: UserDefaults = .standard) -> Bool {
-        (defaults.object(forKey: key) as? Bool) ?? true
+        key == detectionKey && ((defaults.object(forKey: key) as? Bool) ?? true)
     }
 }
 
@@ -99,8 +99,8 @@ final class AttendedMeetingMonitor {
 
     convenience init(model: AppModel, canOffer: @escaping () -> Bool) {
         self.init(environment: Environment(
-            preferences: { (model.detectAttendedCalls, model.autoStartAttendedCalls) },
-            enableAutoStart: { model.autoStartAttendedCalls = true },
+            preferences: { (model.detectAttendedCalls, false) },
+            enableAutoStart: {},
             accountGeneration: { model.accountGeneration },
             isIdle: { model.phase == .idle },
             canUseSession: {
@@ -122,7 +122,13 @@ final class AttendedMeetingMonitor {
                         Notifier.shared.offerLocalNotes(for: meeting, owner: owner)
                     }
                 }
-                return calls.filter { !coordinator.blocksAttendedRoom($0) }
+                // A scheduled bot may still be requesting entry. Do not offer a second recorder
+                // while it is pending, even before a worker confirms room ownership.
+                return calls.filter { call in
+                    !coordinator.blocksAttendedRoom(call) && !coordinator.visibleCloudMeetings.contains {
+                        $0.start <= Date().addingTimeInterval(300) && $0.end > Date() && call.matches($0.calendarInvitation)
+                    }
+                }
             },
             observe: { await ActiveMeetingDetector.observe($0, checkActivity: true) },
             revalidate: {
@@ -216,7 +222,7 @@ final class AttendedMeetingMonitor {
            offered.sharedInvitation == copy, prompt.isVisible { return }
         cancelOffer()
         prompt.show(title: call.title, secondsRemaining: automatic ? AttendedMeetingCountdown.duration : nil,
-                    callWindowID: call.windowID, allowsAutoStartOptIn: !autoStartEnabled, sharesRecording: copy != nil)
+                    callWindowID: call.windowID, allowsAutoStartOptIn: false, sharesRecording: copy != nil)
         offered = Offer(call: call, automatic: automatic,
                         clock: automatic && prompt.isVisible ? AttendedMeetingCountdown(now: environment.now()) : nil,
                         sharedInvitation: copy)

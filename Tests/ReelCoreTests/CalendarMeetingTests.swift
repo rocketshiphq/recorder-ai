@@ -71,6 +71,16 @@ final class CalendarMeetingTests: XCTestCase {
         XCTAssertFalse(DesktopCalendarRouting.allowsLocal(call, routing: routing))
     }
 
+    func testBotFirstShowsConsentRequiredUntilApproval() throws {
+        var event = routingEvent(routingMeeting(meet))
+        event["status"] = "scheduled"
+        for (consent, expected) in [("ask", "awaiting_consent"), ("approved", "scheduled")] {
+            let routing = try XCTUnwrap(DesktopCalendarRouting(payload: ["events": [], "consent_mode": consent,
+                "cloud_events": [event], "cloud_providers": ["google_meet"]], now: now))
+            XCTAssertEqual(routing.cloudMeetings.first?.status, expected)
+        }
+    }
+
     func testAttendedRoomSuppressionRequiresAnActiveCloudOwner() throws {
         let start = now.addingTimeInterval(-30)
         let meeting = routingMeeting(meet, start: start)

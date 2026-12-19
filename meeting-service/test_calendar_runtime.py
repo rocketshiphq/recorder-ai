@@ -225,6 +225,7 @@ def test_artifact_and_notion_requests_never_cross_owner_boundaries(setup):
     first = post(client, "/calendar/browser", {"meeting_url": "https://meet.google.com/abc-defg-hij",
                                              "participant_consent_attested": True}).json
     path = "/calendar/meetings/" + first["id"]
+    assert client.get(path + "/artifacts/audio").status_code == 401
     assert client.get(path + "/artifacts/video").status_code == 401
     execution = str(uuid.uuid4())
     key = "calendar/" + hashlib.sha256(claims["email"].encode()).hexdigest()
@@ -232,6 +233,7 @@ def test_artifact_and_notion_requests_never_cross_owner_boundaries(setup):
     state["events"][first["id"]]["execution_id"] = execution
     store.cas(key, state, generation)
     store.cas("executions/" + execution, {"owner_id": "different-owner", "artifacts": {"recording.mp4": True}}, 0)
+    assert client.get(path + "/artifacts/audio", headers={"Authorization": "Bearer firebase"}).status_code == 400
     assert client.get(path + "/artifacts/video", headers={"Authorization": "Bearer firebase"}).status_code == 400
     assert post(client, path + "/notion", {}).status_code == 400
 
@@ -484,6 +486,7 @@ def local_first_calendar(desktop_claims_setup, monkeypatch):
     import calendar_runtime as runtime
 
     test = desktop_claims_setup
+    monkeypatch.setenv("REEL_LEGACY_DESKTOP_FIRST", "1")
     monkeypatch.setenv("MEETING_CLOUD_PROVIDERS", "google_meet")
     calls = []
 
@@ -641,8 +644,15 @@ def test_armed_fallback_never_uses_revoked_cancelled_or_ended_occurrence(local_f
         t.test.clock[0] += timedelta(hours=1)
     else:
         t.test.events[0]["status"] = "cancelled"
-    assert t.dispatch("owner", retry=True) != "requesting_entry"
+    status = t.dispatch("owner", retry=True)
+    assert status != "requesting_entry"
     assert t.test.calls == []
+    if change == "revoked":
+        assert status == "awaiting_consent"
+        response = post(t.test.client, f"/calendar/meetings/{t.test.ids['owner'][0]}/approve",
+                        {"participant_consent_attested": True})
+        assert response.status_code == 200 and response.json["status"] == "requesting_entry"
+        assert len(t.test.calls) == 1
 
 
 
@@ -2087,3 +2097,98 @@ def test_notes_location_defaults_by_edition_and_follows_the_deployment_setting(m
     assert calendar_runtime.notes_location() == NOTES_LOCATION
     monkeypatch.setenv("REEL_NOTES_LOCATION_NAME", "Team Notes")
     assert calendar_runtime.notes_location() == "Team Notes"
+
+def test_bot_first_rejects_legacy_automatic_entry_and_late_switch(local_first_calendar, monkeypatch):
+    monkeypatch.delenv("REEL_LEGACY_DESKTOP_FIRST")
+    t = local_first_calendar
+    t.set_mode("owner", "approved")
+    assert t.ready("owner").json == {"ready": False}
+    assert t.feed("owner")["events"] == []
+    assert t.entry("owner", "reserve", str(uuid.uuid4())).status_code == 409
+    assert t.dispatch("owner") == "requesting_entry"
+    url = "/calendar/meetings/" + t.test.ids["owner"][0] + "/manual-desktop"
+    assert post(t.test.client, url, {"recording_enabled_by_user": True}).status_code == 409
+    assert len(t.test.calls) == 1
+
+
+def test_manual_desktop_is_explicit_and_blocks_queued_bot(local_first_calendar, monkeypatch):
+    monkeypatch.delenv("REEL_LEGACY_DESKTOP_FIRST")
+    t = local_first_calendar
+    t.set_mode("owner", "approved")
+    url = "/calendar/meetings/" + t.test.ids["owner"][0] + "/manual-desktop"
+    assert post(t.test.client, url, {}).status_code == 400
+    assert post(t.test.client, url, {"recording_enabled_by_user": True}).status_code == 200
+    t.dispatch("owner")
+    assert not t.test.calls
+    item = t.feed("owner")["events"][0]
+    assert item["desktop_entry_required"] and item["manual_desktop"]
+    assert item["status"] == "awaiting_consent"
+    claim = str(uuid.uuid4())
+    assert t.entry("owner", "reserve", claim, local_first=False).json == {"status": "reserved"}
+    assert t.entry("owner", "begin", claim, local_first=False).json == {"status": "begun"}
+
+def test_silence_warning_is_visible_and_clears_on_audio(setup):
+    client, store, claims, _, _ = setup
+    event = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]
+    execution, token = str(uuid.uuid4()), "x" * 64
+    store.cas("executions/" + execution, {"execution_id": execution, "owner_id": claims["sub"],
+        "owner_email": claims["email"], "event_id": event["id"], "callback_hash": hashlib.sha256(token.encode()).hexdigest(),
+        "created_at": datetime.now(UTC).isoformat(), "status": "recording"}, 0)
+    for sequence, warning in enumerate(("prolonged_silence", None), start=1):
+        body = {"execution_id": execution, "owner_id": claims["sub"], "status": "recording",
+                "sequence": sequence, "audio_warning": warning}
+        assert client.post("/internal/bot/status", json=body, headers={"Authorization": "Bearer " + token}).status_code == 200
+        item = client.get("/calendar/meetings", headers={"Authorization": "Bearer firebase"}).json["meetings"][0]
+        assert item["status"] == "recording" and item.get("audio_warning") == warning
+
+
+def test_owner_audio_playback_uses_original_occurrence_and_bound_generation(setup, monkeypatch):
+    from unittest.mock import MagicMock
+    import google.auth
+    from google.cloud import storage
+    import calendar_runtime as runtime
+    client, store, claims, _, _ = setup
+    event = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]
+    key = "calendar/" + runtime.digest(claims["email"])
+    state, generation = store.load(key)
+    state["events"][event["id"]].update(status="completed", execution_id="saved", ical_uid="recurring@example.com",
+                                        desktop_occurrence_start="2026-01-02T04:00:00+01:00")
+    store.cas(key, state, generation)
+    store.cas("executions/saved", {"event_id": event["id"], "owner_id": claims["sub"], "status": "completed",
+              "audio_generation": 18, "output_bucket": "private-test-bucket", "output_prefix": "test/",
+              "artifacts": {"system-audio.wav": True}}, 0)
+    headers = {"Authorization": "Bearer firebase"}
+    item = client.get("/calendar/meetings", headers=headers).json["meetings"][0]
+    assert item["audio_available"]
+    assert item["note_id"] == "reel_" + runtime.digest('["calendar","recurring@example.com","2026-01-02T03:00:00Z"]')
+    monkeypatch.setenv("INTERNAL_SERVICE_ACCOUNT", "test@example.com")
+    monkeypatch.setattr(google.auth, "default", lambda **kwargs: (MagicMock(), None))
+    bucket = MagicMock()
+    monkeypatch.setattr(storage, "Client", lambda: SimpleNamespace(bucket=lambda name: bucket))
+    sign = bucket.blob.return_value.generate_signed_url
+    sign.return_value = "https://example.com/synthetic"
+    response = client.get("/calendar/meetings/" + event["id"] + "/artifacts/audio", headers=headers)
+    assert response.json == {"url": sign.return_value, "expires_in": 300}
+    assert response.headers["Cache-Control"] == "no-store"
+    bucket.blob.assert_called_once_with("test/system-audio.wav")
+    assert sign.call_args.kwargs["generation"] == "18"
+    assert sign.call_args.kwargs["response_type"] == "audio/wav"
+    assert sign.call_args.kwargs["response_disposition"].startswith("inline")
+
+
+def test_bot_first_ask_mode_and_explicit_choice_cover_matching_calendar_copies(local_first_calendar):
+    t = local_first_calendar
+    t.test.events.append(t.test.events[0].copy())
+    t.test.connect("owner")
+    def feed():
+        return t.test.client.get("/calendar/desktop?local_entry=1&bot_first=1",
+                                 headers={"Authorization": "Bearer firebase"}).json
+    original = feed()
+    assert original["consent_mode"] == "ask" and not original["events"]
+    assert len(original["cloud_events"]) == 2
+    url = "/calendar/meetings/" + t.test.ids["owner"][0] + "/manual-desktop"
+    assert post(t.test.client, url, {"recording_enabled_by_user": True}).status_code == 200
+    changed = feed()
+    assert not changed["cloud_events"] and len(changed["events"]) == 2
+    assert all(item["manual_desktop"] and item["desktop_entry_required"] for item in changed["events"])
+    assert not t.test.calls

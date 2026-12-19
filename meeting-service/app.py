@@ -1,4 +1,5 @@
 """Private, idempotent Notion bridge for Reel meeting notes."""
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -17,7 +18,8 @@ import httpx
 from flask import Flask, Request, Response, jsonify, request
 
 from reel_organization import (explicit_meeting_owner, firebase_project, is_internal_email, meeting_owner_allowed,
-                               organization_domain, public_account_access, public_google_account, trusted_origins)
+                               organization_domain, public_account_access, public_google_account, public_staging_uid_allowed,
+                               trusted_origins)
 
 MAX_REQUEST = 300 * 1024
 MAX_TRANSCRIPT = 95_000
@@ -178,6 +180,13 @@ class GCSStateStore:
         bounded.bucket = client.bucket(self.bucket.name)
         bounded.prefix = self.prefix
         return bounded
+
+    def remove_private(self, key, generation=None):
+        from google.api_core.exceptions import NotFound
+        try:
+            self._blob(key).delete(if_generation_match=generation)
+        except NotFound:
+            pass
 
     def _blob(self, key):
         name = f"{self.prefix}/{key}.json" if self.prefix else f"{key}.json"
@@ -615,7 +624,7 @@ def parse_started_at(value):
 
 def validate_index_entry(payload):
     fields = {"id", "title", "started_at", "duration_seconds", "transcript_status"}
-    if not isinstance(payload, dict) or set(payload) - fields - {"share_id", "recording_source"} or not fields <= payload.keys():
+    if not isinstance(payload, dict) or set(payload) - fields - {"share_id", "recording_source", "interrupted"} or not fields <= payload.keys():
         raise BridgeError("Meeting metadata has missing or unsupported fields")
     try:
         payload["id"] = str(uuid.UUID(payload["id"]))
@@ -635,6 +644,8 @@ def validate_index_entry(payload):
         raise BridgeError("share_id must be 16 to 40 lowercase alphanumeric characters")
     if "recording_source" in payload and payload["recording_source"] not in {"mac", "browser"}:
         raise BridgeError("recording_source must be mac or browser")
+    if "interrupted" in payload and not isinstance(payload["interrupted"], bool):
+        raise BridgeError("interrupted must be a boolean")
     return payload
 
 
@@ -646,7 +657,7 @@ def validate_index_state(state):
     for entry in state["meetings"]:
         if (not isinstance(entry, dict)
                 or set(entry) - {"id", "title", "started_at", "duration_seconds", "transcript_status",
-                                 "share_id", "recording_source", "notion_url", "notion_page_id", "notion_verified"}
+                                 "share_id", "recording_source", "notion_url", "notion_page_id", "notion_verified", "interrupted"}
                 or not {"id", "title", "started_at", "duration_seconds", "transcript_status"} <= entry.keys()):
             raise BridgeError("Stored meeting index is corrupt", 503)
         try:
@@ -684,7 +695,7 @@ def allowed_email(email, speech=False):
 
 def allowed_claims(claims, speech=False):
     if public_account_access():
-        return not speech and public_google_account(claims)
+        return not speech and public_google_account(claims) and public_staging_uid_allowed(claims["sub"])
     return allowed_email(str(claims.get("email", "")).lower(), speech)
 
 
@@ -751,6 +762,8 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
     def limit_request():
         if request.path == "/protected-share/unlock":
             request.max_content_length = 16 * 1024
+        elif request.endpoint == "private_meeting":
+            request.max_content_length = 6 * 1024 * 1024
         elif request.path == "/summary":
             request.max_content_length = 3 * 1024 * 1024
         elif request.path != "/transcription":
@@ -826,7 +839,7 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
     def add_cors(response):
         origin = request.headers.get("Origin", "")
         protected_route = request.path.startswith("/protected-share/")
-        if protected_route:
+        if protected_route or request.endpoint == "private_meeting":
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
         if cors():
@@ -1101,6 +1114,73 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    # Separate from participant delivery and public share links. Never accept a
+    # user id, path or recipient from the client. Audio is uploaded in bounded
+    # requests so long meetings fit the service's HTTP request limit.
+    def private_key(claims, meeting_id):
+        return "private-meetings/" + sha(claims["sub"]) + "/" + meeting_id
+
+    @app.route("/meetings/<uuid:meeting_id>/private", defaults={"part": None}, methods=["GET", "POST", "OPTIONS"])
+    @app.route("/meetings/<uuid:meeting_id>/private/<int:part>", methods=["GET", "POST", "OPTIONS"])
+    def private_meeting(meeting_id, part):
+        if request.method == "OPTIONS":
+            return ("", 204) if cors() else ("", 403)
+        claims = authenticated_claims()
+        meeting_id = str(meeting_id)
+        db = state_store_for_request()
+        index, _ = db.load("index/" + sha(claims["sub"]))
+        entry = next((row for row in validate_index_state(index) if row["id"] == meeting_id
+                      and row.get("recording_source") == "mac"), None) if index else None
+        if not entry:
+            raise BridgeError("Meeting not found", 404)
+        key = private_key(claims, meeting_id)
+        saved, generation = db.load(key)
+        if part is None:
+            if request.method == "GET":
+                return jsonify(meeting={**entry, **(saved or {}), "private_copy": True})
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or set(data) != {"summary", "transcript", "audio_bytes", "audio_version"}
+                    or not all(isinstance(data[k], str) for k in ("summary", "transcript", "audio_version"))
+                    or type(data["audio_bytes"]) is not int or not 0 <= data["audio_bytes"] <= 512 * 1024 * 1024
+                    or not re.fullmatch("[a-f0-9]{64}", data["audio_version"])):
+                raise BridgeError("Invalid private meeting")
+            same = saved and saved["audio_version"] == data["audio_version"] and saved["audio_bytes"] == data["audio_bytes"]
+            data["uploaded"] = saved["uploaded"] if same else 0
+            # Retain the high-water mark for deletion after a shorter replacement.
+            data["allocated"] = max(data["audio_bytes"], (saved or {}).get("allocated", 0))
+            if data != saved:
+                db.cas(key, data, generation)
+            return jsonify(uploaded=data["uploaded"])
+        size = 4 * 1024 * 1024
+        if not saved or part * size >= saved["audio_bytes"]:
+            raise BridgeError("Audio unavailable", 404)
+        chunk_key = key + "/" + str(part)
+        chunk, revision = db.load(chunk_key)
+        if request.method == "GET":
+            if (not chunk or chunk["version"] != saved["audio_version"]
+                    or request.args.get("version") != saved["audio_version"]
+                    or saved["uploaded"] != saved["audio_bytes"]):
+                raise BridgeError("Audio still syncing", 409)
+            return Response(base64.b64decode(chunk["data"]), mimetype="audio/mp4")
+        raw = request.get_data()
+        if (request.args.get("version") != saved["audio_version"]
+                or len(raw) != min(size, saved["audio_bytes"] - part * size)):
+            raise BridgeError("Refresh the audio upload", 409)
+        encoded = {"version": saved["audio_version"], "data": base64.b64encode(raw).decode("ascii")}
+        if saved["uploaded"] > part * size and chunk == encoded:
+            return jsonify(uploaded=saved["uploaded"])
+        if saved["uploaded"] != part * size:
+            raise BridgeError("Refresh the audio upload", 409)
+        try:
+            if chunk != encoded:
+                db.cas(chunk_key, encoded, revision)
+            saved["uploaded"] += len(raw)
+            db.cas(key, saved, generation)
+        except Exception as exc:
+            # Never advance a stale manifest. A retry reads the committed offset.
+            raise BridgeError("Refresh the audio upload", 409) from exc
+        return jsonify(uploaded=saved["uploaded"])
+
     @app.route("/meetings/<meeting_id>", methods=["DELETE", "OPTIONS"])
     def meeting_metadata(meeting_id):
         if request.method == "OPTIONS":
@@ -1112,6 +1192,13 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
             canonical_id = str(uuid.UUID(meeting_id))
         except ValueError:
             raise BridgeError("id must be a UUID")
+        db = state_store_for_request()
+        key = private_key(claims, canonical_id)
+        saved, generation = db.load(key)
+        if saved:
+            for part in range((saved["allocated"] + 4194303) // 4194304):
+                db.remove_private(key + "/" + str(part))
+            db.remove_private(key, generation)
         result = update_index(claims, "delete", meeting_id=canonical_id)
         response = jsonify(meetings=result)
         response.headers["Cache-Control"] = "no-store"

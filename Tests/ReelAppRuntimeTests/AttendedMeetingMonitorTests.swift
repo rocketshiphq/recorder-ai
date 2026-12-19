@@ -5,6 +5,16 @@ import XCTest
 @testable import ReelAppRuntime
 
 final class AttendedMeetingMonitorTests: XCTestCase {
+    func testSilenceWarnsOncePerQuietPeriodAndRearmsOnSound() {
+        var monitor = MeetingSilenceMonitor()
+        XCTAssertFalse(monitor.shouldWarn(samples: [0], elapsed: 44))
+        XCTAssertTrue(monitor.shouldWarn(samples: [0.0001], elapsed: 45))
+        XCTAssertFalse(monitor.shouldWarn(samples: [0], elapsed: 90))
+        XCTAssertFalse(monitor.shouldWarn(samples: [-0.8], elapsed: 92))
+        XCTAssertFalse(monitor.shouldWarn(samples: [0], elapsed: 136))
+        XCTAssertTrue(monitor.shouldWarn(samples: [0], elapsed: 137))
+    }
+
     func testOnlyTransientBrowserReadFailuresCanTriggerARecheck() {
         XCTAssertEqual(RecorderController.callAction(.unavailable, recording: true, rechecking: false), .pauseAndRecheck)
         XCTAssertEqual(RecorderController.callAction(.samePage, recording: false, rechecking: true), .keepState)
@@ -40,20 +50,21 @@ final class AttendedMeetingMonitorTests: XCTestCase {
         XCTAssertTrue(safari.isSameCall(as: try fixture.call(browser: .safari)))
     }
 
-    func testFreshPreferencesEnableDetectionAndAutoStart() throws {
+    func testFreshPreferencesEnableDetectionWithoutAutoStart() throws {
         try withIsolatedDefaults { defaults, _ in
             XCTAssertTrue(AttendedMeetingPreferences.enabled(AttendedMeetingPreferences.detectionKey, in: defaults))
-            XCTAssertTrue(AttendedMeetingPreferences.enabled(AttendedMeetingPreferences.autoStartKey, in: defaults))
+            XCTAssertFalse(AttendedMeetingPreferences.enabled(AttendedMeetingPreferences.autoStartKey, in: defaults))
         }
     }
 
-    func testUpgradeDefaultsAbsentPreferencesOnAndPreservesSavedOptOuts() throws {
+    func testUpgradeIgnoresLegacyAutoStartAndPreservesDetectionOptOut() throws {
         try withIsolatedDefaults { defaults, domain in
             let detection = AttendedMeetingPreferences.detectionKey
             let autoStart = AttendedMeetingPreferences.autoStartKey
             defaults.setPersistentDomain(["existingLegacySetting": true], forName: domain)
             XCTAssertTrue(AttendedMeetingPreferences.enabled(detection, in: defaults))
-            XCTAssertTrue(AttendedMeetingPreferences.enabled(autoStart, in: defaults))
+            defaults.set(true, forKey: autoStart)
+            XCTAssertFalse(AttendedMeetingPreferences.enabled(autoStart, in: defaults))
 
             defaults.set(false, forKey: autoStart)
             let relaunched = try XCTUnwrap(UserDefaults(suiteName: domain))

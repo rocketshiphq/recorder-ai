@@ -282,6 +282,7 @@ final class Publisher {
             _ = transcribe(r)
         }
         guard let owner = model.account?.userID else { return }
+        MeetingPortalIndex.syncExisting(owner)
         for r in model.recordings where r.meeting?.attendeeCopy != nil {
             deliverAttendeeCopy(r, owner: owner)
         }
@@ -924,6 +925,7 @@ final class Publisher {
         r.title = title
         r.titleIsCustom = true
         model.update(r)
+        if r.isMeeting { Task { await MeetingPortalIndex.publish(r) } }
         // Keep the local transcript's title in sync.
         if let data = try? Data(contentsOf: library.transcriptJSONURL(for: r)), var t = try? ReelJSON.decoder.decode(Transcript.self, from: data) {
             t.title = title

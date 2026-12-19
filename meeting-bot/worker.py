@@ -113,14 +113,15 @@ class Run:
         req = Request(self.p['callback_url'], data=encoded, method='POST', headers={
             'Authorization': 'Bearer ' + self.p['callback_token'], 'Content-Type': 'application/json'})
         # A callback retry repeats the same sequence and does not create a new join.
+        advisory = 'audio_warning' in extra
         for attempt in range(3):
             try:
-                with urlopen(req, timeout=15) as response:
+                with urlopen(req, timeout=3 if advisory else 15) as response:
                     if not 200 <= response.status < 300:
                         raise RuntimeError('callback_rejected')
                 return
             except Exception:
-                if attempt == 2:
+                if advisory or attempt == 2:
                     raise RuntimeError('callback_unavailable') from None
                 time.sleep(attempt + 1)
 
@@ -568,6 +569,8 @@ async def execute(run, root):
                         reason = await monitor(
                             page, run.p['provider'], duration, lambda: STOPPED, recording, progress.ensure_growing,
                             silent_seconds=AudioActivity(root).silent_seconds,
+                            report_silence=lambda quiet: run.callback('recording',
+                                audio_warning='prolonged_silence' if quiet else None),
                             scheduled_end=time.monotonic() + until_end if until_end is not None else None)
                         if reason == 'execution_stopped':
                             raise RuntimeError(reason)

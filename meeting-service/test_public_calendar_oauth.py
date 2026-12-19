@@ -1,4 +1,5 @@
 import copy
+import os
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -178,3 +179,88 @@ def test_config_fails_closed_for_other_callback_or_organization_mode(workflow, m
     monkeypatch.setenv("REEL_CALENDAR_OAUTH_REDIRECT_URI", REDIRECT)
     monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "organization")
     assert not PublicCalendarOAuth.configured()
+
+
+def test_unset_callback_origin_keeps_the_api_callback_only(workflow, monkeypatch):
+    original, provider = workflow
+    monkeypatch.delenv("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", raising=False)
+    monkeypatch.delenv("REEL_PUBLIC_STAGING", raising=False)
+    monkeypatch.delenv("REEL_PUBLIC_STAGING_UIDS", raising=False)
+    assert PublicCalendarOAuth.configured()
+    assert begin(original, provider)["redirect_uri"] == "https://meetings.example.com/calendar/oauth/callback"
+    monkeypatch.setenv("REEL_CALENDAR_OAUTH_REDIRECT_URI", "https://oauth-gateway.example.net/calendar/oauth/callback")
+    assert not PublicCalendarOAuth.configured()
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", CLAIMS["sub"])
+    assert not PublicCalendarOAuth.configured()
+
+
+def test_staging_callback_origin_changes_only_the_oauth_redirect(workflow, monkeypatch):
+    original, provider = workflow
+    callback_origin = "https://oauth-gateway.example.net"
+    callback_uri = callback_origin + "/calendar/oauth/callback"
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", CLAIMS["sub"])
+    monkeypatch.setenv("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", callback_origin)
+    monkeypatch.setenv("REEL_CALENDAR_OAUTH_REDIRECT_URI", callback_uri)
+    oauth = PublicCalendarOAuth(original.store, clock=original.clock, post=original.post,
+                                verify_id_token=original.verify_id_token)
+    request = begin(oauth, provider)
+    assert request["redirect_uri"] == callback_uri
+    assert os.getenv("MEETING_SERVICE_URL") == "https://meetings.example.com"
+    assert oauth.complete(request["state"], CODE, None) == (ORIGIN, True)
+    assert provider["requests"][0]["redirect_uri"] == callback_uri
+
+
+@pytest.mark.parametrize(("mode", "uids", "origin"), [
+    (None, CLAIMS["sub"], "https://oauth-gateway.example.net"),
+    ("1", CLAIMS["sub"], ORIGIN),
+    ("1", None, "https://oauth-gateway.example.net"),
+    ("1", "*", "https://oauth-gateway.example.net"),
+    ("1", CLAIMS["sub"], "http://oauth-gateway.example.net"),
+    ("1", CLAIMS["sub"], "https://oauth-gateway.example.net/path"),
+    ("1", CLAIMS["sub"], "https://meetings.example.com"),
+])
+def test_staging_callback_origin_fails_closed_without_valid_stage_configuration(
+        workflow, monkeypatch, mode, uids, origin):
+    monkeypatch.setenv("REEL_CALENDAR_OAUTH_CALLBACK_ORIGIN", origin)
+    monkeypatch.setenv("REEL_CALENDAR_OAUTH_REDIRECT_URI", origin + "/calendar/oauth/callback")
+    if mode is None:
+        monkeypatch.delenv("REEL_PUBLIC_STAGING", raising=False)
+    else:
+        monkeypatch.setenv("REEL_PUBLIC_STAGING", mode)
+    if uids is None:
+        monkeypatch.delenv("REEL_PUBLIC_STAGING_UIDS", raising=False)
+    else:
+        monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", uids)
+    assert not PublicCalendarOAuth.configured()
+
+
+def test_public_staging_callback_rechecks_uid_and_consumes_state(workflow, monkeypatch):
+    oauth, provider = workflow
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", CLAIMS["sub"])
+    request = begin(oauth, provider)
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", "another-tester")
+    with pytest.raises(CalendarOAuthError, match="verified Google account"):
+        oauth.begin(CLAIMS, ORIGIN)
+    assert oauth.complete(request["state"], CODE, None) == (ORIGIN, False)
+    assert provider["requests"] == []
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", CLAIMS["sub"])
+    assert not oauth.connected(CLAIMS)
+    with pytest.raises(CalendarOAuthError, match="expired or was already used"):
+        oauth.complete(request["state"], CODE, None)
+
+
+def test_public_staging_revocation_blocks_calendar_refresh(workflow, monkeypatch):
+    oauth, provider = workflow
+    monkeypatch.setenv("REEL_PUBLIC_STAGING", "1")
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", CLAIMS["sub"])
+    request = begin(oauth, provider)
+    assert oauth.complete(request["state"], CODE, None) == (ORIGIN, True)
+    assert oauth.grant_id(CLAIMS["email"], CLAIMS["sub"])
+    monkeypatch.setenv("REEL_PUBLIC_STAGING_UIDS", "another-tester")
+    assert oauth.grant_id(CLAIMS["email"], CLAIMS["sub"]) is None
+    with pytest.raises(CalendarUnavailable, match="Connect"):
+        oauth.factory(CLAIMS["email"], [], CLAIMS["sub"])
+    assert len(provider["requests"]) == 1

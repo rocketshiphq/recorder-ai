@@ -8,7 +8,7 @@ import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261215-calendar-
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
 import * as C from "./reel/core.js?v=20261217-shared-transcript";
 import * as store from "./reel/store.js?v=20261204-tab-share";
-import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261126-language";
+import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261218-excerpt";
 import { whisperLanguageOptions } from "./reel/whisper-languages.js?v=20261126-language";
 import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js?v=20261119-choice1";
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
@@ -32,6 +32,10 @@ if (desktopDownload && organization?.recorderDownloadURL) desktopDownload.href =
 if (notetakerCapture && desktopDownload) {
   desktopDownload.href = organization?.notetakerDownloadURL || "https://github.com/rocketshiphq/notetaker-ai/releases/latest";
   desktopDownload.textContent = "Download Notetaker for Mac";
+} else if (desktopDownload) {
+  const platform = navigator.platform || navigator.userAgentData?.platform || "";
+  desktopDownload.textContent = /^Win/i.test(platform) ? "Download Recorder AI for Windows"
+    : /^(Mac|Darwin)/i.test(platform) && navigator.maxTouchPoints <= 1 ? "Download Recorder AI for Mac" : "Recorder AI for Desktop";
 }
 const extensionEntry = tabEntry && query.get("entry") === "extension";
 let toolbarOptions = null;

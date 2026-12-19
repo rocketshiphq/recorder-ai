@@ -11,7 +11,6 @@ struct ScheduledMeetingSettingsView: View {
     @State private var checkedGeneration: UInt64?
     @State private var choice: ScheduledMeetingMode?
     @State private var attested = false
-    @State private var addingFallback = false
     @State private var refreshGeneration: UInt64?
     @State private var awaitingAnotherSave = false
     @State private var connectingAppleCalendar = false
@@ -21,12 +20,10 @@ struct ScheduledMeetingSettingsView: View {
     private var refreshing: Bool { refreshGeneration == model.accountGeneration }
     private var cloudApplies: Bool { CloudConfig.default.isConfigured && model.account != nil }
     private var settingsChecked: Bool { !cloudApplies || checkedGeneration == model.accountGeneration }
-    private var macEnabled: Bool { joining.localAutomationEnabled }
     private var cloudApproved: Bool { cloudApplies && cloud?.cloudApproved == true }
-    private var canSetUpMac: Bool { !ProductOwnership.localOnlyNotetaker && model.account != nil }
 
     private var currentMode: ScheduledMeetingMode? {
-        .current(settingsChecked: settingsChecked, local: macEnabled, cloud: cloudApproved)
+        .current(settingsChecked: settingsChecked, local: false, cloud: cloudApproved)
     }
 
     var body: some View {
@@ -51,7 +48,7 @@ struct ScheduledMeetingSettingsView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Calls you open yourself").font(ReelTypography.headline)
-                    Text("Automatic notes for calls you join are managed in Call detection.")
+                    Text("Choose Record without bot for an open call, or start an in-person recording. Call detection only offers a reminder.")
                         .foregroundStyle(ReelPanelPalette.muted)
                     Button("Open Call Detection Settings…") { (NSApp.delegate as? AppDelegate)?.showSettings() }
                 }
@@ -63,7 +60,6 @@ struct ScheduledMeetingSettingsView: View {
         .task(id: model.accountGeneration) {
             choice = nil
             attested = false
-            addingFallback = false
             message = nil
             checkedGeneration = nil
             cloud = nil
@@ -85,7 +81,6 @@ struct ScheduledMeetingSettingsView: View {
         return Button {
             choice = mode
             attested = false
-            addingFallback = false
             message = nil
         } label: {
             HStack(alignment: .top, spacing: 11) {
@@ -121,26 +116,16 @@ struct ScheduledMeetingSettingsView: View {
                 .accessibilityLabel(saving ? "Saving calendar settings" : "Checking calendar settings")
         }
         if !settingsChecked {
-            if choice == .manual, macEnabled {
-                Text("You can pause this Mac now. Refresh to check whether the cloud will still join.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-                Button("Pause on This Mac") {
-                    (NSApp.delegate as? AppDelegate)?.dismissMacJoiningSetup()
-                    joining.setAutomaticJoining(false)
-                }.disabled(saving)
-            }
             Button("Refresh Calendar Settings") { Task { await refreshCloud() } }
                 .disabled(refreshing || saving)
         } else if let choice, choice != currentMode {
             switch choice {
             case .automatic:
-                if cloud?.canEnableCloud == true && !cloudApproved { cloudConsent }
-                if canSetUpMac || cloud?.canEnableCloud == true {
-                    Button(canSetUpMac && cloud?.canEnableCloud != true ? "Set Up Automatic Notes…" : "Use Automatic Notes") {
-                        Task { await saveAutomatic(enableCloud: attested) }
-                    }
-                    .buttonStyle(ReelProminentButtonStyle())
-                    .disabled(refreshing || saving || (!canSetUpMac && !attested) || model.isBusy)
+                if cloud?.canEnableCloud == true {
+                    cloudConsent
+                    Button("Enable the bot") { Task { await saveAutomatic() } }
+                        .buttonStyle(ReelProminentButtonStyle())
+                        .disabled(refreshing || saving || !attested || model.isBusy)
                 } else {
                     Text("Sign in and connect a calendar to set up automatic notes.")
                         .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
@@ -160,48 +145,10 @@ struct ScheduledMeetingSettingsView: View {
     }
 
     @ViewBuilder private var automaticAvailability: some View {
-        if settingsChecked {
-            if joining.needsGoogleConsentForLocalPriority {
-                Text("Finish Mac setup to confirm recording for the selected Google calendars.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-                Button("Finish Mac Setup…") { (NSApp.delegate as? AppDelegate)?.showMacJoiningSetup() }
-                    .disabled(saving || model.isBusy)
-            } else if joining.localAutomationAvailable {
-                Text("This Mac is ready to join in Chrome.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-            } else if macEnabled {
-                Text("This Mac isn’t ready to join right now. Check Chrome and Notetaker’s recording permissions.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-            } else {
-                Text("Automatic joining on this Mac isn’t set up.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-                if canSetUpMac {
-                    Button(joining.hasStandingConsentForCurrentScope ? "Resume on This Mac" : "Finish Mac Setup…") {
-                        if joining.hasStandingConsentForCurrentScope { joining.setAutomaticJoining(true) }
-                        else { (NSApp.delegate as? AppDelegate)?.showMacJoiningSetup() }
-                    }.disabled(saving || model.isBusy)
-                }
-            }
-            if cloudApproved && cloud?.canEnableCloud == true {
-                Text(cloud?.capabilities.desktopLocalFirst == true
-                     ? "Cloud fallback is ready for supported calls on your selected Google calendars."
-                     : "Cloud Notetaker is set to join supported calls on your selected Google calendars.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-            } else {
-                Text(cloudApproved ? "Cloud fallback is currently unavailable." : "Cloud fallback isn’t set up.")
-                    .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
-                if !cloudApproved && cloud?.canEnableCloud == true {
-                    if addingFallback {
-                        cloudConsent
-                        Button("Confirm Cloud Fallback") { Task { await saveAutomatic(enableCloud: true, fallbackOnly: true) } }
-                            .disabled(!attested || refreshing || saving)
-                    } else {
-                        Button("Set Up Cloud Fallback") { addingFallback = true; attested = false }
-                            .disabled(refreshing || saving)
-                    }
-                }
-            }
-        }
+        Text(cloud?.canEnableCloud == true
+             ? "The bot will ask to join supported meetings on your selected calendars."
+             : "The bot is unavailable. You can still record manually on this Mac.")
+            .font(ReelTypography.callout).foregroundStyle(ReelPanelPalette.muted)
     }
 
     @ViewBuilder private var connectedCalendars: some View {
@@ -281,33 +228,24 @@ struct ScheduledMeetingSettingsView: View {
         await joining.refresh()
     }
 
-    @MainActor private func saveAutomatic(enableCloud: Bool, fallbackOnly: Bool = false) async {
-        guard !saving, !refreshing, settingsChecked, !enableCloud || (attested && cloud?.canEnableCloud == true),
-              enableCloud || canSetUpMac, joining.beginScheduledMeetingSettingsChange() else { return }
+    @MainActor private func saveAutomatic() async {
+        guard !saving, !refreshing, settingsChecked, attested, cloud?.canEnableCloud == true,
+              joining.beginScheduledMeetingSettingsChange() else { return }
         let generation = model.accountGeneration
         defer { joining.finishScheduledMeetingSettingsChange() }
         message = nil
         do {
-            if enableCloud && !cloudApproved {
+            if !cloudApproved {
                 guard let scope = cloud?.config?.scopeRevision else { return }
                 let saved = try await joining.cloudScheduledMeetingSettings(generation: generation, consentMode: .approved, scopeRevision: scope)
                 guard generation == model.accountGeneration else { return }
-                guard saved.cloudApproved else { throw CloudError.message("Cloud fallback could not be confirmed.") }
+                guard saved.cloudApproved else { throw CloudError.message("Bot setup could not be confirmed.") }
                 cloud = saved
             }
             await joining.refresh()
             guard generation == model.accountGeneration else { return }
             choice = nil
-            addingFallback = false
             attested = false
-            guard !fallbackOnly, canSetUpMac, !joining.localAutomationEnabled else { return }
-            if joining.hasStandingConsentForCurrentScope {
-                joining.setAutomaticJoining(true)
-            } else if model.phase == .idle {
-                (NSApp.delegate as? AppDelegate)?.showMacJoiningSetup()
-            } else {
-                message = "Finish the current recording, then return to finish Mac setup."
-            }
         } catch { saveFailed(error, generation: generation) }
     }
 
