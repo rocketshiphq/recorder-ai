@@ -422,6 +422,44 @@ async function pickRecordingDisplay(settings, picker) {
   }
 }
 
+// Unlock speaker output during the Start gesture, before the share picker.
+// Keep cues separate from the encoder's audio graph.
+function countdownSounds(enabled) {
+  if (!enabled || !window.AudioContext) return null;
+  try {
+    const context = new AudioContext();
+    context.resume().catch(() => {});
+    return {
+      close() { context.close().catch(() => {}); },
+      play(started = false) {
+        try {
+          const now = context.currentTime;
+          // A short bell attack over a soft bass note. The start cue rises one octave.
+          const layer = (frequency, peak, attack, decay) => {
+            const tone = context.createOscillator(), volume = context.createGain();
+            tone.frequency.value = frequency;
+            volume.gain.setValueAtTime(0, now);
+            volume.gain.linearRampToValueAtTime(peak, now + attack);
+            volume.gain.exponentialRampToValueAtTime(peak * 0.01, now + decay);
+            volume.gain.linearRampToValueAtTime(0, now + decay + 0.04);
+            tone.connect(volume).connect(context.destination);
+            tone.start(now);
+            tone.stop(now + decay + 0.04);
+            return tone;
+          };
+          const body = layer(started ? 260 : 130, 0.38, 0.055, started ? 0.64 : 0.84);
+          layer(started ? 2094 : 1047, started ? 0.19 : 0.23, 0.012, started ? 0.34 : 0.42);
+          if (started) body.onended = () => this.close();
+          else {
+            layer(261, 0.045, 0.18, 0.81);
+            layer(330, 0.021, 0.22, 0.60);
+          }
+        } catch { if (started) this.close(); }
+      },
+    };
+  } catch { return null; } // Audio output is optional.
+}
+
 async function start({ reuse = false, streamId = null } = {}) {
   if (R.phase !== "idle" || (extensionEntry && !streamId && !reuse)) return;
   captureAttempt++;
@@ -454,8 +492,10 @@ async function start({ reuse = false, streamId = null } = {}) {
     s.countdownSeconds = 0;
   }
   const meetingTitle = $("meeting-title").value.trim();
+  const sounds = countdownSounds(!meetingMode && s.countdownSeconds > 0);
   setPhase("preparing");
   const bail = (msg) => {
+    sounds?.close();
     if (msg) toast(msg, true);
     releaseDevices();
     if (R.unlock) { R.unlock(); R.unlock = null; }
@@ -481,7 +521,6 @@ async function start({ reuse = false, streamId = null } = {}) {
   };
   try {
     if (!reuse) {
-      if (!tabOnly && !windowOnly && s.mode !== "area") await prepareCameraAndBubble();
       if (s.mode !== "camera") {
         try {
           if (streamId) {
@@ -497,6 +536,9 @@ async function start({ reuse = false, streamId = null } = {}) {
         }
         catch (e) { return bail(e && e.name === "NotAllowedError" ? null : "Couldn't start screen capture: " + e.message); }
       }
+      // Open the native share picker before requesting camera permission or creating
+      // the PiP bubble. Those windows can steal focus and prevent the picker appearing.
+      if (!tabOnly && !windowOnly && s.mode !== "area") await prepareCameraAndBubble();
       if (s.mode === "area") {
         R.region = await chooseRecordingRegion($("region-dialog"), R.display.getVideoTracks()[0]);
         if (!R.region) return bail();
@@ -631,6 +673,7 @@ async function start({ reuse = false, streamId = null } = {}) {
   setPhase("countdown");
   for (let n = s.countdownSeconds; n >= 1 && !R.cancelCountdown; n--) {
     $("countdown-big").hidden = false; $("countdown-big").textContent = String(n);
+    sounds?.play();
     if (R.bubble) R.bubble.countdown(n);
     await sleep(1000);
   }
@@ -665,6 +708,7 @@ async function start({ reuse = false, streamId = null } = {}) {
   }
   if (annotations.strokes.length) sessionObj.setAnnotations(annotations.strokes);
   sessionObj.begin();
+  sounds?.play(true);
   setPhase("recording");
   if (!meetingMode && screen && s.showCursor === false && screen.getSettings().cursor !== "never") {
     toast("This browser could not confirm that the pointer was hidden for the selected source.");
