@@ -79,18 +79,26 @@ def cloud_error_status(error):
 
 def advance_calendar_cursor(store, key, generation, after):
     checkpoint = {"after": after, "write_id": uuid.uuid4().hex}
-    try:
-        return store.cas(key, checkpoint, generation, timeout=2)
-    except (TooManyRequests, ServerError, ConnectionError, Timeout, TransportError):
-        # Retry against the same generation. The original write may have succeeded.
-        time.sleep(1)
-    try:
-        return store.cas(key, checkpoint, generation, timeout=2)
-    except PreconditionFailed:
-        current, current_generation = store.load_fresh(key, timeout=2)
-        if current == checkpoint:
-            return current_generation
-        raise
+    # Keep the same generation and write ID across retries. A timed-out
+    # upload may have committed, or another sweep may have advanced first.
+    for attempt in range(3):
+        try:
+            return store.cas(key, checkpoint, generation, timeout=2)
+        except PreconditionFailed:
+            if not attempt:
+                raise
+            current, current_generation = store.load_fresh(key, timeout=2)
+            if current == checkpoint:
+                return current_generation
+            raise
+        except TooManyRequests:
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+        except (ServerError, ConnectionError, Timeout, TransportError):
+            if attempt:
+                raise
+            time.sleep(1)
 
 
 def organization_desktop(email):

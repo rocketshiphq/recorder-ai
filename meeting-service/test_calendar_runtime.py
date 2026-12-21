@@ -303,7 +303,7 @@ def test_calendar_sync_reaches_every_connected_owner_and_wraps(setup, monkeypatc
 
 
 @pytest.mark.parametrize("stage", ["update", "wrap"])
-@pytest.mark.parametrize("failure", ["throttle", "ambiguous", "competing", "forbidden", "persistent"])
+@pytest.mark.parametrize("failure", ["throttle", "twice", "limited", "ambiguous", "competing", "forbidden", "persistent"])
 def test_calendar_cursor_handles_retry_and_competing_writes(setup, monkeypatch, caplog, stage, failure):
     import calendar_runtime as runtime
     from google.api_core.exceptions import Forbidden, PreconditionFailed, ServiceUnavailable, TooManyRequests
@@ -336,7 +336,7 @@ def test_calendar_cursor_handles_retry_and_competing_writes(setup, monkeypatch, 
             raise Forbidden("private object diagnostic")
         if failure == "persistent":
             raise ServiceUnavailable("private object diagnostic")
-        if len(attempts) == 1 and failure == "throttle":
+        if failure == "limited" or len(attempts) <= {"throttle": 1, "twice": 2}.get(failure, 0):
             raise TooManyRequests("private object diagnostic")
         if len(attempts) == 1 and failure == "ambiguous":
             original(key, value, generation, **options)
@@ -350,7 +350,12 @@ def test_calendar_cursor_handles_retry_and_competing_writes(setup, monkeypatch, 
     monkeypatch.setattr(store, "cas", faulting_cas)
     response = post(client, "/internal/calendar/sync", {})
     assert "private object diagnostic" not in caplog.text
-    if failure in {"forbidden", "persistent"}:
+    if failure == "limited":
+        assert response.status_code == 503
+        assert len(attempts) == 3
+        assert attempts[0] == attempts[1] == attempts[2]
+        assert "TooManyRequests, HTTP 429" in caplog.text
+    elif failure in {"forbidden", "persistent"}:
         assert response.status_code == 503
         expected = "Forbidden, HTTP 403" if failure == "forbidden" else "ServiceUnavailable, HTTP 503"
         assert f"Calendar sync cursor {stage} could not be confirmed ({expected})" in caplog.text
@@ -364,6 +369,8 @@ def test_calendar_cursor_handles_retry_and_competing_writes(setup, monkeypatch, 
         else:
             assert response.json["synced"] == 1
             assert attempts[0] == attempts[1]
+            if failure == "twice":
+                assert attempts == [attempts[0]] * 3
             assert store.load(cursor_key)[0]["after"] == ""
 
 
