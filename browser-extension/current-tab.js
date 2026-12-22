@@ -4,10 +4,10 @@
   const START_ALARM = 'reel-current-tab-start';
   const BUSY = new Set(['preparing', 'countdown', 'recording', 'paused', 'finishing']);
   const PAGE_STATES = new Set([...BUSY, 'saved', 'error']);
-  const POPUP_ACTIONS = new Set(['status', 'start', 'pause', 'resume', 'stop', 'open']);
+  const POPUP_ACTIONS = new Set(['status', 'screen', 'start', 'pause', 'resume', 'stop', 'open']);
 
-  function sourceOrigin(tab) {
-    if (tab?.active !== true || !tab.url || tab.discarded) return null;
+  function sourceOrigin(tab, helperActive = false) {
+    if ((!helperActive && tab?.active !== true) || !tab?.url || tab.discarded) return null;
     try {
       const url = new URL(tab.url);
       if (tab.pendingUrl && new URL(tab.pendingUrl).origin !== url.origin) return null;
@@ -65,12 +65,13 @@
       const request = {
         state: 'preparing', sourceTabId: source.id, sourceOrigin: origin, recorderURL,
         tabAudio: message.tabAudio === true, mic: message.mic === true,
+        camera: message.camera === true, setup: message.setup === true,
       };
       try {
         const helper = await api.tabs.create({ url: 'about:blank', windowId: source.windowId, active: false, pinned: true });
         request.helperTabId = helper.id;
         await write(request);
-        await api.alarms.create(START_ALARM, { delayInMinutes: 0.5 });
+        await api.alarms.create(START_ALARM, { delayInMinutes: request.setup ? 2 : 0.5 });
         await api.tabs.update(helper.id, { url: recorderURL, autoDiscardable: false });
         if (previous && !previous.active && previous.url === recorderURL) await api.tabs.remove(previous.id).catch(() => {});
       } catch {
@@ -79,18 +80,27 @@
       return status(await read());
     }
 
-    async function recorderReady(capture, sender) {
-      if (capture.documentId || capture.state !== 'preparing') return;
+    async function recorderReady(capture, sender, confirmed) {
+      if (capture.state !== 'preparing' || capture.started) return;
+      if (confirmed) {
+        if (!capture.setup || !capture.documentId || sender.documentId !== capture.documentId) return;
+      } else if (capture.documentId) return;
+      const helper = await getTab(capture.helperTabId);
       const source = await getTab(capture.sourceTabId);
-      if (sourceOrigin(source) !== capture.sourceOrigin) {
+      if (sourceOrigin(source, confirmed && helper?.active) !== capture.sourceOrigin) {
         return fail(capture, 'The source tab changed. Open it and start again.', true);
       }
-      const helper = await getTab(capture.helperTabId);
       if (helper?.url !== recorderURL || (helper.pendingUrl && helper.pendingUrl !== recorderURL)) {
         return fail(capture, 'The recorder navigated away. Start again.');
       }
       capture.documentId = sender.documentId;
       await write(capture);
+      if (capture.setup && !confirmed) {
+        await activate(helper);
+        const ok = await send(capture, 'REEL_TAB_CAPTURE_SETUP', { camera: capture.camera, mic: capture.mic, tabAudio: capture.tabAudio });
+        if (!ok) await fail(capture, 'Reload Recorder AI and try again.');
+        return;
+      }
       let streamId;
       try {
         streamId = await api.tabCapture.getMediaStreamId({ targetTabId: source.id, consumerTabId: helper.id });
@@ -98,7 +108,7 @@
         const active = String(error?.message).includes('active stream');
         return fail(capture, active ? 'This tab is already being recorded.' : 'Chrome could not share this tab. Click Recorder AI on the tab and try again.', true);
       }
-      const accepted = streamId && await send(capture, 'REEL_TAB_CAPTURE_START', { streamId, mic: capture.mic, tabAudio: capture.tabAudio });
+      const accepted = streamId && await send(capture, 'REEL_TAB_CAPTURE_START', { streamId, mic: capture.mic, tabAudio: capture.tabAudio, camera: capture.camera });
       if (!accepted) return fail(capture, 'The recorder could not start. Try again.', true);
       await write({ ...capture, started: true });
       await api.alarms.clear(START_ALARM);
@@ -122,6 +132,11 @@
       if (!BUSY.has(capture.state) || !PAGE_STATES.has(message.state)) return;
       if (capture.state === 'finishing' && !['finishing', 'saved', 'error'].includes(message.state)) return;
       const error = message.state === 'error' ? String(message.error || 'Recording could not be completed.').trim().slice(0, 240) : '';
+      if (capture.setup) {
+        await write({ ...capture, state: message.state, error });
+        if (message.state === 'countdown') await restoreSource(capture);
+        return;
+      }
       const micPrompt = capture.mic && message.state === 'preparing' && message.micPrompt === true;
       const next = { ...capture, state: message.state, started: true, error, micPrompt };
       if (micPrompt && !capture.micPrompt) {
@@ -170,6 +185,16 @@
       const stored = await read();
       const capture = stored?.recorderURL === recorderURL ? stored : null;
       if (message.type === 'REEL_TAB_CAPTURE_POPUP') {
+        if (message.action === 'screen' && recordURL && !BUSY.has(capture?.state)) {
+          const url = new URL(recordURL);
+          url.searchParams.set('source', 'screen');
+          url.searchParams.set('entry', 'extension');
+          url.searchParams.set('camera', message.camera === true ? 'on' : 'off');
+          url.searchParams.set('mic', message.mic === true ? 'on' : 'off');
+          url.searchParams.set('sound', message.tabAudio === true ? 'on' : 'off');
+          await api.tabs.create({ url: url.href, active: true });
+          return status(capture);
+        }
         if (message.action === 'start') return start(capture, message);
         if (message.action === 'pause' || message.action === 'resume') return setPaused(capture, message.action === 'pause');
         if (message.action === 'stop') return stop(capture);
@@ -177,7 +202,7 @@
         return status(capture);
       }
       if (!capture || sender.tab?.id !== capture.helperTabId) return;
-      if (message.type === 'REEL_TAB_CAPTURE_READY') return recorderReady(capture, sender);
+      if (message.type === 'REEL_TAB_CAPTURE_READY') return recorderReady(capture, sender, message.confirmed === true);
       if (sender.documentId === capture.documentId) return recorderState(capture, message);
     }
 

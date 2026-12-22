@@ -6,15 +6,17 @@ When signed in to Reel in the browser, Notetaker and the manual meeting recorder
 
 ## Install from a Reel deployment
 
-The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.6.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
+The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.7.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
 
 To install, download and unzip the archive, open `chrome://extensions` or `edge://extensions`, enable Developer mode, choose **Load unpacked**, and select the extracted folder. To update an existing install, replace the extension folder with the new archive and use **Reload** on the browser's extensions page.
 
-The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.6.zip`.
+The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.7.zip`.
 
-## Record the current tab
+## Record from the toolbar
 
-Open the extension from the toolbar while viewing the tab you want to record. Choose whether to include tab audio or your microphone, then select **Start recording**. If Chrome needs microphone permission, it opens Recorder to show the permission prompt. Once you respond, the extension returns to your source tab if you stayed on the Recorder tab. Open the toolbar popup again to pause, resume, or stop. After **Recording saved** appears, use **Open recorder** to download or save from the Recorder page.
+Choose camera, microphone and audio options. For one tab, select **Set up this tab** and confirm in the pinned recorder. This click lets Chrome open floating controls before capture begins. Allow requested devices. The recorder returns to the selected tab for the countdown. Use the floating controls or reopen the popup to pause, resume or stop.
+
+To switch tabs while recording, select **Record screen or window**, start recording and choose your browser window or entire screen in Chrome’s picker. Use the recorder page or its floating controls to stop.
 
 ## Install for manual testing
 

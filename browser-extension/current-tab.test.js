@@ -74,7 +74,7 @@ test('serializes starts and scopes the token to the active source and ready reco
   await manager.message(ready, recorder);
   assert.deepEqual(calls.filter(([kind]) => kind === 'mint' || kind === 'send'), [
     ['mint', { targetTabId: 1, consumerTabId: 2 }],
-    ['send', 2, { type: 'REEL_TAB_CAPTURE_START', streamId: 'single-use-token', mic: false, tabAudio: true }, { documentId: recorder.documentId }],
+    ['send', 2, { type: 'REEL_TAB_CAPTURE_START', streamId: 'single-use-token', mic: false, tabAudio: true, camera: false }, { documentId: recorder.documentId }],
   ]);
   assert.ok(!JSON.stringify(read()).includes('single-use-token'));
   assert.ok(!calls.some(([kind]) => kind === 'window'));
@@ -179,4 +179,35 @@ test('registers only the exact popup and top-frame recorder route as senders', (
   assert.equal(listener(pop('start'), recorder, ignore), false);
   assert.equal(listener(ready, recorder, ignore), true);
   assert.equal(listener(pop('status'), popup, ignore), true);
+});
+
+test('toolbar waits for confirmation from the bound helper before minting a single token', async () => {
+  const { manager, calls, tabs } = harness();
+  await manager.message(pop('start', { setup: true, camera: true }), popup);
+  await manager.message(ready, recorder);
+  assert.equal(tabs.get(2).active, true);
+  assert.equal(calls.find(([kind]) => kind === 'send')[2].camera, true);
+  const confirm = { ...ready, confirmed: true };
+  await manager.message(confirm, { ...recorder, documentId: 'other' });
+  assert.ok(!calls.some(([kind]) => kind === 'mint'));
+  await manager.message(confirm, recorder);
+  await manager.message(confirm, recorder);
+  assert.equal(calls.filter(([kind]) => kind === 'mint').length, 1);
+  await manager.message(state('countdown'), recorder);
+  assert.equal(tabs.get(1).active, true);
+});
+
+test('canceling setup does not share the tab', async () => {
+  const { manager, calls } = harness();
+  await manager.message(pop('start', { setup: true }), popup);
+  await manager.message(ready, recorder);
+  await manager.message(pop('stop'), popup);
+  await manager.message({ ...ready, confirmed: true }, recorder);
+  assert.ok(!calls.some(([kind]) => kind === 'mint'));
+});
+
+test('screen and window recording opens the native picker flow without a tab token', async () => {
+  const { manager, calls } = harness();
+  await manager.message(pop('screen', { mic: true, camera: true }), popup);
+  assert.deepEqual(calls, [['create', { active: true, url: recordURL.href + '?source=screen&entry=extension&camera=on&mic=on&sound=off' }]]);
 });

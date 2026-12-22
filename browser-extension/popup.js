@@ -1,7 +1,7 @@
 (() => {
   const $ = id => document.getElementById(id);
   const labels = {
-    idle: 'Record the current tab', preparing: 'Starting recording…', countdown: 'Recording starts shortly…',
+    idle: 'Choose what to record', preparing: 'Starting recording…', countdown: 'Recording starts shortly…',
     recording: 'Recording', paused: 'Recording paused', finishing: 'Saving recording…', saved: 'Recording saved',
     error: 'Recording stopped',
   };
@@ -18,12 +18,12 @@
     $('status').textContent = configured ? labels[state] : 'Install the extension from your Recorder AI site to record tabs.';
     $('error').hidden = !error;
     $('error').textContent = error || '';
-    $('settings').hidden = $('start').hidden = !configured || !idle.has(state);
+    $('screen').hidden = $('switch-tip').hidden = $('settings').hidden = $('start').hidden = !configured || !idle.has(state);
     $('pause-resume').hidden = !configured || (state !== 'recording' && state !== 'paused');
     $('pause-resume').textContent = state === 'paused' ? 'Resume' : 'Pause';
     $('stop').hidden = !configured || !stoppable.has(state);
     $('open').hidden = !configured || state === 'idle';
-    $('settings').disabled = $('start').disabled = $('pause-resume').disabled = $('stop').disabled = $('open').disabled = pending;
+    $('settings').disabled = $('start').disabled = $('pause-resume').disabled = $('stop').disabled = $('open').disabled = $('screen').disabled = pending;
   }
 
   async function request(action) {
@@ -32,8 +32,8 @@
     render();
     try {
       current = await chrome.runtime.sendMessage({
-        type: 'REEL_TAB_CAPTURE_POPUP', action, tabId: sourceTabId,
-        tabAudio: $('tab-audio').checked, mic: $('microphone').checked,
+        type: 'REEL_TAB_CAPTURE_POPUP', action, tabId: sourceTabId, setup: true,
+        tabAudio: $('tab-audio').checked, mic: $('microphone').checked, camera: $('camera').checked,
       });
     } catch {
       current = { ...current, configured: true, state: current?.state || 'idle', error: 'Recorder is unavailable. Try again.' };
@@ -47,7 +47,7 @@
     }
   }
 
-  for (const action of ['start', 'stop', 'open']) $(action).addEventListener('click', event => {
+  for (const action of ['start', 'stop', 'open', 'screen']) $(action).addEventListener('click', event => {
     if (event.isTrusted) void request(action);
   });
   $('pause-resume').addEventListener('click', event => {

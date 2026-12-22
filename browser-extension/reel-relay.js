@@ -64,10 +64,18 @@
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.id !== chrome.runtime.id) return false;
-    if (message?.type === 'REEL_TAB_CAPTURE_START') {
+    if (message?.type === 'REEL_TAB_CAPTURE_SETUP') {
+      if (location.href !== captureURL || !ready || started) return false;
+      const detail = { camera: message.camera === true, mic: message.mic === true, tabAudio: message.tabAudio === true };
+      const accepted = !document.dispatchEvent(new CustomEvent('reel-extension-setup', { detail, cancelable: true }));
+      if (accepted) document.addEventListener('reel-extension-confirm', () => {
+        notify({ type: 'REEL_TAB_CAPTURE_READY', confirmed: true });
+      }, { once: true });
+      sendResponse(accepted);
+    } else if (message?.type === 'REEL_TAB_CAPTURE_START') {
       if (location.href !== captureURL || !ready || started || typeof message.streamId !== 'string' || !message.streamId) return false;
       streamId = message.streamId;
-      const detail = { streamId, mic: message.mic === true, tabAudio: message.tabAudio === true };
+      const detail = { streamId, camera: message.camera === true, mic: message.mic === true, tabAudio: message.tabAudio === true };
       started = !document.dispatchEvent(new CustomEvent('reel-extension-start', { detail, cancelable: true }));
       if (started) report();
       else streamId = undefined;

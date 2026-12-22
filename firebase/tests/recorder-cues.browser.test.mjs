@@ -24,7 +24,12 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
         events.push("shared");
         return stream;
       };
-      media.getUserMedia = opts => { if (opts.video) events.push("camera"); return get(opts); };
+      media.getUserMedia = opts => {
+        if (opts.video?.mandatory?.chromeMediaSource === "tab") {
+          events.push("tab");
+          return get({video:true});
+        }
+        if (opts.video) events.push("camera"); return get(opts); };
       const start = OscillatorNode.prototype.start;
       OscillatorNode.prototype.start = function (...args) {
         events.push(Math.round(this.frequency.value));
@@ -32,6 +37,30 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
       };
     });
     const tick = [130, 1047, 261, 330], startChime = [260, 2094];
+    await page.goto("http://localhost/record.html?source=screen&entry=extension&camera=on&mic=on&sound=off");
+    await page.waitForFunction(() => window.__reel);
+    assert.equal(await page.inputValue("#mode"), "screen");
+    assert.equal(await page.inputValue("#audio"), "micOnly");
+    assert.ok(await page.isChecked("#camera-on"));
+
+    await page.goto("http://localhost/record.html?source=tab&entry=extension");
+    await page.waitForFunction(() => document.documentElement.dataset.reelExtensionReady === "1");
+    await page.evaluate(() => {
+      const detail = { camera:true, mic:false, tabAudio:false };
+      document.addEventListener("reel-extension-confirm", () => {
+        document.dispatchEvent(new CustomEvent("reel-extension-start", {cancelable:true, detail:{...detail, streamId:"fixture"}}));
+      });
+      document.dispatchEvent(new CustomEvent("reel-extension-setup", {cancelable:true, detail}));
+    });
+    assert.ok(await page.isChecked("#camera-on"));
+    assert.deepEqual(await page.evaluate(() => window.events), []);
+    await page.click("#start");
+    await page.waitForFunction(() => window.__reel.state().phase === "recording", null, {timeout:12000});
+    assert.deepEqual(await page.evaluate(() => window.events), ["tab","camera",...tick,...tick,...tick,...startChime]);
+    assert.ok(await page.evaluate(() => !!window.__reel.state().bubble?.win.document.querySelector("video")?.srcObject));
+    await page.evaluate(() => window.__reel.state().bubble.win.document.querySelector('button[title="Cancel (discard)"]').click());
+    await page.waitForFunction(() => window.__reel.state().phase === "idle");
+
     for (const [mode, seconds, expected] of [["screen","3",["shared","camera",...tick,...tick,...tick,...startChime]],["camera","0",["camera"]]]) {
       await page.goto("http://localhost/record.html");
       await page.waitForFunction(() => window.__reel);

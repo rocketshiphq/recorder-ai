@@ -39,6 +39,7 @@ if (notetakerCapture && desktopDownload) {
 }
 const extensionEntry = tabEntry && query.get("entry") === "extension";
 let toolbarOptions = null;
+let toolbarSetup = null;
 let toolbarStopRequested = false;
 
 function reportToolbar(state, message = "") {
@@ -70,6 +71,14 @@ if (tabEntry && !extensionEntry) {
   if (query.get("mic") === "off") settings.audio = tabAudioMode(false, C.usesSystem(settings.audio));
   if (query.get("camera") === "off") settings.cameraEnabled = false;
   if (query.get("share") === "off") settings.autoUpload = false;
+}
+// A toolbar launch only overrides devices for this visit. The native picker
+// still determines which window or screen the user actually shares.
+const screenEntry = query.get("source") === "screen" && query.get("entry") === "extension";
+if (screenEntry) {
+  settings.mode = "screen";
+  settings.cameraEnabled = query.get("camera") === "on";
+  settings.audio = tabAudioMode(query.get("mic") === "on", query.get("sound") === "on");
 }
 let sharePreferenceGeneration = 0, copyPreferenceGeneration = 0;
 function saveSettings(...keys) {
@@ -486,14 +495,19 @@ async function start({ reuse = false, streamId = null } = {}) {
   } : null;
   if (toolbarOptions) {
     const { mic, tabAudio } = toolbarOptions;
-    s.cameraEnabled = false;
+    s.cameraEnabled = toolbarOptions.camera;
     s.audio = mic ? (tabAudio ? "micAndSystem" : "micOnly") : (tabAudio ? "systemOnly" : "none");
     s.monitorTabAudio = tabAudio;
-    s.countdownSeconds = 0;
+    if (!toolbarSetup) s.countdownSeconds = 0;
   }
   const meetingTitle = $("meeting-title").value.trim();
-  const sounds = countdownSounds(!meetingMode && s.countdownSeconds > 0);
   setPhase("preparing");
+  const sounds = toolbarSetup ? toolbarSetup.sounds : countdownSounds(!meetingMode && s.countdownSeconds > 0);
+  if (toolbarSetup) {
+    R.bubble = await toolbarSetup.bubble;
+    R.bubble?.win.document.body.classList.add("always");
+    toolbarSetup = null;
+  }
   const bail = (msg) => {
     sounds?.close();
     if (msg) toast(msg, true);
@@ -559,6 +573,10 @@ async function start({ reuse = false, streamId = null } = {}) {
         }
         persist();
         if (!toolbarOptions) await prepareCameraAndBubble();
+        else if (s.cameraEnabled) {
+          camTrack = await cameraTrackFor(s);
+          if (camTrack) R.bubble?.setStream(new MediaStream([camTrack]));
+        }
         if (toolbarStopRequested) return bail("Recording cancelled.");
       }
       if (meetingMode && !R.display?.getAudioTracks().length) return bail("Computer sound was not shared. Choose the meeting tab with tab audio, or your screen with system audio, then try again.");
@@ -762,7 +780,7 @@ async function pauseResume() {
 async function openRecordingBubble(camera, size) {
   let bubble;
   bubble = await openBubble({
-    stream: camera ? new MediaStream([camera]) : null, size, compactControls: tabEntry && !camera,
+    stream: camera instanceof MediaStream ? camera : camera ? new MediaStream([camera]) : null, size, compactControls: tabEntry && !camera,
     handlers: {
       onPause: () => pauseResume(), onStop: (nav) => stop(nav), onCancel: () => cancel(),
       onDraw: () => { window.focus(); void openDrawing(); },
@@ -1088,8 +1106,11 @@ function refreshForm() {
   const meeting = isMeeting();
   const windowOnly = !meeting && mode === "window";
   $("recording-intro").hidden = tabEntry || windowOnly;
-  $("window-picker-help").hidden = !windowOnly;
-  $("start").textContent = meeting ? "Start meeting recording" : tabEntry ? "Choose a tab to record" : windowOnly ? "Record" : "Start recording";
+  $("window-picker-help").hidden = !windowOnly && !(screenEntry && !meeting && mode === "screen");
+  if (screenEntry) $("window-picker-help").textContent = windowOnly
+    ? "Press Record, then choose the window to share in your browser."
+    : "To switch tabs while recording, share the browser window or your entire screen.";
+  $("start").textContent = meeting ? "Start meeting recording" : extensionEntry ? "Start recording the selected tab" : tabEntry ? "Choose a tab to record" : windowOnly ? "Record" : "Start recording";
   const audioSource = tabEntry ? "tab audio" : windowOnly ? "window audio" : "system audio";
   $("audio").options.namedItem("mic-tab-audio").textContent = `Microphone + ${audioSource}`;
   $("audio").options.namedItem("tab-audio").textContent = `${audioSource[0].toUpperCase()}${audioSource.slice(1)} only`;
@@ -1770,12 +1791,49 @@ async function boot() {
 
 function enableToolbarCapture() {
   const data = document.documentElement.dataset;
+  let setupRequested = false;
+  // Chrome requires a gesture in the recorder document to open the floating
+  // window. Ask before the extension acquires a one-use tab stream.
+  document.addEventListener("reel-extension-setup", (event) => {
+    if (R.phase !== "idle" || !event.detail || setupRequested) return;
+    setupRequested = true;
+    event.preventDefault();
+    const { camera, mic, tabAudio } = event.detail;
+    settings.cameraEnabled = camera;
+    settings.audio = tabAudioMode(mic, tabAudio);
+    refreshForm();
+    const button = $("start");
+    button.hidden = false;
+    $("recording-heading").textContent = "Record the selected tab";
+    $("tab-picker-help").hidden = false;
+    $("tab-picker-help").textContent = "Floating controls will open and Chrome will return to the tab you selected.";
+    button.addEventListener("click", e => {
+      if (!e.isTrusted || toolbarSetup || R.phase !== "idle") return;
+      button.disabled = true;
+      button.textContent = "Starting…";
+      const sounds = countdownSounds(settings.countdownSeconds > 0);
+      const bubble = openRecordingBubble(settings.cameraEnabled ? new MediaStream() : null,
+        C.BUBBLE_DIAMETER[settings.bubbleSize]).catch(() => null);
+      toolbarSetup = { sounds, bubble };
+      document.dispatchEvent(new CustomEvent("reel-extension-confirm"));
+      setTimeout(() => {
+        if (toolbarSetup?.bubble !== bubble) return;
+        toolbarSetup = null;
+        sounds?.close();
+        bubble.then(window => window?.close());
+        toast("Tab sharing expired. Start again from the extension.", true);
+      }, 10000);
+    }, { once: true });
+  });
   document.addEventListener("reel-extension-start", (event) => {
     const request = event.detail;
+    if (setupRequested && !toolbarSetup) return;
     if (R.phase !== "idle" || !request || typeof request.streamId !== "string" || !request.streamId ||
         typeof request.mic !== "boolean" || typeof request.tabAudio !== "boolean") return;
     event.preventDefault();
-    toolbarOptions = { mic: request.mic, tabAudio: request.tabAudio };
+    toolbarOptions = toolbarSetup
+      ? { mic: $("tab-microphone").checked, tabAudio: $("tab-sound").checked, camera: settings.cameraEnabled }
+      : { mic: request.mic, tabAudio: request.tabAudio, camera: false };
     toolbarStopRequested = false;
     void start({ streamId: request.streamId }).catch(async () => {
       releaseDevices();
