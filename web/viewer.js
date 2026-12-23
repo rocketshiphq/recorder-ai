@@ -454,7 +454,8 @@ player.addEventListener("seeking", function () {
   else if (r[2] && r[1] && t > r[1] + 0.01) player.currentTime = r[1];
   S.lastT = player.currentTime;
 });
-player.addEventListener("loadedmetadata", function () {
+function playbackMetadataReady() {
+  if (!S.meta) return;
   applyDimming(); renderSubtitle(); renderMarkers();
   let start = range()[0];
   const linkedStart = linkedTime();
@@ -468,7 +469,8 @@ player.addEventListener("loadedmetadata", function () {
     // native controls remain visible so one more click starts the video.
     player.play().catch(function () {});
   }
-});
+}
+player.addEventListener("loadedmetadata", playbackMetadataReady);
 window.addEventListener("hashchange", function () {
   const hash = /^#t=(.+)$/.exec(location.hash);
   const hashTime = hash ? parseLinkedTime(hash[1]) : null;
@@ -498,8 +500,25 @@ player.addEventListener("error", function () {
 // ---------- data fetching ----------
 async function fetchJSON(path, signal) {
   const url = new URL(objectURL(path));
-  url.searchParams.set("t", String(Date.now()));
-  const r = await fetch(url, { cache: "no-store", signal, credentials: S.gatewayMedia ? "include" : "same-origin" });
+  const start = $("viewer-start");
+  const requests = !S.gatewayMedia && !S.keyed &&
+    (embedded ? window.frameElement?.recordingRequests : start?.recordingRequests);
+  if (requests?.has?.(url.href)) {
+    const request = requests.get(url.href);
+    requests.delete(url.href);
+    const data = await request;
+    if (data) return { status: 200, data };
+  }
+  let r;
+  if (!S.keyed && !S.gatewayMedia && start?.metadataURL === url.href && start.metadata) {
+    const firstRead = start.metadata;
+    start.metadata = null;
+    r = await firstRead;
+  }
+  if (!r) {
+    url.searchParams.set("t", String(Date.now()));
+    r = await fetch(url, { cache: "no-store", signal, priority: "high", credentials: S.gatewayMedia ? "include" : "same-origin" });
+  }
   if (!r.ok) return { status: r.status };
   return { status: 200, data: await r.json() };
 }
@@ -738,14 +757,16 @@ function applyMeta(meta) {
   const firstMeta = !S.meta;
   S.meta = meta;
   renderHead(meta); renderSummary(meta);
-  if (firstMeta && !$("summary-card").hidden) setTab("overview");
+  if (firstMeta && !$("summary-card").hidden && $("viewer-start")?.initial?.meta !== meta) setTab("overview");
   const st = meta.status === "uploading" ? "processing" : meta.status;
   if (st === "recording") { showStatus("This recording will play here as soon as it finishes uploading."); setSegmentsMessage("No transcript yet."); return schedule(3000); }
   if (st === "processing") { showStatus("Finishing upload…"); setSegmentsMessage("No transcript yet."); return schedule(3000); }
   if (st !== "ready") { showStatus("This recording isn't available."); return schedule(10000); }
   if (!ensurePlayback(meta)) return schedule(3000);
+  // Prioritize the transcript over optional comments and reactions.
+  const transcript = loadTranscript(meta);
   startSocial(meta);
-  loadTranscript(meta).finally(() => {
+  transcript.finally(() => {
     if (S.meta !== meta) return;
     const waitingForMP4 = S.hlsOnly && !meta.playback?.mp4;
     const waitingForTranscript = !S.transcriptLoaded && (["pending", "ready"].includes(meta.transcriptStatus) ||
@@ -768,7 +789,7 @@ function ensurePlayback(meta) {
   const pb = meta.playback || { mp4: true };
   if (!pb.mp4 && !pb.hls) { showStatus("Preparing video…"); return false; }
   statusEl.hidden = true; player.hidden = false; $("controls-row").hidden = false;
-  $("play-cover").hidden = false;
+  $("play-cover").hidden = !player.paused;
   const poster = $("poster");
   if (meta.hasThumbnail) {
     const preview = objectURL(S.base + "thumb.jpg");
@@ -777,7 +798,12 @@ function ensurePlayback(meta) {
   S.sourceSet = true;
   if (S.gatewayMedia) player.crossOrigin = "use-credentials";
   else player.removeAttribute("crossorigin");
-  if (pb.mp4) { player.src = objectURL(S.base + "video.mp4"); return true; }
+  if (pb.mp4) {
+    const src = objectURL(S.base + "video.mp4");
+    if (player.src !== src || player.error) player.src = src;
+    else if (player.readyState >= 1 && player.paused) playbackMetadataReady();
+    return true;
+  }
   S.hlsOnly = true;
   const playlist = objectURL(S.base + "video.m3u8");
   if (player.canPlayType("application/vnd.apple.mpegurl")) { player.src = playlist; return true; }

@@ -224,22 +224,27 @@ def render(source, storage_fragment=None, root=ROOT, *, staging_project=None, li
         web_host = urlsplit(client["webBase"]).hostname
         if web_host != urlsplit(client["viewerBase"]).hostname and web_host not in legacy_hosts:
             legacy_hosts = [*legacy_hosts, web_host]
+    viewer = (ROOT / "web/v.html").read_text(encoding="utf-8")
+    bucket_marker = 'data-storage-bucket=""'
+    if viewer.count(bucket_marker) != 1:
+        raise ValueError("missing early metadata bucket in web/v.html")
+    viewer = viewer.replace(bucket_marker, f'data-storage-bucket="{client["bucket"]}"')
     if legacy_hosts and client["webBase"] != client["viewerBase"]:
         canonical_host = urlsplit(client["viewerBase"]).hostname
         if canonical_host in legacy_hosts:
             raise ValueError("legacyViewerHosts cannot include the canonical viewer host")
-        viewer = (ROOT / "web/v.html").read_text(encoding="utf-8")
         marker = 'data-legacy-hosts="" data-canonical-base=""'
         if viewer.count(marker) != 1:
             raise ValueError("missing legacy redirect attributes in web/v.html")
         canonical_base = f'{client["viewerBase"]}/{client["viewerPath"]}/'
-        outputs["web/v-configured.html"] = viewer.replace(
+        viewer = viewer.replace(
             marker, f'data-legacy-hosts="{" ".join(legacy_hosts)}" data-canonical-base="{canonical_base}"'
         )
-        for hosting in deployment["hosting"]:
-            for rewrite in hosting.get("rewrites", []):
-                if rewrite["source"] == "/v/**":
-                    rewrite["destination"] = "/v-configured.html"
+    outputs["web/v-configured.html"] = viewer
+    for hosting in deployment["hosting"]:
+        for rewrite in hosting.get("rewrites", []):
+            if rewrite["source"] == "/v/**":
+                rewrite["destination"] = "/v-configured.html"
     deployment["storage"] = [{"target": "main", "rules": ".reel/firebase/storage.rules"}]
     deployment["firestore"] = [{"database": client["firestoreDatabase"], "rules": ".reel/firebase/firestore.rules"}]
     outputs["firebase.local.json"] = json.dumps(deployment, indent=2) + "\n"

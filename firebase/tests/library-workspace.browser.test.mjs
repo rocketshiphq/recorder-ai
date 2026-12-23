@@ -62,7 +62,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     await page.waitForURL(`https://example.test/notetaker-meetings#meetings/reel_${'a'.repeat(64)}`);
     await page.goto(`http://127.0.0.1:${server.address().port}/reel`);
     await page.locator('#nav-library').waitFor();
-    assert.equal(await page.title(), 'Screen recordings · Recorder AI');
+    assert.equal(await page.title(), 'Recorder AI');
     assert.equal(await page.locator('#nav-meetings').isVisible(), false);
     assert.equal(await page.locator('#nav-calendar').isVisible(), false);
     assert.equal(await page.locator('#other-product').getAttribute('href'), 'https://example.test/notetaker-meetings');
@@ -81,7 +81,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     assert.equal(await page.locator('#other-product').getAttribute('href'), `${hosted}/reel#library`);
     await page.locator('#other-product').click();
     await page.locator('#nav-library[aria-current="page"]').waitFor();
-    assert.equal(await page.title(), 'Screen recordings · Recorder AI');
+    assert.equal(await page.title(), 'Recorder AI');
     assert.equal(await page.locator('#nav-meetings').isVisible(), false);
     assert.equal(await page.locator('#other-product').getAttribute('href'), `${hosted}/reel#meetings`);
     await page.unroute('**/organization.json');
@@ -212,7 +212,7 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(k => k.includes('library-preview'))), false);
     await page.goto(`${hosted}/recorder`);
     await page.locator('#nav-library[aria-current="page"]').waitFor();
-    assert.equal(await page.title(), 'Screen recordings · Recorder AI');
+    assert.equal(await page.title(), 'Recorder AI');
     assert.equal(await page.locator('#nav-meetings').isVisible(), false);
     assert.equal(await page.locator('#other-product').getAttribute('href'), `${hosted}/notetaker-page`);
     // Old meeting links that land on the Recorder page move to the Notetaker page.
@@ -693,4 +693,148 @@ test('a protected embed offers the standalone viewer when its media cookie is bl
     assert.equal(await link.isVisible(), false);
     assert.equal(await page.locator('#player').getAttribute('src'), gateway + '/media/' + id + '/video.mp4');
   } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('the library overlaps playback lookup with navigation and skips locked transcripts', async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage();
+    const host = 'http://127.0.0.1:' + server.address().port;
+    const id = 'c'.repeat(32);
+    await page.route('https://www.gstatic.com/**', route => route.abort());
+    await page.route('**/library.js*', async route => {
+      const source = await readFile(join(web, 'library.js'), 'utf8');
+      await route.fulfill({ contentType: 'text/javascript', body: source + '\nwindow.playFixture = playRecording;' });
+    });
+    let locked = false, reads = [];
+    await page.route(/firebasestorage\.googleapis\.com/, route => {
+      const file = decodeURIComponent(new URL(route.request().url()).pathname).split('/').pop();
+      if (file === 'video.mp4') return route.abort();
+      reads.push(file);
+      const json = file === 'meta.json'
+        ? { locked, status: 'ready', title: 'Test clip', playback: { mp4: true }, transcriptStatus: 'ready' }
+        : { segments: [{ start: 0, end: 2, text: 'Fixture caption' }] };
+      return route.fulfill({ json, headers: { 'Access-Control-Allow-Origin': '*' } });
+    });
+    await page.goto(host + '/recorder');
+    await page.waitForFunction(() => !!window.playFixture);
+    const play = () => page.evaluate(id => {
+      const mount = document.createElement('meta');
+      mount.name = 'reel-share-base'; mount.content = '/v'; document.head.append(mount);
+      window.playFixture({ id, title: 'Test clip' });
+    }, id);
+    await play();
+    const frame = page.frameLocator('#inline-player iframe');
+    await frame.locator("#segments li").filter({ hasText: "Fixture caption" }).waitFor({ state: 'attached', timeout: 5000 });
+    assert.deepEqual(reads, ['meta.json', 'transcript.json']);
+    assert.equal(await page.locator('#inline-player iframe').evaluate(f => f.recordingRequests.size), 0);
+    await page.click('#close-player');
+    await page.locator("#inline-player iframe").waitFor({ state: "detached" });
+    reads = []; locked = true;
+    await play();
+    await frame.locator('#gate-password').waitFor({ state: 'attached', timeout: 5000 });
+    await frame.locator('#gate:not([hidden])').waitFor({ state: 'attached', timeout: 5000 });
+    assert.deepEqual(reads, ['meta.json']);
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('standalone viewer starts metadata before configuration and respects denied or locked shares', async () => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage();
+    const host = 'https://watch.example.test';
+    const id = 'a'.repeat(32);
+    const html = (await readFile(join(web, 'v.html'), 'utf8'))
+      .replace('data-storage-bucket=""', 'data-storage-bucket="example.test"')
+      .replace('<head>', '<head><meta name="reel-share-base" content="/recorderai/v">');
+    let status, locked, reads, releaseConfig;
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      const path = url.pathname;
+      if (url.hostname === 'firebasestorage.googleapis.com') {
+        const file = decodeURIComponent(path).split('/').pop();
+        reads.push(file);
+        if (file !== 'meta.json') return route.abort();
+        return route.fulfill({ status, json: { locked, status: 'ready', playback: { mp4: true } },
+          headers: { 'Access-Control-Allow-Origin': '*' } });
+      }
+      if (url.origin !== host) return route.abort();
+      if (path === '/recorderai/v/' + id) return route.fulfill({ contentType: 'text/html', body: html });
+      if (path === '/organization.json') {
+        await releaseConfig;
+        return route.fulfill({ json: { allowedEmailDomain: 'northwind.example', bucket: 'example.test',
+          authDomain: 'example.test', projectID: 'example-test', apiKey: 'test', viewerPath: 'v', firestoreDatabase: 'reel',
+          viewerBase: host, webBase: host, notesBaseURL: host + '/library', speechServiceURL: host,
+          deliveryServiceURL: host, meetingServiceURL: host } });
+      }
+      const body = await readFile(join(web, path)).catch(() => null);
+      return body ? route.fulfill({ body, contentType: types[extname(path)] }) : route.abort();
+    });
+    for (status of [200, 403, 404]) {
+      reads = []; locked = status === 200;
+      let resume;
+      releaseConfig = new Promise(resolve => { resume = resolve; });
+      const requested = page.waitForRequest(/meta\.json\?alt=media/, { timeout: 4000 });
+      await page.goto(host + '/recorderai/v/' + id, { waitUntil: 'commit' });
+      try { await requested; } finally { resume(); }
+      if (locked) await page.locator('#gate-password').waitFor({ timeout: 4000 });
+      else await page.locator('#title').filter({ hasText: /unavailable|not found|expired/i }).waitFor({ timeout: 4000 });
+      assert.deepEqual(reads, ['meta.json']);
+      assert.equal(await page.locator('#player').getAttribute('src'), null);
+    }
+  } finally { await browser.close(); }
+});
+
+test('standalone viewer paints supplied transcript before modules and reuses its validated data', async () => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  try {
+    const page = await browser.newPage();
+    const host = 'https://watch.example.test';
+    const id = 'd'.repeat(32);
+    const hostile = '<img src=x onerror=alert(1)> hello';
+    const meta = { id, schemaVersion: 2, status: 'ready', locked: false, expiresAt: null,
+      linkPreviewAllowed: true, transcriptStatus: 'ready', title: '<b>Recording</b>', playback: { mp4: true } };
+    const transcript = { id, schemaVersion: 1, segments: [{ start: 0, end: 2, text: hostile }] };
+    const html = (await readFile(join(web, 'v.html'), 'utf8'))
+      .replace('data-storage-bucket=""', 'data-storage-bucket="example.test"')
+      .replace('<head>', '<head><meta name="reel-share-base" content="/recorderai/v">')
+      .replaceAll('<link rel="stylesheet"', '<link rel="stylesheet" media="print" onload="this.media=&quot;all&quot;"')
+      .replace('<script type="application/json" id="viewer-initial">null</script>',
+        `<script type="application/json" id="viewer-initial">${JSON.stringify({ bucket: 'example.test', meta, transcript })}</script>`);
+    let releaseConfig;
+    const reads = [];
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.hostname === 'firebasestorage.googleapis.com') {
+        reads.push(decodeURIComponent(url.pathname).split('/').pop());
+        return route.abort();
+      }
+      if (url.origin !== host) return route.abort();
+      if (url.pathname === '/recorderai/v/' + id) return route.fulfill({ contentType: 'text/html', body: html });
+      if (url.pathname.endsWith('.css')) await releaseConfig;
+      if (url.pathname === '/organization.json') {
+        await releaseConfig;
+        return route.fulfill({ json: { allowedEmailDomain: 'northwind.example', bucket: 'example.test',
+          authDomain: 'example.test', projectID: 'example-test', apiKey: 'test', viewerPath: 'v', firestoreDatabase: 'reel',
+          viewerBase: host, webBase: host, notesBaseURL: host + '/library', speechServiceURL: host,
+          deliveryServiceURL: host, meetingServiceURL: host } });
+      }
+      const body = await readFile(join(web, url.pathname)).catch(() => null);
+      return body ? route.fulfill({ body, contentType: types[extname(url.pathname)] }) : route.abort();
+    });
+    let resume;
+    releaseConfig = new Promise(resolve => { resume = resolve; });
+    await page.goto(host + '/recorderai/v/' + id, { waitUntil: 'commit' });
+    const line = page.locator('#segments li').filter({ hasText: 'hello' });
+    await line.waitFor({ state: 'visible', timeout: 1000 });
+    assert.equal(await page.locator('#title').textContent(), meta.title);
+    assert.equal(await line.locator('img').count(), 0);
+    resume();
+    await page.locator('#segments li span').waitFor({ state: 'visible', timeout: 5000 });
+    await page.locator('#tab-overview').click();
+    await page.locator('#tab-transcript').click();
+    assert.equal(await page.locator('#segments li').count(), 1);
+    assert.deepEqual(reads.filter(file => file === 'meta.json' || file === 'transcript.json'), []);
+  } finally { await browser.close(); }
 });

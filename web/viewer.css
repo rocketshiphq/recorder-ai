@@ -1,3 +1,38 @@
+/* The player uses the same UI and heading faces with compact Latin files.
+   Load the full fonts for other scripts or if WOFF2 is unavailable. */
+@font-face {
+  font-family: "Viewer Sans";
+  src: url("./fonts/OpenSans-Variable-latin.woff2") format("woff2"),
+       url("./fonts/OpenSans-Variable.ttf") format("truetype");
+  font-weight: 300 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Viewer Sans";
+  src: url("./fonts/OpenSans-Variable.ttf") format("truetype");
+  font-weight: 300 800;
+  font-display: swap;
+  unicode-range: U+0180-02FF, U+0370-1FFF, U+2800-FEFE, U+FF00-FFFF;
+}
+@font-face {
+  font-family: "Viewer Serif";
+  src: url("./fonts/Spectral-SemiBold-latin.woff2") format("woff2"),
+       url("./fonts/Spectral-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Viewer Serif";
+  src: url("./fonts/Spectral-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-display: swap;
+  unicode-range: U+0180-02FF, U+0370-1FFF, U+2800-FEFE, U+FF00-FFFF;
+}
+.viewer-page {
+  --reel-font-ui: "Viewer Sans", system-ui, sans-serif;
+  --reel-font-heading: "Viewer Serif", Georgia, serif;
+}
+
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; background: var(--reel-canvas); color: var(--reel-text); font: 15px/1.5 var(--reel-font-ui); }

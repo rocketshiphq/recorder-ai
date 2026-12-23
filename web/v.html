@@ -16,12 +16,81 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <title>Recorder AI</title>
+  <meta name="application-name" content="Recorder AI">
+  <meta name="apple-mobile-web-app-title" content="Recorder AI">
+  <meta property="og:site_name" content="Recorder AI">
+  <link rel="preconnect" href="https://firebasestorage.googleapis.com" crossorigin>
+  <link rel="preconnect" href="https://firebasestorage.googleapis.com">
+  <script type="application/json" id="viewer-initial">null</script>
+  <script id="viewer-start" data-storage-bucket="">
+    // Start only the public metadata request while the viewer modules download.
+    // The viewer validates the exact URL and handles the password gate as usual.
+    (() => {
+      const tag = document.currentScript;
+      const bucket = tag.dataset.storageBucket;
+      if (!bucket || location.protocol !== "https:" || window !== window.top ||
+          location.hash.startsWith("#pending=") || new URLSearchParams(location.search).has("emulator")) return;
+      const legacy = document.querySelector("script[data-legacy-hosts]");
+      if (legacy?.dataset.legacyHosts.split(/\s+/).includes(location.hostname)) return;
+      const mount = document.querySelector('meta[name="reel-share-base"]')?.content;
+      const match = location.pathname.match(/^(.*)\/([a-z0-9]{16,40})\/?$/);
+      if (!match || (match[1] !== "/v" && match[1] !== mount)) return;
+      // A hosting adapter may include the same two public files in the page.
+      // Never take a storage URL, keyed path or HTML from a recording.
+      let initial;
+      try { initial = JSON.parse(document.getElementById("viewer-initial").textContent); } catch {}
+      const { meta, transcript } = initial || {};
+      const base = "https://firebasestorage.googleapis.com/v0/b/" + bucket + "/o/";
+      const file = name => base + encodeURIComponent("reel/v/" + match[2] + "/" + name) + "?alt=media";
+      if (initial?.bucket === bucket && meta?.id === match[2] && meta.schemaVersion === 2 &&
+          meta.status === "ready" && meta.locked === false && meta.expiresAt === null &&
+          meta.linkPreviewAllowed === true && !meta.trim && meta.transcriptStatus === "ready" &&
+          transcript?.id === match[2] && transcript.schemaVersion === 1 && Array.isArray(transcript.segments)) {
+        document.documentElement.classList.add("initial");
+        tag.initial = { meta, transcript, file };
+        tag.recordingRequests = new Map([
+          [file("meta.json"), Promise.resolve(meta)],
+          [file("transcript.json"), Promise.resolve(transcript)],
+        ]);
+        return;
+      }
+      tag.metadataURL = file("meta.json");
+      tag.metadata = fetch(tag.metadataURL + "&t=" + Date.now(), {
+        cache: "no-store", priority: "high", credentials: "omit", referrerPolicy: "no-referrer",
+      }).catch(() => null);
+    })();
+  </script>
+  <link rel="preload" href="/organization.json" as="fetch" crossorigin fetchpriority="high">
+  <link rel="modulepreload" href="/reel/whisper-languages.js?v=20261126-language">
+  <link rel="modulepreload" href="/reel/organization.js?v=20261121-public-signup">
+  <link rel="modulepreload" href="/reel/shared-title.js?v=20261105-parity2">
+  <link rel="modulepreload" href="/viewer.js?v=20261222-initial-share">
   <link rel="icon" href="/favicon.svg?v=20261210-brand" type="image/svg+xml">
   <link rel="modulepreload" href="/reel/firebase.js?v=20261121-public-signup">
   <link rel="modulepreload" href="/organization.js?v=20261202-notetaker-entry">
   <link rel="modulepreload" href="/reel/core.js?v=20261217-shared-transcript">
+  <style>
+    /* A host serving initial data can load the full stylesheets asynchronously. */
+    html.initial body { margin:0; font:14px/1.5 system-ui,sans-serif; background:#f5f2ec; color:#0d1b3e }
+    html.initial .bar { display:flex; align-items:center; height:68px; padding:0 32px; background:white }
+    html.initial .brand { color:inherit; font-size:21px; font-weight:700; text-decoration:none }
+    html.initial main { box-sizing:border-box; max-width:1600px; padding:28px 36px; margin:auto }
+    html.initial h1 { margin:0 0 18px; font:600 28px/1.25 Georgia,serif; overflow-wrap:anywhere }
+    html.initial .layout { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:28px }
+    html.initial .player-wrap { aspect-ratio:16/9; max-height:max(160px,calc(100dvh - 260px)); border-radius:14px; overflow:hidden; background:#080b13 }
+    html.initial video { width:100%; height:100% }
+    html.initial .actions, html.initial .tabs, html.initial .pane-head, html.initial .foot { display:none }
+    html.initial .segments { list-style:none; padding:16px; margin:0; border-radius:12px; background:white; max-height:65vh; overflow:auto }
+    html.initial .segments::before { content:"Transcript"; display:block; font-weight:600; margin-bottom:12px }
+    html.initial .segments li { display:grid; grid-template-columns:48px 1fr; gap:8px; padding:6px 0; overflow-wrap:anywhere }
+    @media (max-width:900px) { html.initial .layout { grid-template-columns:1fr; gap:12px } html.initial main { padding:16px } }
+    @media (prefers-color-scheme:dark) {
+      html.initial body { background:#080b13; color:#f5f2ec }
+      html.initial .bar, html.initial .segments { background:#121a2b }
+    }
+  </style>
   <link rel="stylesheet" href="/theme.css?v=20261210-brand">
-  <link rel="stylesheet" href="/viewer.css?v=20261210-brand">
+  <link rel="stylesheet" href="/viewer.css?v=20261222-compact">
 </head>
 <body class="viewer-page">
   <header class="bar">
@@ -143,6 +212,40 @@
     </section>
   </main>
   <footer class="foot muted small">Recorded with Recorder AI</footer>
-  <script type="module" src="/viewer.js?v=20261218-excerpt"></script>
+  <script>
+    // Paint useful text before the module graph, fonts and account UI arrive.
+    (() => {
+      const byId = id => document.getElementById(id);
+      const data = byId("viewer-start").initial;
+      if (!data) return;
+      const { meta, transcript, file } = data;
+      const styled = () => document.documentElement.classList.remove("initial");
+      const links = [...document.querySelectorAll('link[rel="stylesheet"]')];
+      Promise.all(links.map(link => new Promise(resolve => {
+        if (link.sheet) resolve();
+        else for (const event of ["load", "error"]) link.addEventListener(event, resolve, { once: true });
+      }))).then(styled);
+      setTimeout(styled, 4000);
+      byId("title").textContent = meta.title;
+      const list = byId("segments");
+      const lines = document.createDocumentFragment();
+      for (const segment of transcript.segments.slice(0, 32)) {
+        if (!Number.isFinite(segment?.start) || typeof segment.text !== "string") continue;
+        const li = document.createElement("li"), time = document.createElement("time");
+        const seconds = Math.max(0, Math.floor(segment.start));
+        time.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+        li.append(time, document.createTextNode(segment.text));
+        lines.append(li);
+      }
+      if (lines.childElementCount) list.replaceChildren(lines);
+      const video = byId("player");
+      if (meta.hasThumbnail) video.poster = file("thumb.jpg");
+      if (meta.playback?.mp4) {
+        video.src = file("video.mp4");
+        video.hidden = false;
+      }
+    })();
+  </script>
+  <script type="module" src="/viewer.js?v=20261222-initial-share"></script>
 </body>
 </html>

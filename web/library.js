@@ -239,7 +239,7 @@ function updateView() {
   else if (calendarView && calendar) calendar.refresh();
   if (wasNotetaker && !notetaker && validUser(currentUser)) { refresh(); loadMeetings(); }
   el("search").placeholder = meetingsView ? "Search meetings" : "Search recordings";
-  document.title = `${title} · ${productName()}`;
+  document.title = title === "Screen recordings" ? productName() : `${title} · ${productName()}`;
   for (const [id, selected] of [["nav-library", !meetingsView && !calendarView && !isPinned() && !isArchived() && !selectedFolder()], ["nav-meetings", meetingsView && !isTasks() && !isConnect()], ["nav-tasks", isTasks()], ["nav-connect", isConnect()], ["nav-calendar", calendarView], ["nav-pinned", isPinned()], ["nav-archive", isArchived()]]) {
     // Use a fragment when returning from another tab so the browser keeps the active session.
     el(id).href = fixedNotetaker && id === "nav-meetings" ? new URL("#meetings", location.href).href : libraryURL(id.slice(4));
@@ -299,6 +299,24 @@ function playRecording(r, trigger) {
   playerOrigin = url.origin;
   const frame = document.createElement("iframe");
   frame.title = `Play ${r.title}`; frame.src = url.href;
+  // Overlap the public lookup with iframe navigation. Only the selected
+  // same-origin frame can consume this click's responses, once each.
+  if (url.origin === location.origin) {
+    const requests = new Map();
+    frame.recordingRequests = requests;
+    const start = file => {
+      const href = downloadURL(r.id, file, null, CLOUD_CONFIG);
+      const request = fetch(href + "&t=" + Date.now(), { cache: "no-store", priority: "high" })
+        .then(async response => response.ok ? await response.json() : null).catch(() => null);
+      requests.set(href, request);
+      return request;
+    };
+    start(File.meta).then(meta => {
+      if (frame.isConnected && meta?.status === "ready" && meta.locked === false && meta.transcriptStatus === "ready") {
+        start(File.transcriptJSON);
+      }
+    });
+  }
   frame.allow = "autoplay; fullscreen; picture-in-picture"; frame.allowFullscreen = true;
   el("inline-player").replaceChildren(frame);
   dialog.showModal();

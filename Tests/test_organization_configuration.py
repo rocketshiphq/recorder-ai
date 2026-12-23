@@ -341,12 +341,12 @@ class OrganizationConfigurationTests(unittest.TestCase):
                 render(source, root=root)
                 deployment = json.loads((root / "firebase.local.json").read_text())
                 rewrites = deployment["hosting"][0]["rewrites"]
-                destination = "/v-configured.html" if enabled else "/v.html"
-                self.assertIn({"source": "/v/**", "destination": destination}, rewrites)
-                configured = root / "web/v-configured.html"
-                self.assertEqual(configured.exists(), enabled)
+                self.assertIn({"source": "/v/**", "destination": "/v-configured.html"}, rewrites)
+                html = (root / "web/v-configured.html").read_text()
+                self.assertIn(f'data-storage-bucket="{config["bucket"]}"', html)
+                if not enabled:
+                    self.assertIn('data-legacy-hosts="" data-canonical-base=""', html)
                 if enabled:
-                    html = configured.read_text()
                     self.assertIn(f'data-legacy-hosts="{" ".join(hosts)}"', html)
                     self.assertIn('data-canonical-base="https://watch.northwind.example/recordings/"', html)
 
