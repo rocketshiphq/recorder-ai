@@ -136,12 +136,13 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     store, bucket, record, _, _, deliveries = setup
     key = 'executions/' + record['execution_id']
     saved, gen = store.load(key)
-    saved.update(provider='meet', captions_generation=4)
+    saved.update(provider='meet', captions_generation=4,
+                 attendee_names={record['owner_email']: 'Avery Stone'})
     store.cas(key, saved, gen)
     name = record['output_prefix'] + 'captions.json'
     artifact = {'schema_version': 1, 'execution_id': record['execution_id'], 'provider': 'meet',
                 'status': 'captured', 'turns': [{'start': 0, 'end': .009, 'text': 'A clear decision',
-                'speaker_name': 'Avery', 'source': 'google_meet_caption'}]}
+                'speaker_name': 'avery stone', 'source': 'google_meet_caption'}]}
     bucket.objects[name] = (json.dumps(artifact).encode(), 4)
     summary_turns = []
     def summarize(text, *args, **kwargs):
@@ -152,8 +153,9 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     assert run(setup) == 'processing'
     assert run(setup) == 'processing'
     transcript = json.loads(bucket.objects[record['output_prefix'] + 'transcript.json'][0])
-    assert transcript['segments'][0]['speaker_name'] == 'Avery'
-    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\nAvery: A clear decision')
+    assert transcript['segments'][0]['speaker_name'] == 'avery stone'
+    assert transcript['segments'][0]['speaker_roster_name'] == 'Avery Stone'
+    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\navery stone: A clear decision')
     # Later revisions or a caption upload cannot rewrite an immutable transcript.
     bucket.objects[name] = (b'{}', 5)
     assert run(setup) == 'processing'
@@ -224,6 +226,66 @@ def test_attendee_hints_use_execution_snapshot_or_legacy_calendar_context(setup,
     assert keywords == speech.attendee_keywords([owner], expected)
     assert keywords
     assert 'attendee_names' not in deliveries[0][0]
+
+
+@pytest.mark.parametrize('additions', [{'bo@northwind.example': 'Bo Novak'}, {}])
+def test_directory_hints_are_frozen_once_before_transcription(setup, monkeypatch, additions):
+    import calendar_runtime
+    import speech
+
+    store, _, record, _, _, deliveries = setup
+    owner = record['owner_email']
+    bo = 'bo@northwind.example'
+    event_key = 'calendar/' + digest(owner)
+    state, generation = store.load(event_key)
+    state['events'][record['event_id']].update(calendar_id='primary', provider_event_id='provider-event',
+                                             participant_roster=[owner, bo])
+    store.cas(event_key, state, generation)
+    execution_key = 'executions/' + record['execution_id']
+    saved, generation = store.load(execution_key)
+    saved.update(provider='meet', attendees=[owner, bo], attendee_names={owner: 'Calendar Owner'})
+    store.cas(execution_key, saved, generation)
+    lookups, keywords, summaries = [], [], []
+
+    def directory_lookup(record, event, names):
+        lookups.append(names)
+        return additions
+
+    def transcribe(wav, language, title, hints, previous):
+        keywords.extend(hints)
+        return {'text': 'A clear decision'}
+
+    def summarize(text, title, attendees, *, attendee_names, default_owner=None):
+        summaries.append(attendee_names)
+        return {'summary': 'The decision', 'has_meeting_content': True}
+
+    monkeypatch.setattr(calendar_runtime, 'directory_attendee_names', directory_lookup)
+    monkeypatch.setattr(speech, 'transcribe_audio', transcribe)
+    monkeypatch.setattr(speech, 'summarize_text', summarize)
+    expected = {owner: 'Calendar Owner', **additions}
+    assert run(setup) == 'processing'
+    saved, _ = store.load(execution_key)
+    assert saved['attendee_names'] == {owner: 'Calendar Owner'}
+    assert saved['processing_attendee_names'] == expected
+    assert keywords == speech.attendee_keywords([owner, bo], expected)
+    assert run(setup) == 'processing'
+    assert run(setup) == 'processing'
+    assert run(setup) == 'delivered'
+    assert lookups == [{owner: 'Calendar Owner'}]
+    assert summaries == [expected]
+    assert deliveries[0][0]['attendees'] == [owner, bo]
+    assert 'processing_attendee_names' not in deliveries[0][0]
+
+
+def test_existing_transcription_steps_do_not_fetch_directory_names(setup, monkeypatch):
+    import calendar_runtime
+
+    assert run(setup) == 'processing'
+    monkeypatch.setattr(calendar_runtime, 'directory_attendee_names',
+                        lambda *_: pytest.fail('must not re-enrich historical processing steps'))
+    assert run(setup) == 'processing'
+    assert run(setup) == 'processing'
+    assert run(setup) == 'delivered'
 
 
 def test_cloud_chunk_records_actual_transcription_model(setup):
@@ -569,7 +631,8 @@ def test_slack_retry_outbox_uses_delay_and_preserves_primary_status(setup, monke
     assert saved['processing_status'] == saved['notion_status'] == 'delivered'
 
 
-def test_failed_capture_requires_recovery_and_never_delivers_recovered_notes(setup):
+def test_failed_capture_requires_recovery_and_never_delivers_recovered_notes(setup, monkeypatch):
+    monkeypatch.setattr('attendee_copy.cloud_copy', lambda *args: pytest.fail('recovery cannot send copies'))
     store, bucket, record, _, _, deliveries = setup
     key = 'executions/' + record['execution_id']
     saved, gen = store.load(key)
@@ -578,7 +641,7 @@ def test_failed_capture_requires_recovery_and_never_delivers_recovered_notes(set
     with pytest.raises(ValueError, match='unavailable for processing'):
         run(setup)
     saved, gen = store.load(key)
-    saved.update(recover_partial=True, processing_status='processing')
+    saved.update(recover_partial=True, processing_status='processing', attendee_copy_pending=True)
     store.cas(key, saved, gen)
     assert [run(setup) for _ in range(4)] == ['processing', 'processing', 'processing', 'recovered']
     saved, _ = store.load(key)

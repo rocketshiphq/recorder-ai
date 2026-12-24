@@ -186,14 +186,20 @@ test('relay accepts schedule metadata only from the configured origin and record
       }, configuredManifest);
       await page.addScriptTag({ path: path.join(extensionDir, 'organization.js') });
       await page.addScriptTag({ path: path.join(extensionDir, 'reel-relay.js') });
-      const count = await page.evaluate(() => {
-        const data = { type: 'REEL_MEETING_SCHEDULE', uid: 'user-a', consent_mode: 'ask', events: [] };
+      const relayed = await page.evaluate(() => {
+        const data = { type: 'REEL_MEETING_SCHEDULE', uid: 'user-a', consent_mode: 'ask', events: [{
+          capture_provider:'cloud', local_fallback_allowed:true, capture_stale:true, audio_warning:'prolonged_silence',
+          join_url:'https://meet.google.com/abc-defg-hij', attendees:['guest@example.com'],
+        }] };
         for (const origin of ['https://elsewhere.example', location.origin]) {
           window.dispatchEvent(new MessageEvent('message', { source: window, origin, data }));
         }
-        return window.relayed.length;
+        return JSON.parse(JSON.stringify(window.relayed));
       });
-      assert.equal(count, expected);
+      assert.equal(relayed.length, expected);
+      if (expected) assert.deepEqual(relayed[0].events,[{
+        capture_provider:'cloud',local_fallback_allowed:true,capture_stale:true,audio_warning:'prolonged_silence',
+      }]);
     }
   } finally {
     await browser.close();
@@ -208,6 +214,41 @@ test('manifest permissions cover each parser-supported provider path and no unre
   for (const pathPattern of ['/j/*', '/wc/*', '/l/meetup-join/*', '/meet/*']) {
     assert.ok(manifest.host_permissions.some(pattern => pattern.endsWith(pathPattern)), `missing ${pathPattern}`);
   }
+});
+
+test('a silence advisory opens status only and dismissal still allows a later technical recovery prompt', async () => {
+  const { chromium } = await import(playwrightEntry);
+  const browser = await chromium.launch({headless:true});
+  try {
+    const page = await browser.newPage();
+    await page.route('https://meet.google.com/**', route => route.fulfill({ contentType:'text/html', body:'<button aria-label="Leave call">Leave</button>' }));
+    await page.goto('https://meet.google.com/abc-defg-hij');
+    await page.evaluate(value => {
+      Object.defineProperty(navigator,'platform',{get:()=> 'Win32'});
+      window.open = url => { window.opened = url; };
+      window.issue = {warning:'prolonged_silence'};
+      window.chrome = {runtime: {getManifest: () => value, sendMessage: async () => ({id:'a'.repeat(64),...window.issue})}};
+    }, configuredManifest);
+    for (const script of manifest.content_scripts[0].js) await page.addScriptTag({path:path.join(extensionDir,script)});
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText(/No sound detected/).waitFor();
+    assert.equal(await dialog.getByRole('button', {name:/Take notes|Ask to join/}).count(),0);
+    await dialog.getByRole('button', {name:'Check recording status'}).click();
+    assert.equal(await page.evaluate(()=>window.opened), 'https://record.northwind.example/notetaker#calendar-meeting='+'a'.repeat(64));
+    await page.evaluate(() => {
+      window.issue = {warning:'failed'};
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await dialog.getByText(/couldn’t record the full meeting/).waitFor();
+    assert.equal(await dialog.getByRole('button', {name:/Take notes|Ask to join/}).count(),0);
+    assert.equal(await dialog.getByRole('button', {name:'Check recording status'}).count(),1);
+    await page.evaluate(() => {
+      window.issue = {failure:'capture_interrupted'};
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await dialog.getByText(/Recording stopped early/).waitFor();
+    assert.equal(await dialog.getByRole('button', {name:'Take notes on this PC'}).count(),1);
+  } finally { await browser.close(); }
 });
 
 test('admission failure in an attended room offers explicit local capture once and never requests bot entry', async () => {

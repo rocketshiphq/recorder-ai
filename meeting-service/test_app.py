@@ -452,6 +452,7 @@ def test_same_site_media_uses_scoped_cookie_ranges_and_legacy_playlist_paths(mon
     database = object()
     monkeypatch.setattr(app, "protected_share_firestore", lambda: database)
     monkeypatch.setattr(app, "protected_room_is_current", lambda _id, _room: True)
+    monkeypatch.setattr(app, "require_current_team_session", lambda *_: None)
     monkeypatch.setattr(app, "_verified_token", lambda token, _project: {
         "iss": f"https://securetoken.google.com/{_project}", "aud": _project,
         "sub": "existing-google-uid", "email": "reader@example.com", "email_verified": token == "valid",
@@ -504,6 +505,7 @@ def test_owner_object_status_resolves_absent_optional_files_without_cross_owner_
     monkeypatch.setenv("REEL_PROTECTED_SHARE_BUCKET", "example-reel-media")
     monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
     monkeypatch.setenv("REEL_FIREBASE_PROJECT", project)
+    monkeypatch.setattr(app, "require_current_team_session", lambda *_: None)
     monkeypatch.setattr(app, "_verified_token", lambda token, _project: {
         "iss": f"https://securetoken.google.com/{project}", "aud": project, "sub": token,
         "email": "internal@example.com", "email_verified": True,
@@ -632,6 +634,7 @@ def test_firebase_verifier_receives_google_auth_transport(monkeypatch):
         observed.update(token=token, request=auth_request, audience=audience)
         return claims
 
+    monkeypatch.setattr("app.require_current_team_session", lambda *_: None)
     monkeypatch.setattr(id_token, "verify_firebase_token", verifier)
     monkeypatch.setenv("REEL_ALLOWED_EMAILS", "owner@example.com")
     assert verify_firebase("firebase-token") == claims
@@ -658,6 +661,7 @@ def test_second_organization_uses_configured_firebase_project_and_origins(monkey
         audiences.append(audience)
         return claims
 
+    monkeypatch.setattr("app.require_current_team_session", lambda *_: None)
     monkeypatch.setattr(id_token, "verify_firebase_token", verifier)
     client = create_app(store=FakeStore()).test_client()
     assert client.get("/meetings", headers={"Authorization": "Bearer token"}).json == {"meetings": []}
@@ -887,3 +891,32 @@ def test_private_meeting_sync_is_owner_only_resumable_and_separate_from_delivery
     claims["sub"] = "firebase-uid"
     assert client.delete(path[:-8], headers=headers).status_code == 200
     assert not any(key.startswith("private-meetings/") for key in store.data)
+
+
+def test_team_session_is_current_for_meetings_and_recordings(monkeypatch):
+    from app import verified_share_user
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
+    monkeypatch.setenv("REEL_ALLOWED_EMAILS", "owner@example.com")
+    claims = dict(iss="https://securetoken.google.com/demo-reel", aud="demo-reel", sub="uid",
+                  email_verified=True, email="owner@example.com", auth_time=100, iat=125, exp=4102444800)
+    signature = Mock(return_value=claims)
+    monkeypatch.setattr("google.oauth2.id_token.verify_firebase_token", signature)
+    account = dict(localId="uid", email=claims["email"], emailVerified=True, validSince="100")
+    lookup = Mock(return_value=account)
+    monkeypatch.setattr("reel_organization._team_account", lookup)
+    client = create_app(store=FakeStore()).test_client()
+    auth = "Bearer " + uuid.uuid4().hex
+    headers = {"Authorization": auth}
+    assert client.get("/meetings", headers=headers).status_code == 200
+    assert verified_share_user(auth) == "uid"
+    account["validSince"] = "101"
+    assert client.get("/meetings", headers=headers).status_code == 401
+    with pytest.raises(BridgeError) as error:
+        verified_share_user(auth)
+    assert error.value.status == 401
+    lookup.side_effect = TimeoutError("private error")
+    response = client.get("/meetings", headers=headers)
+    assert response.status_code == 401 and b"private" not in response.data
+    assert signature.call_count == 1 and lookup.call_count == 5

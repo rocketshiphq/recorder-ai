@@ -25,6 +25,17 @@ const messages = {
 };
 const keys = ['ownerUserID','expectedOwnerUserID','autoJoin','participantConsent','systemAudioConsent','automaticMicrophone','meetingReminders','localTranscription','attendedCountdown','attendedAdHoc','selection'];
 const selectionKey = value => JSON.stringify({useAll:value.useAll,ids:[...new Set(value.ids)].sort()});
+const recordingIssueText = {
+  lobby_denied:'The host denied Notetaker AI entry.',
+  lobby_timeout:'The host didn’t respond to the admission request.',
+  auth:'Notetaker AI couldn’t sign in. Recording hasn’t started.',
+  startup:'Notetaker AI couldn’t start recording.',
+  capture_interrupted:'Recording stopped early. Part of this meeting may be missing.',
+  pending:'Recording hasn’t started. Check whether the host needs to admit Notetaker AI.',
+  prolonged_silence:'No sound detected for 90 seconds. Check the meeting audio.',
+  capture_stale:'Recording status is out of date. Check whether Notetaker AI is still in the call.',
+  failed:'Notetaker AI couldn’t record the full meeting. Check the recording status.',
+};
 
 export function desktopLaunchAction(args = []) {
   let action = null;
@@ -106,7 +117,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
   const activeLocalSummaries=new Set();
   let settingsTail=Promise.resolve(),disposePromise=null, lastSavedRecording=null;
   let calendars=[],meetings=[],calendarOwner=null,routingUnavailable=false,recoveryFailures=[],terminalOutcomes=[],
-    recoveryCandidates=new Map(),resumeCandidateMap=new Map(),resumeCandidates=[],activeContinuation=null,
+    resumeCandidateMap=new Map(),resumeCandidates=[],activeContinuation=null,
     pendingContinuationClaims=new Set();
   const completedContinuations=new Set();
   const routingMessage='Cloud routing could not be checked. Local Meet and Teams joins are paused. Zoom can continue.';
@@ -123,7 +134,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     // Do not surface a previous owner's meeting state while cancellation is saving.
     const currentStatus = !status.ownerUserID || status.ownerUserID === profile?.userID;
     const phase = currentStatus ? status.phase : 'idle';
-    const currentSettings = settings();
+    const currentSettings = {...settings(),autoJoin:false};
     const needsRecordingAudio = ['idle','scheduled'].includes(phase) && currentSettings.autoJoin &&
       typeof currentSettings.automaticMicrophone !== 'boolean';
     const messageKey = currentStatus && ['attended_starting','microphone_unavailable'].includes(status.reason)
@@ -158,7 +169,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     generation++; settingsRevision++; cache=null; calendarController?.abort(); calendarController=null;
     reminderScheduler?.update({owner:null,reminders:false,meetings:[]});
     calendars=[];meetings=[];calendarOwner=null;routingUnavailable=false;recoveryFailures=[];resumeCandidates=[];terminalOutcomes=[];
-    recoveryCandidates.clear();resumeCandidateMap.clear();error=null;settingsCache=null;
+    resumeCandidateMap.clear();error=null;settingsCache=null;
   }
   async function calendarDiscover(args) {
     if (args.signal?.aborted) throw Error('Calendar refresh cancelled.');
@@ -180,7 +191,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
       if (hasCalendarResult) cache={ownerUserID:result.ownerUserID,ownerEmail:profile.email,key,at:Date.now(),result};
     }
     // Google discovery can be cached briefly; cloud ownership must be fresh before each coordinator refresh/join.
-    const routed=await routeGoogleMeetings({auth,snapshot:result,localCalendar:usingOutlook(),routingURL:org && org.meetingServiceURL + '/calendar/desktop',fetch:fetcher,signal:args.signal,now:args.now,pastedLink:args.pastedLink});
+    const routed=await routeGoogleMeetings({auth,snapshot:result,localCalendar:usingOutlook(),routingURL:org && org.meetingServiceURL + '/calendar/desktop?bot_first=1',fetch:fetcher,signal:args.signal,now:args.now,pastedLink:args.pastedLink});
     if (args.signal?.aborted || version !== generation || profile?.userID !== auth.getProfile()?.userID
       || profile?.email !== auth.getProfile()?.email) throw Error('The calendar account changed.');
     routingUnavailable=routed.routingUnavailable;
@@ -197,8 +208,6 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
         return {...item,occurrenceKey,recording,alreadyCompleted:occurrenceKey?store.hasCompleted({ownerUserID:result.ownerUserID,occurrenceKey}):false};
       }).filter(item=>!item.alreadyCompleted||item.recording);
     resumeCandidateMap=new Map(resumeCandidates.map(item=>[item.eventID,item]));
-    recoveryCandidates=new Map(resumeCandidates.filter(item=>['lobby_denied','lobby_timeout'].includes(item.failureCategory))
-      .map(item=>[item.eventID,item]));
     error=routingUnavailable ? routingMessage : null;
     return {...routed,recoveryFailures:availableRecovery,resumeCandidates};
   }
@@ -229,7 +238,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
       return body?.status===state;
     } finally { clearTimeout(timer); }
   }
-  let attendedMonitor, attendedRouting, attendedPolling=false, readinessPending=false, nextReadinessAt=0;
+  let attendedMonitor, attendedPolling=false;
   async function blocksScheduled(url) {
     if (!attendedMonitor || !attendedContext()) return false;
     if (attendedMonitor.blocks(url)) return true;
@@ -251,10 +260,13 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     return profile.userID+'|'+generation+'|'+settingsRevision;
   }
   const coordinator=configured ? createCoordinator({auth, calendar:{discover:calendarDiscover},
-    getSettings:()=>manualCapture?.isActive?.() ? {...settings(),autoJoin:false} : settings(),
+    // Scheduled desktop entry would open the meeting as the signed-in person.
+    // Calendar automation belongs to the cloud Notetaker AI bot. Keep local
+    // meeting entry behind the explicit Join action.
+    getSettings:()=>({...settings(),autoJoin:false}),
     blocksScheduled,hasCompleted:args=>store.hasCompleted(args),markCompleted:args=>store.markCompleted(args),reportDesktopState}) : null;
   if (attended && coordinator) {
-    const routing=attendedRouting=attended.createRouting({auth,org,discover,settings,fetch:fetcher});
+    const routing=attended.createRouting({auth,org,discover,settings,fetch:fetcher});
     attendedMonitor=createAttendedMonitor({discover:attended.discover,prompt:attended.prompt,context:attendedContext,
       microphonePreference:()=>settings().automaticMicrophone,
       resolve:async call=>{
@@ -285,15 +297,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
     emit();
     void processor?.resume().catch(()=>{});
   });
-  function publishAttendedReadiness() {
-    if (!attendedRouting?.ready || readinessPending || Date.now()<nextReadinessAt ||
-      !attendedContext() || !auth.getProfile()?.calendarConnected || usingOutlook()) return;
-    nextReadinessAt=Date.now()+19_000;
-    readinessPending=true;
-    void attendedRouting.ready().catch(()=>{}).finally(()=>{readinessPending=false;});
-  }
   async function pulse() {
-    publishAttendedReadiness();
     if (!configured || closed || closing) return;
     void attendeeCopies?.resume().catch(()=>{});
     if(activeContinuation?.releasePending) await releaseContinuation({...activeContinuation,stopReason:activeContinuation.releaseStopReason??'unknown'});
@@ -311,29 +315,42 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
       try {
         const result=await calendarDiscover({auth,selection:settings().selection,now:new Date(),signal:controller.signal});
         if (closed || closing || version!==generation || profile.userID!==auth.getProfile()?.userID) return;
-        reminderScheduler?.update({owner:profile.userID,reminders:settings().meetingReminders,meetings:result.meetings,at:new Date()});
         calendarOwner=profile.userID;
         calendars=result.calendars.map(({id,title,primary})=>({id,title,primary:primary===true}));
         recoveryFailures=Array.isArray(result.recoveryFailures)?result.recoveryFailures:[];
         resumeCandidates=Array.isArray(result.resumeCandidates)?result.resumeCandidates:[];
         terminalOutcomes=Array.isArray(result.terminalOutcomes)?result.terminalOutcomes:[];
         const visibleMeetings=result.meetings.map(({id,title,start,end,platform})=>({id,title,start,end,platform}));
-        for(const failure of recoveryFailures) {
-          const meeting=failure?.meeting;
-          if(meeting && !visibleMeetings.some(item=>item.id===meeting.id))
-            visibleMeetings.push({id:meeting.id,title:meeting.title,start:meeting.start,end:meeting.end,platform:meeting.platform});
+        const recordingIssues=[];
+        for(const issue of [...recoveryFailures,...(result.recordingWarnings??[])]) {
+          const {eventID,candidate:meeting}=issue;
+          if(!meeting || eventID===activeContinuation?.eventID || completedContinuations.has(`${profile.userID}:${eventID}`)) continue;
+          const kind=issue.warning??issue.failureCategory;
+          const message=recordingIssueText[kind];
+          visibleMeetings.push({id:meeting.id,title:meeting.title,start:meeting.start,end:meeting.end,platform:meeting.platform,
+            recordingIssue:{eventID,message}});
+          // A fresh, exact calendar match is enough for a status alert. Only an
+          // already observed call gets the specific failure reason in Windows.
+          if(profile.calendarConnected && !usingOutlook() && settings().ownerUserID===profile.userID && !attended?.suspended?.()) {
+            const brief=issue.failureCategory && !attendedMonitor?.isAttending(meeting.joinURL)
+              ? recordingIssueText.failed : message;
+            recordingIssues.push({eventID,kind,message:brief});
+          }
         }
+        reminderScheduler?.update({owner:profile.userID,reminders:settings().meetingReminders,meetings:result.meetings,
+          recordingIssues,at:new Date()});
         for(const candidate of resumeCandidates) {
           const meeting=candidate?.meetingID&&candidate.candidate;
           if(meeting && !visibleMeetings.some(item=>item.id===candidate.meetingID))
-            visibleMeetings.push({id:candidate.meetingID,title:meeting.title,start:meeting.start,end:meeting.end,platform:meeting.platform});
+            visibleMeetings.push({id:candidate.meetingID,title:meeting.title,start:meeting.start,end:meeting.end,platform:meeting.platform,
+              cloudManaged:true});
         }
         meetings=visibleMeetings;
         error=result.routingUnavailable ? routingMessage : null;emit(); await coordinator.refresh(); await coordinator.tick();
       } catch {
         if (closed || closing || version!==generation) return;
         cache=null;calendars=[];meetings=[];recoveryFailures=[];resumeCandidates=[];terminalOutcomes=[];
-        recoveryCandidates.clear();resumeCandidateMap.clear();
+        resumeCandidateMap.clear();
         reminderScheduler?.update({owner:profile?.userID,reminders:false,meetings:[]});
         error=usingOutlook()?'Open classic Outlook with the same work account, then refresh.':'Could not refresh your calendar. Reconnect Google Calendar or try again.';
         await coordinator.cancel();emit();
@@ -427,16 +444,16 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
         let continuationData=null, continuationClaim=null, takeID=null;
         if(linked) {
           const eventID=continuationRequested?payload.continuationEventID:payload.resumeEventID;
-          if(!/^[a-f0-9]{64}$/.test(eventID) || payload.participantsConfirmed!==true
+          if(!/^[a-f0-9]{64}$/.test(eventID) || payload.participantsConfirmed!==true || payload.consentConfirmed!==true
             || !settings().participantConsent || !settings().systemAudioConsent || usingOutlook())
             throw Error('Confirm participant permission and choose a current Google Calendar meeting to continue.');
           if(activeContinuation) throw Error('Another local continuation is already active.');
-          const version=generation;cache=null;await pulse();
+          const version=generation,revision=settingsRevision;cache=null;await pulse();
           if(version!==generation || requireOwner()!==ownerID) throw Error('Your account or calendar changed. Refresh and try again.');
           const candidate=resumeCandidateMap.get(eventID);
           if(!candidate || Date.parse(candidate.candidate?.start)>Date.now() || Date.parse(candidate.candidate?.end)<=Date.now())
             throw Error('This meeting is no longer available for local continuation. Refresh your meetings.');
-          if(continuationRequested&&!['lobby_denied','lobby_timeout'].includes(candidate.failureCategory))
+          if(continuationRequested&&!candidate.failureCategory)
             throw Error('This cloud failure cannot be continued as a linked meeting note. Refresh your meetings.');
           if(resumeRequested&&(!candidate.recording?.id||!candidate.occurrenceKey
             ||typeof store.getCompletedRecordingForOccurrence!=='function'))
@@ -444,14 +461,17 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
           if(continuationRequested&&candidate.recording?.id)
             throw Error('A saved local note already exists. Choose Resume local note to append this take.');
           const token=await auth.getIdToken();
-          if(version!==generation || requireOwner()!==ownerID) throw Error('Your account or calendar changed. Refresh and try again.');
+          if(version!==generation || revision!==settingsRevision || requireOwner()!==ownerID) throw Error('Your account or calendar changed. Refresh and try again.');
+          if(activeContinuation || pendingContinuationClaims.size || manualCapture.isActive())
+            throw Error('Another local recording is already active.');
           const claimID=randomUUID();
           const recordingID=resumeRequested?candidate.recording.id:randomBytes(16).toString('hex');
           const occurrenceKey=candidate.occurrenceKey??meetingOccurrenceKey(candidate.candidate);
           if(!occurrenceKey) throw Error('The calendar occurrence could not be verified for local recording.');
           takeID=resumeRequested?randomBytes(16).toString('hex'):null;
           continuationClaim={eventID,claimID,ownerUserID:ownerID,recordingID,token,
-            meetingID:candidate.meetingID,meeting:candidate.candidate,occurrenceKey,
+            meetingID:candidate.meetingID,meeting:candidate.privateLocalOnly
+              ? {...candidate.candidate,privateLocalOnly:true,attendeeEmails:[]} : candidate.candidate,occurrenceKey,
             ...(resumeRequested?{resumeRecordingID:recordingID,resumeOccurrenceKey:occurrenceKey,resumeTakeID:takeID}:{})};
           const pendingKey=`${ownerID}:${claimID}`;
           pendingContinuationClaims.add(pendingKey);
@@ -473,6 +493,11 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
             }
             activeContinuation=continuationClaim;
           } finally { pendingContinuationClaims.delete(pendingKey); }
+          if(version!==generation || revision!==settingsRevision || auth.getProfile()?.userID!==ownerID
+            || closing || closed || Date.parse(continuationClaim.meeting.end)<=Date.now()) {
+            await releaseContinuation({...continuationClaim,stopReason:'permission_revoked'});
+            throw Error('The meeting, account or recording permission changed. Refresh and try again.');
+          }
           continuationData={eventID,claimID};
         } else if(payload.participantsConfirmed!==undefined) throw Error('Participant attestation requires a verified calendar continuation.');
         const meetingPhase=coordinator?.getState()?.phase ?? 'idle';
@@ -485,9 +510,10 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
             consentConfirmed:payload.consentConfirmed,includeMicrophone:payload.includeMicrophone ?? false,
             highlightClicks:payload.highlightClicks ?? true,
             ...(linked?{meeting:continuationClaim.meeting,continuation:continuationData,
-              recordingID:continuationClaim.recordingID,participantsConfirmed:true,
+              participantsConfirmed:true,
               ...(resumeRequested?{resumeRecordingID:continuationClaim.resumeRecordingID,
-                resumeOccurrenceKey:continuationClaim.resumeOccurrenceKey,resumeTakeID:continuationClaim.resumeTakeID}:{})}:{})});
+                resumeOccurrenceKey:continuationClaim.resumeOccurrenceKey,resumeTakeID:continuationClaim.resumeTakeID}
+                :{recordingID:continuationClaim.recordingID})}:{})});
           if(linked) completedContinuations.add(`${ownerID}:${continuationClaim.eventID}`);
         } catch(error) {
           if(continuationClaim) await releaseContinuation({...continuationClaim,stopReason:'capture_failed'});
@@ -583,8 +609,9 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
           || typeof payload.selection?.useAll!=='boolean' || !Array.isArray(payload.selection.ids)
           || payload.selection.ids.length>250 || payload.selection.ids.some(value=>typeof value!=='string'||!value||value.length>1024))
           throw Error('Invalid recording settings.');
+        const requestedScheduledEntry=payload.autoJoin===true;
         const automaticMicrophone=payload.automaticMicrophone ?? settings().automaticMicrophone;
-        const next={ownerUserID:id,...(source==='outlook'?{calendarSource:source}:{}),autoJoin:payload.autoJoin && payload.participantConsent && payload.systemAudioConsent,
+        const next={ownerUserID:id,...(source==='outlook'?{calendarSource:source}:{}),autoJoin:false,
           attendedCountdown:payload.attendedCountdown ?? settings().attendedCountdown ?? true,
           attendedAdHoc:payload.attendedAdHoc ?? settings().attendedAdHoc ?? false,
           ...(automaticMicrophone === undefined ? {} : {automaticMicrophone}),
@@ -605,7 +632,7 @@ export function createDesktopService({auth,org,store,discover,discoverOutlook,cr
           await cancellation;
           // A stale enable is discarded. An already requested revocation is
           // still persisted to its original owner's private settings.
-          if((version!==generation || auth.getProfile()?.userID!==id) && next.autoJoin) return null;
+          if((version!==generation || auth.getProfile()?.userID!==id) && requestedScheduledEntry) return null;
           return store.saveSettings({...next,expectedOwnerUserID:id});
         });
         settingsTail=write;

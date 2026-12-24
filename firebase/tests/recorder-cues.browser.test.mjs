@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 
 test("sharing precedes camera and audible cues follow the countdown and real start", async () => {
   const browser = await chromium.launch({ channel: "chrome", args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
@@ -22,6 +23,8 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
       media.getDisplayMedia = async () => {
         const stream = await get({video:true});
         events.push("shared");
+        window.sharedTrack = stream.getVideoTracks()[0];
+        if (window.endSharedTrack) window.sharedTrack.stop();
         return stream;
       };
       media.getUserMedia = opts => {
@@ -58,6 +61,7 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
     await page.waitForFunction(() => window.__reel.state().phase === "recording", null, {timeout:12000});
     assert.deepEqual(await page.evaluate(() => window.events), ["tab","camera",...tick,...tick,...tick,...startChime]);
     assert.ok(await page.evaluate(() => !!window.__reel.state().bubble?.win.document.querySelector("video")?.srcObject));
+    assert.equal(await page.evaluate(() => window.__reel.state().bubble.win.document.querySelector(".live-badge").textContent), "Recording");
     await page.evaluate(() => window.__reel.state().bubble.win.document.querySelector('button[title="Cancel (discard)"]').click());
     await page.waitForFunction(() => window.__reel.state().phase === "idle");
 
@@ -71,8 +75,82 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
       await page.click("#start");
       await page.waitForFunction(() => window.__reel.state().phase === "recording", null, { timeout: 12000 });
       assert.deepEqual(await page.evaluate(() => window.events), expected);
-      await page.click("#cancel");
+      if (mode === "camera") {
+        await page.waitForTimeout(3200);
+        await page.click("#stop");
+        await page.getByRole("button", {name:"Play locally"}).click();
+        await page.waitForFunction(() => document.querySelector("#play-video").readyState >= 2);
+        assert.equal(await page.locator("#play-dialog").evaluate(dialog => dialog.open), true);
+        await page.locator("#play-dialog").getByRole("button", {name:"Close"}).click();
+        await page.waitForFunction(() => !document.querySelector("#play-video").hasAttribute("src"));
+        const clip = page.locator("#list .rec-item");
+        const id = await clip.getAttribute("data-id");
+        const trim = () => page.evaluate(id => window.__reel.library.get(id).trim, id);
+        const dialog = page.locator("#trim-dialog");
+        const save = dialog.getByRole("button", {name:"Save", exact:true});
+        const openTrim = async () => { await clip.getByRole("button", {name:"Trim…"}).click(); await dialog.waitFor({state:"visible"}); };
+        await openTrim();
+        const originalDuration = await page.locator("#trim-end").inputValue();
+        assert.equal(await dialog.locator("form").evaluate(form => form.checkValidity()), true, "full fractional duration is a valid field");
+        await page.fill("#trim-start", "0.123");
+        await save.click();
+        await page.waitForFunction(id => window.__reel.library.get(id).trim?.start === 0.123, id);
+        await openTrim();
+        await page.fill("#trim-end", "1.237");
+        await save.click();
+        await page.waitForFunction(id => window.__reel.library.get(id).trim?.end === 1.237, id);
+        assert.deepEqual(await trim(), {start:0.123, end:1.237});
+        await openTrim();
+        await page.fill("#trim-start", "1.1");
+        await save.click();
+        assert.equal(await dialog.isVisible(), true);
+        assert.match(await page.locator("#trim-error").textContent(), /half a second/);
+        assert.deepEqual(await trim(), {start:0.123, end:1.237});
+        await page.fill("#trim-start", "0.2");
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({state:"hidden"});
+        assert.deepEqual(await trim(), {start:0.123, end:1.237}, "Escape preserves the previous trim");
+        await clip.getByRole("button", {name:"Play locally"}).click();
+        await page.waitForFunction(() => document.querySelector("#play-video").readyState >= 2);
+        const previewDuration = await page.locator("#play-video").evaluate(video => video.duration);
+        assert.ok(previewDuration < Number(originalDuration) - 0.5, `trimmed preview ${previewDuration} vs original ${originalDuration}`);
+        await page.locator("#play-dialog").getByRole("button", {name:"Close"}).click();
+        const downloadPromise = page.waitForEvent("download");
+        await clip.getByRole("button", {name:"Download"}).click();
+        const downloadFile = await downloadPromise;
+        const downloadedHash = createHash("sha256").update(await readFile(await downloadFile.path())).digest("hex");
+        const expectedHash = await page.evaluate(async id => {
+          const {publisher, library} = window.__reel;
+          const blob = await publisher.trimmedCopy(library.get(id));
+          const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+          return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+        }, id);
+        assert.equal(downloadedHash, expectedHash, "Download uses the trimmed copy");
+        await openTrim();
+        await dialog.getByRole("button", {name:"Remove trim"}).click();
+        await page.waitForFunction(id => window.__reel.library.get(id).trim === null, id);
+      } else {
+        await page.click("#cancel");
+      }
       await page.waitForFunction(() => window.__reel.state().phase === "idle", null, {timeout:10000});
     }
+    await page.goto("http://localhost/record.html");
+    await page.waitForFunction(() => window.__reel);
+    await page.selectOption("#mode", "screen");
+    await page.evaluate(() => { window.endSharedTrack = true; });
+    await page.click("#start");
+    await page.waitForFunction(() => window.__reel.state().phase === "idle" && document.querySelector("#toast").textContent.includes("Sharing stopped"));
+    assert.equal(await page.locator("#start").isEnabled(), true);
+    await page.evaluate(() => { window.endSharedTrack = false; });
+    await page.click("#recording-settings summary");
+    await page.selectOption("#countdown", "3");
+    await page.click("#start");
+    await page.waitForFunction(() => window.__reel.state().phase === "countdown");
+    await page.evaluate(() => window.sharedTrack.stop());
+    await page.waitForFunction(() => window.__reel.state().phase === "idle" && document.querySelector("#toast").textContent.includes("sharing stopped"));
+    await page.click("#start");
+    await page.waitForFunction(() => window.__reel.state().phase === "recording");
+    await page.click("#cancel");
+    await page.waitForFunction(() => window.__reel.state().phase === "idle");
   } finally { await browser.close(); }
 });

@@ -92,6 +92,62 @@ def _word_key(word):
     return unicodedata.normalize('NFKC', word).casefold().replace('’', "'")
 
 
+def roster_name_key(name):
+    # Normalize spelling presentation, without matching initials, nicknames,
+    # first names alone or email local-parts.
+    if not _valid_display_field(name, 120) or '@' in name:
+        return None
+    words = tuple(WORD.findall(_word_key(name)))
+    normalized = ' '.join(words)
+    if (len(words) < 2 or normalized in GENERIC_NAMES
+            or re.fullmatch(r'(?:speaker|participant|guest|unknown)(?: \d+)+', normalized)):
+        return None
+    return words
+
+
+def roster_display_matches(segments, attendee_context):
+    """Find unique calendar display-name matches for independently attributed Meet turns.
+
+    This is a spelling hint. The captured label remains the speaker name and
+    neither the calendar name nor the label establishes an email identity.
+    """
+    names = defaultdict(list)
+    for person in attendee_context:
+        name = person.get('name_hint')
+        key = roster_name_key(name)
+        if key is not None:
+            names[key].append(name)
+
+    speaker_ids = defaultdict(set)
+    for segment in segments:
+        if (segment.get('speaker_source') != SOURCES['meet']
+                or segment.get('speaker_match') != 'caption_text_match'):
+            continue
+        key = roster_name_key(segment.get('speaker_name'))
+        if key not in names:
+            continue
+        ids = speaker_ids[key]
+        if segment.get('speaker_id'):
+            ids.add(segment['speaker_id'])
+
+    return {key: names[key][0] for key, ids in speaker_ids.items()
+            if len(names[key]) == 1 and len(ids) <= 1}
+
+
+def reconcile_roster_display_names(segments, attendee_context):
+    matches = roster_display_matches(segments, attendee_context)
+    reconciled = []
+    for segment in segments:
+        if 'speaker_roster_name' in segment:
+            segment = {key: value for key, value in segment.items() if key != 'speaker_roster_name'}
+        key = roster_name_key(segment.get('speaker_name'))
+        if (segment.get('speaker_source') == SOURCES['meet']
+                and segment.get('speaker_match') == 'caption_text_match' and key in matches):
+            segment = {**segment, 'speaker_roster_name': matches[key]}
+        reconciled.append(segment)
+    return reconciled
+
+
 def _identity(turn):
     return turn['speaker_name'], turn.get('speaker_id')
 

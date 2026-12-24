@@ -78,7 +78,7 @@ const id = viewerShareID(location.pathname);
 
 const S = {
   base: null, keyed: false, meta: null, sourceSet: false, hlsOnly: false,
-  segments: [], chapters: [], transcriptLoaded: false, timingGranularity: null, captionTrackURL: null, captionCueCount: 0, pollTimer: null, pendingPolls: 0,
+  segments: [], chapters: [], transcriptLoaded: false, transcriptRequest: null, timingGranularity: null, captionTrackURL: null, captionCueCount: 0, pollTimer: null, pendingPolls: 0,
   views: null, socialStarted: false, lastT: 0, reactions: [], fb: null, user: null,
   roomData: null, titleOverride: null, authGeneration: 0, titleAuth: null, socialScope: null,
   roomGrant: null, renewRoomGrant: null, writeDb: null,
@@ -93,6 +93,7 @@ function setSegmentsMessage(text) {
 }
 function fatal(title, msg) {
   clearTimeout(S.pollTimer);
+  S.transcriptRequest = null;
   $("title").textContent = title; document.title = title + " · Recorder AI";
   showStatus(msg); setSegmentsMessage("No transcript.");
 }
@@ -287,6 +288,7 @@ function renderTranscript(t) {
   renderTranscriptFind();
   buildTranscriptDownloads(speakerStatus);
   applyDimming();
+  if (S.segments.length) performance.mark("reel:transcript-ready");
 }
 function vttTime(seconds) {
   const ms = Math.max(0, Math.round(seconds * 1000));
@@ -407,17 +409,35 @@ function applyDimming() {
   S.segments.forEach((s) => { if (s._el) s._el.classList.toggle("out", (s.end != null ? s.end : s.start) <= r[0] || s.start >= r[1]); });
   S.chapters.forEach((c) => { if (c._el) c._el.classList.toggle("out", c.start >= r[1]); });
 }
-async function loadTranscript(meta) {
-  if (S.transcriptLoaded) return;
+function waitingForTranscript(meta) {
+  return !S.transcriptLoaded && (["pending", "ready"].includes(meta.transcriptStatus) ||
+    (meta.transcriptStatus === "failed" && meta.transcriptSource !== "cloud" &&
+      CLOUD_CONFIG.sharedRecorderTranscription === true && meta.linkPreviewAllowed === true && /\(web\)$/.test(meta.app ?? "")));
+}
+async function loadTranscript() {
+  if (S.transcriptLoaded || S.transcriptRequest) return;
+  const request = {};
+  S.transcriptRequest = request;
+  const current = () => S.transcriptRequest === request && S.meta?.status === "ready";
   try {
-    const r = await fetchJSON(S.base + "transcript.json");
-    if (S.meta !== meta) return;
-    if (r.status === 200) { S.transcriptLoaded = true; renderTranscript(r.data); return; }
-  } catch (e) { if (S.meta !== meta) return; }
-  const st = meta && meta.transcriptStatus;
-  if (st === "none") { S.transcriptLoaded = true; setSegmentsMessage("No speech was detected in this recording."); }
-  else if (st === "failed") setSegmentsMessage("Transcript unavailable for this recording.");
-  else setSegmentsMessage("Transcript is being prepared…");
+    let response;
+    try { response = await fetchJSON(S.base + "transcript.json"); } catch { /* show the current metadata status */ }
+    if (!current()) return;
+    if (response?.status === 200) { S.transcriptLoaded = true; renderTranscript(response.data); return; }
+    const status = S.meta.transcriptStatus;
+    if (status === "none") { S.transcriptLoaded = true; setSegmentsMessage("No speech was detected in this recording."); }
+    else if (status === "failed") setSegmentsMessage("Transcript unavailable for this recording.");
+    else setSegmentsMessage("Transcript is being prepared…");
+  } finally {
+    if (S.transcriptRequest === request) {
+      S.transcriptRequest = null;
+      // The metadata poll owns packaging/HLS retries. Only schedule another
+      // transcript poll if playback is already available and no media retry is due.
+      if (S.meta?.status === "ready" && S.sourceSet && (!S.hlsOnly || S.meta.playback?.mp4) && waitingForTranscript(S.meta)) {
+        schedule(transcriptPollDelay(S.pendingPolls++));
+      }
+    }
+  }
 }
 
 // ---------- playback tick ----------
@@ -489,7 +509,7 @@ async function startPlayback() {
     $("playback-error").hidden = false;
   }
 }
-$("play-cover").addEventListener("click", startPlayback);
+$("play-cover").onclick = startPlayback;
 $("poster").addEventListener("error", function () { this.hidden = true; });
 player.addEventListener("error", function () {
   $("playback-error").textContent = "The video couldn't load. Try Play again, or use Download if available.";
@@ -670,7 +690,7 @@ function relock() {
   $("reactbar").replaceChildren(); $("comments").replaceChildren();
   $("comment-form").hidden = true; $("comment-shortcut").hidden = true;
   closeSharedTitleEditor(); $("rename-shared-title").hidden = true;
-  S.sourceSet = false; S.hlsOnly = false; S.keyed = false; S.gatewayMedia = false; S.base = null; S.meta = null; S.transcriptLoaded = false;
+  S.sourceSet = false; S.hlsOnly = false; S.keyed = false; S.gatewayMedia = false; S.base = null; S.meta = null; S.transcriptLoaded = false; S.transcriptRequest = null;
   S.pendingPolls = 0;
   showGate("Enter the recording password to continue.");
   fetchJSON("reel/v/" + id + "/meta.json").then(r => {
@@ -748,6 +768,7 @@ async function refresh() {
     if (r.status === 403 || r.status === 404) {
       if (S.keyed) return relock();
       if (!S.sourceSet) return fatal("Link unavailable", "This recording is no longer available.");
+      S.transcriptRequest = null;
       return;
     }
   } catch (e) {}
@@ -762,18 +783,15 @@ function applyMeta(meta) {
   if (st === "recording") { showStatus("This recording will play here as soon as it finishes uploading."); setSegmentsMessage("No transcript yet."); return schedule(3000); }
   if (st === "processing") { showStatus("Finishing upload…"); setSegmentsMessage("No transcript yet."); return schedule(3000); }
   if (st !== "ready") { showStatus("This recording isn't available."); return schedule(10000); }
-  if (!ensurePlayback(meta)) return schedule(3000);
-  // Prioritize the transcript over optional comments and reactions.
-  const transcript = loadTranscript(meta);
-  startSocial(meta);
-  transcript.finally(() => {
-    if (S.meta !== meta) return;
-    const waitingForMP4 = S.hlsOnly && !meta.playback?.mp4;
-    const waitingForTranscript = !S.transcriptLoaded && (["pending", "ready"].includes(meta.transcriptStatus) ||
-      (meta.transcriptStatus === "failed" && meta.transcriptSource !== "cloud" &&
-        CLOUD_CONFIG.sharedRecorderTranscription === true && meta.linkPreviewAllowed === true && /\(web\)$/.test(meta.app ?? "")));
-    if (waitingForMP4 || waitingForTranscript) schedule(waitingForMP4 ? 10000 : transcriptPollDelay(S.pendingPolls++));
-  });
+  // A completed transcript remains readable and searchable even when video
+  // packaging is pending or the playback format cannot yet be selected.
+  const playable = ensurePlayback(meta);
+  loadTranscript();
+  if (!playable) schedule(3000);
+  else {
+    startSocial(meta);
+    if (S.hlsOnly && !meta.playback?.mp4) schedule(10000);
+  }
 }
 
 function loadHlsJs() {

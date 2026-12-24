@@ -158,6 +158,37 @@ test('clicking a reminder scrolls to its meeting and does not join it', async ()
   assert.equal(actionCount, 0);
 });
 
+test('recording warnings offer only a status refresh until a verified recovery exists',async()=>{
+  const elements=new Map();const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  const eventID='b'.repeat(64),meeting={id:'meeting-2',title:'Design review',start:new Date().toISOString(),
+    platform:'google_meet',recordingIssue:{eventID,message:'No sound detected.'}};
+  const snapshot={configured:true,profile:{userID:'owner-a',email:'a@example.com',calendarConnected:true},
+    settings:{participantConsent:true,systemAudioConsent:true,selection:{useAll:true,ids:[]}},meetings:[meeting],
+    status:{phase:'idle'},recordings:[]};
+  let onState;
+  const api={onState:fn=>{onState=fn;},state:async()=>snapshot};
+  const document={getElementById:getElement,createElement:tag=>new Element(tag),querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){}};
+  vm.runInNewContext(await readFile(new URL('../ui/setup.mjs',import.meta.url),'utf8'),
+    {window:{reelDesktop:api},document,setTimeout,clearTimeout,Intl,Date,Number,String,Array,Set,Boolean,Math,Promise});
+  await new Promise(resolve=>setImmediate(resolve));
+  const row=()=>getElement('meetingsList').children[0];
+  const actions=()=>row().children[1].children.map(item=>item.dataset.action).filter(Boolean);
+  assert.deepEqual(actions(),['refresh']);
+  assert.equal(row().dataset.recoveryEventId,eventID);
+  assert.ok(row().children[0].children.some(item=>item.textContent==='No sound detected.'));
+  onState({...snapshot,resumeCandidates:[{eventID,meetingID:meeting.id,failureCategory:'startup',privateLocalOnly:true}]});
+  assert.deepEqual(actions(),['continueCloudFailure']);
+  assert.ok(row().children[0].children.some(item=>/stay on this PC/.test(item.textContent)));
+  onState({...snapshot,settings:{...snapshot.settings,systemAudioConsent:false},
+    resumeCandidates:[{eventID,meetingID:meeting.id,failureCategory:'startup',privateLocalOnly:true}]});
+  const notice=getElement('stepContent').children.find(item=>item.dataset.recoveryEventId===eventID);
+  assert.match(notice.children[0].textContent,/No sound detected/);
+  assert.deepEqual(notice.children.map(item=>item.dataset.action).filter(Boolean),['refresh']);
+  assert.equal(getElement('meetingsList').children.length,0);
+  onState({...snapshot,profile:null,meetings:[]});
+  assert.equal(getElement('stepContent').children.some(item=>item.dataset.recoveryEventId===eventID),false);
+});
+
 test('a current signed denial stays explicitly recoverable after the transient notice expires',async()=>{
   const elements=new Map();const getElement=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const eventID='a'.repeat(64),meeting={id:'meeting-1',title:'Design review',start:new Date(Date.now()-20*60_000).toISOString(),

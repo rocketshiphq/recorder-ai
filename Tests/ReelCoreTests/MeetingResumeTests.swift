@@ -104,6 +104,55 @@ final class MeetingResumeTests: XCTestCase {
         XCTAssertFalse(failure("lobby_denied").permitsLocalFallback(at: invitation.end))
     }
 
+    func testTechnicalFallbackRequiresServerApprovalAndDoesNotFollowPendingStatus() throws {
+        let (invitation, _) = try fixture()
+        let now = start.addingTimeInterval(60)
+        for category in ["startup", "capture_interrupted", "auth"] {
+            var meeting = CloudCalendarMeeting(id: "example", title: invitation.title, start: invitation.start,
+                end: invitation.end, platform: invitation.platform, status: "failed", attendeeEmails: [],
+                joinURL: invitation.joinURL, failureCategory: category, failedAt: start.addingTimeInterval(30))
+            XCTAssertTrue(meeting.isTechnicalFailure)
+            XCTAssertFalse(meeting.permitsLocalFallback(at: now))
+            XCTAssertEqual(meeting.captureNotice(at: now), .failure)
+            meeting.localFallbackAllowed = true
+            XCTAssertTrue(meeting.permitsLocalFallback(at: now))
+            meeting.continuationStatus = "begun"
+            XCTAssertFalse(meeting.permitsLocalFallback(at: now))
+            XCTAssertNil(meeting.captureNotice(at: now))
+            meeting.continuationStatus = nil
+            meeting.localFallbackAllowed = false
+            XCTAssertFalse(meeting.permitsLocalFallback(at: now))
+        }
+        let pending = CloudCalendarMeeting(id: "example", title: invitation.title, start: invitation.start,
+            end: invitation.end, platform: invitation.platform, status: "awaiting_admission", attendeeEmails: [],
+            joinURL: invitation.joinURL, failureCategory: "startup", failedAt: start.addingTimeInterval(30),
+            localFallbackAllowed: true)
+        XCTAssertFalse(pending.permitsLocalFallback(at: now))
+        XCTAssertEqual(pending.captureNotice(at: now), .awaitingAdmission)
+        XCTAssertNil(pending.captureNotice(at: start.addingTimeInterval(-10)))
+        XCTAssertNil(pending.captureNotice(at: invitation.end))
+    }
+
+    func testCloudNoticeUsesRealOccurrenceEndAndPreservesCloudOwnership() throws {
+        let (invitation, _) = try fixture()
+        let iso = ISO8601DateFormatter()
+        let event: [String: Any] = ["id": "example", "title": invitation.title, "capture_provider": "cloud",
+            "join_url": invitation.joinURL.absoluteString, "start": iso.string(from: invitation.start),
+            "end": iso.string(from: invitation.end.addingTimeInterval(300)), "occurrence_end": iso.string(from: invitation.end),
+            "status": "recording", "cloud_owns_entry": true, "audio_warning": "prolonged_silence", "capture_stale": false]
+        let now = start.addingTimeInterval(60)
+        let routing = try XCTUnwrap(DesktopCalendarRouting(payload: ["events": [], "cloud_events": [event],
+            "cloud_providers": [invitation.platform.rawValue]], now: now))
+        var meeting = try XCTUnwrap(routing.cloudMeetings.first)
+        XCTAssertEqual(meeting.end, invitation.end)
+        XCTAssertEqual(meeting.captureNotice(at: now), .silence)
+        XCTAssertFalse(meeting.permitsLocalFallback(at: now))
+        meeting.captureStale = true
+        XCTAssertEqual(meeting.captureNotice(at: now), .stale)
+        XCTAssertNil(meeting.captureNotice(at: invitation.end))
+        XCTAssertTrue(routing.blocksAttendedRoom(invitation.joinURL, now: invitation.end.addingTimeInterval(60)))
+    }
+
     func testClaimCleanupSurvivesProcessAndDraftLossAndRespectsCaptureLock() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -58,13 +58,24 @@
       tag.metadata = fetch(tag.metadataURL + "&t=" + Date.now(), {
         cache: "no-store", priority: "high", credentials: "omit", referrerPolicy: "no-referrer",
       }).catch(() => null);
+      const href = file("transcript.json");
+      // Start the transcript only after public metadata confirms an unlocked,
+      // ready recording. The module consumes the same in-flight request.
+      tag.recordingRequests = new Map([[href, tag.metadata.then(async response => {
+        const meta = response?.ok ? await response.clone().json() : null;
+        if (meta?.id !== match[2] || meta.locked !== false || meta.status !== "ready" || meta.transcriptStatus !== "ready") return null;
+        const transcript = await fetch(href + "&t=" + Date.now(), {
+          cache: "no-store", priority: "high", credentials: "omit", referrerPolicy: "no-referrer",
+        });
+        return transcript.ok ? transcript.json() : null;
+      }).catch(() => null)]]);
     })();
   </script>
   <link rel="preload" href="/organization.json" as="fetch" crossorigin fetchpriority="high">
   <link rel="modulepreload" href="/reel/whisper-languages.js?v=20261126-language">
   <link rel="modulepreload" href="/reel/organization.js?v=20261121-public-signup">
   <link rel="modulepreload" href="/reel/shared-title.js?v=20261105-parity2">
-  <link rel="modulepreload" href="/viewer.js?v=20261222-initial-share">
+  <link rel="modulepreload" href="/viewer.js?v=20261223-live-readiness">
   <link rel="icon" href="/favicon.svg?v=20261210-brand" type="image/svg+xml">
   <link rel="modulepreload" href="/reel/firebase.js?v=20261121-public-signup">
   <link rel="modulepreload" href="/organization.js?v=20261202-notetaker-entry">
@@ -77,8 +88,14 @@
     html.initial main { box-sizing:border-box; max-width:1600px; padding:28px 36px; margin:auto }
     html.initial h1 { margin:0 0 18px; font:600 28px/1.25 Georgia,serif; overflow-wrap:anywhere }
     html.initial .layout { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:28px }
-    html.initial .player-wrap { aspect-ratio:16/9; max-height:max(160px,calc(100dvh - 260px)); border-radius:14px; overflow:hidden; background:#080b13 }
+    html.initial .player-wrap { position:relative; aspect-ratio:16/9; max-height:max(160px,calc(100dvh - 260px)); border-radius:14px; overflow:hidden; background:#080b13 }
     html.initial video { width:100%; height:100% }
+    html.initial [hidden] { display:none !important }
+    html.initial .play-cover { position:absolute; inset:0; width:100%; height:100%; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:16px; border:0; background:#080b13; color:#fff }
+    html.initial .play-cover .poster { position:absolute; inset:0; width:100%; height:100%; object-fit:contain }
+    html.initial .play-symbol { position:relative; display:grid; place-items:center; width:86px; height:86px; border-radius:50%; background:#fff; color:#0d1b3e; font-size:31px }
+    html.initial .play-caption { position:relative; background:#080b13; padding:5px 12px; border-radius:20px }
+    html.initial .play-cover:focus-visible { outline:2px solid #fff; outline-offset:-5px }
     html.initial .actions, html.initial .tabs, html.initial .pane-head, html.initial .foot { display:none }
     html.initial .segments { list-style:none; padding:16px; margin:0; border-radius:12px; background:white; max-height:65vh; overflow:auto }
     html.initial .segments::before { content:"Transcript"; display:block; font-weight:600; margin-bottom:12px }
@@ -216,6 +233,22 @@
     // Paint useful text before the module graph, fonts and account UI arrive.
     (() => {
       const byId = id => document.getElementById(id);
+      const video = byId("player");
+      let frameRequest;
+      video.addEventListener("play", () => {
+        performance.mark("reel:play-request");
+        if (!video.requestVideoFrameCallback) return;
+        const start = video.currentTime;
+        const onFrame = (_now, metadata) => {
+          if (video.paused) return;
+          if (metadata.mediaTime > start) performance.mark("reel:playing-frame");
+          else frameRequest = video.requestVideoFrameCallback(onFrame);
+        };
+        frameRequest = video.requestVideoFrameCallback(onFrame);
+      });
+      video.addEventListener("pause", () => {
+        if (frameRequest !== undefined) video.cancelVideoFrameCallback(frameRequest);
+      });
       const data = byId("viewer-start").initial;
       if (!data) return;
       const { meta, transcript, file } = data;
@@ -238,14 +271,37 @@
         lines.append(li);
       }
       if (lines.childElementCount) list.replaceChildren(lines);
-      const video = byId("player");
       if (meta.hasThumbnail) video.poster = file("thumb.jpg");
       if (meta.playback?.mp4) {
         video.src = file("video.mp4");
         video.hidden = false;
+        // The server already validated this public, untrimmed MP4. Offer its
+        // normal play button before the account and viewer modules finish.
+        // Timestamped links wait for the viewer's existing seek handling.
+        if (!new URLSearchParams(location.search).has("t") && !location.hash) {
+          const cover = byId("play-cover");
+          const poster = byId("poster");
+          if (meta.hasThumbnail) {
+            poster.src = video.poster;
+            poster.hidden = false;
+          }
+          cover.hidden = false;
+          cover.onclick = async () => {
+            byId("playback-error").hidden = true;
+            try {
+              if (video.error) video.load();
+              await video.play();
+              cover.hidden = true;
+            } catch {
+              const error = byId("playback-error");
+              error.textContent = "Playback couldn't start. Try Play again, or refresh this page.";
+              error.hidden = false;
+            }
+          };
+        }
       }
     })();
   </script>
-  <script type="module" src="/viewer.js?v=20261222-initial-share"></script>
+  <script type="module" src="/viewer.js?v=20261223-live-readiness"></script>
 </body>
 </html>

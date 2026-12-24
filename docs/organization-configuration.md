@@ -2,6 +2,8 @@
 
 Each deployment trusts one verified Google account email domain and one Firebase project. Use a local copy of the example to configure the clients, backend policy, and Firebase rules together. Cloud Calendar discovery also requires Google Workspace domain-wide delegation configured by that deployment's administrator.
 
+For staff meeting and delivery services, set `REEL_FIREBASE_WEB_API_KEY` to the Firebase project’s web API key. Allow the Identity Toolkit API for these server calls. Each request checks the signed-in user’s own ID token with Firebase after signature verification. The services deny access if the check fails. They need no project-wide account lookup role. Verify valid and revoked sessions on a candidate before switching traffic. Public deployments skip this check.
+
 ```sh
 cp organization.example.json organization.local.json
 # Edit organization.local.json with the deployment’s values.

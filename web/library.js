@@ -1,4 +1,4 @@
-import { canRequestLiveNotetaker, meetingStatus, mountMeetingCalendar, recoveryAction, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261218-bot-first";
+import { canRequestLiveNotetaker, captureAlert, meetingStatus, mountMeetingCalendar, recoveryAction, recoveryExplanation, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261223-capture-health";
 import * as firebase from "./reel/firebase.js?v=20261217-inline-startup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
@@ -43,23 +43,30 @@ if (isWindows && desktopAction && recorderDownload) {
 const windowsHistory = el("windows-local-history");
 if (windowsHistory) windowsHistory.hidden = !isWindows;
 const status = el("status");
-let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), preview = [], loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
+let auth, am, fs, db, currentUser, entries = [], meetings = [], meetingShareIDs = new Set(), loading = true, meetingLoading = false, loadError = "", meetingError = "", loadNumber = 0, meetingLoadNumber = 0, stopListening = () => {};
 let preferences = new Map(), folders = [], recordingPreferencesReady = false, organizationReady = false, organizationError = "", organizationMessage = "", creatingFolder = false, accountNumber = 0;
 let rejectedAccount = false;
 let signingOut = false;
 const pendingOrganization = new Set();
 const openManagement = new Set();
-let participantMeetings = [], participantLoading = false, participantError = "", participantLoadNumber = 0, participantOptionsLoadNumber = 0;
+let participantMeetings = [], participantLoading = false, participantFirstPageReady = false, participantError = "", participantLoadNumber = 0, participantOptionsLoadNumber = 0;
 let note = null, noteLoading = false, noteError = "", noteLoadNumber = 0;
 let calendar = null;
 let upcomingEvents = [], upcomingLoading = false, upcomingLoaded = false, upcomingLoadNumber = 0, showAllUpcoming = false, noteTab = "Summary";
 let pastRange = "any", pastPerson = "", noteSearch = "", pastSource = "all", pastFolder = "", noteFolders = [], namingFolder = false, renamingFolder = false;
 let editingSummary = false, sharingOpen = false, workspaceBusy = false, taskFilter = "open";
-let transcriptHits = new Map(), transcriptQuery = "", transcriptTimer = null, askState = { question: "", answer: null, citations: [], busy: false, error: "", scope: null };
+let transcriptHits = new Map(), transcriptQuery = "", transcriptTimer = null, transcriptSearchNumber = 0, askState = { question: "", answer: null, citations: [], busy: false, error: "", scope: null };
 let rewriteBusy = false, invitationNote = "";
 let sharedFolders = [], namingShared = false, savedPrompts = { mine: [], team: [] }, savingPrompt = false, connectState = { tokens: [], endpoint: "", created: null, loaded: false };
 const DELIVERY_API = organization?.deliveryServiceURL + "/delivery/meetings";
 const MEETINGS_API = organization?.meetingServiceURL + "/meetings";
+if (organization && !publicSignup) {
+  for (const origin of new Set([organization.deliveryServiceURL, organization.meetingServiceURL])) {
+    if (!origin) continue;
+    const link = document.createElement("link"); link.rel = "preconnect"; link.href = origin; link.crossOrigin = "anonymous";
+    document.head.append(link);
+  }
+}
 const validUser = (u) => !!u;
 const shareURL = (id) => viewerURL(id, organization);
 function message(text, error = false) { status.textContent = text; status.classList.toggle("error", error); status.hidden = !text; }
@@ -74,28 +81,13 @@ function ownerInitials(name) {
   const words = String(name || "").trim().split(/\s+/).filter(Boolean);
   return (words.length > 1 ? words[0][0] + words[words.length - 1][0] : (words[0] || "?").slice(0, 2)).toLocaleUpperCase();
 }
-// A short-lived, read-only first screen for same-tab returns. Never store
-// transcripts, share keys, URLs, or media. Wait for verified auth before reading.
-const previewKey = uid => organizationStorageKey("library-preview:" + uid);
+// Discard previews written by older versions. A signed-in account alone does
+// not establish that its previous recording titles are still accessible.
 function clearPreview(uid) {
-  try { sessionStorage.removeItem(previewKey(uid)); } catch { /* storage disabled */ }
+  try { sessionStorage.removeItem(organizationStorageKey("library-preview:" + uid)); } catch { /* storage disabled */ }
 }
-function readPreview(uid) {
-  try {
-    const cached = JSON.parse(sessionStorage.getItem(previewKey(uid)));
-    if (cached?.expires > Date.now() && Array.isArray(cached.rows)) {
-      return cached.rows.slice(0, 8).filter(r => /^[a-z0-9]{16,40}$/.test(r?.id) && typeof r.title === "string")
-        .map(r => ({ ...r, createdAt: { toMillis: () => r.time } }));
-    }
-  } catch { /* use live results */ }
-  return [];
-}
-function savePreview(uid, recordings) {
-  const rows = recordings.slice(0, 8).map(r => ({
-    id: r.id, title: r.title, durationSeconds: r.durationSeconds, time: createdMillis(r), status: r.status
-  }));
-  try { sessionStorage.setItem(previewKey(uid), JSON.stringify({ expires: Date.now() + 300000, rows })); }
-  catch { /* storage disabled */ }
+function markReady(name) {
+  if (!performance.getEntriesByName(name, "mark").length) performance.mark(name);
 }
 // One shell serves two products. Recorder AI holds screen recordings; Reel
 // Notetaker holds meetings, notes and the meeting calendar. Each shows only its
@@ -120,8 +112,11 @@ if (screenCapture && hostRecorder && screenCapture.startsWith(hostRecorder + "/"
 const hostNotetakerSignIn = document.querySelector('meta[name="reel-notetaker-sign-in-url"]')?.content;
 const hostPages = !!(hostRecorder && hostNotetaker);
 const proxied = !hostPages && !fixedNotetaker && !!organization && sameOrigin(location.href, organization.notesBaseURL) && !sameOrigin(location.href, organization.webBase);
-const meetingHash = () => /^#(?:meetings(?:\/.*)?|tasks|connect|calendar|calendar-meeting=.*|meeting-request=.*)$/.test(location.hash);
+const meetingHash = () => /^#(?:meetings(?:\/.*)?|tasks|connect|calendar|calendar-meeting=.*|calendar-recovery=.*|meeting-request=.*)$/.test(location.hash);
 let notetaker = fixedNotetaker || (proxied && meetingHash());
+// Recorder already preloads this SDK. Evaluate it alongside authentication,
+// but do not open a database or start any reads before the account is verified.
+const recordingSDK = notetaker ? null : import(FB_CDN + "firebase-firestore.js").catch(() => null);
 // Where the library is served from another origin, open Notetaker there too so
 // people sign in once for both products.
 if (fixedNotetaker && !hostPages && organization?.notesBaseURL && organization.webBase && !publicSignup
@@ -150,7 +145,7 @@ function showProduct() {
   other.firstChild.textContent = notetaker ? "Recorder AI " : "Notetaker AI ";
   other.querySelector("small").textContent = notetaker ? "Screen recordings and share links" : "Meetings, notes and calendar";
 }
-const isCalendar = () => location.hash === "#calendar" || (notetaker && /^#(?:calendar-meeting|meeting-request)=/.test(location.hash));
+const isCalendar = () => location.hash === "#calendar" || (notetaker && /^#(?:calendar-meeting|calendar-recovery|meeting-request)=/.test(location.hash));
 const selectedNote = () => /^#meetings\/(reel_[a-f0-9]{64}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/.exec(location.hash)?.[1] || null;
 const isTasks = () => notetaker && location.hash === "#tasks";
 const isConnect = () => notetaker && location.hash === "#connect";
@@ -369,14 +364,8 @@ function render() {
     el("view-title").textContent = title; el("video-tab").textContent = title; document.title = `${title} · ${productName()}`;
   }
   const screenEntries = recordingPreferencesReady ? entries.map((r) => ({ ...r, title: displayedSharedTitle(preferenceFor(r.id).titleOverride, r.title) })).filter((r) => !meetingShareIDs.has(r.id) && preferenceFor(r.id).archived === isArchived()) : [];
-  const home = !notetaker && !folderID && !isArchived() && !isPinned() && !term && el("sort").value === "newest";
-  const previewing = home && (loading || !recordingPreferencesReady) && !loadError && !organizationError && preview.length > 0;
-  el("loading-grid").hidden = !loading || previewing;
-  if (home && !loading && recordingPreferencesReady && !loadError && !organizationError && validUser(currentUser)) {
-    preview = [];
-    savePreview(currentUser.uid, screenEntries);
-  }
-  const available = previewing ? preview.filter(r => !meetingShareIDs.has(r.id)) : screenEntries.filter((r) => (!isPinned() || preferenceFor(r.id).pinned) && (!folderID || preferenceFor(r.id).folderId === folderID));
+  el("loading-grid").hidden = !loading;
+  const available = screenEntries.filter((r) => (!isPinned() || preferenceFor(r.id).pinned) && (!folderID || preferenceFor(r.id).folderId === folderID));
   const filtered = available.filter((r) => r.title.toLocaleLowerCase().includes(term));
   const sort = el("sort").value;
   const ordered = [...filtered].sort((a, b) => {
@@ -387,7 +376,7 @@ function render() {
   });
   const count = el("result-count");
   const label = available.length === 1 ? "video" : "videos";
-  count.textContent = loading || (!recordingPreferencesReady && !organizationError) ? "Loading…" : term ? `${ordered.length} of ${available.length} ${label}` : `${available.length} ${label}`;
+  count.textContent = loadError || (!recordingPreferencesReady && organizationError) ? "Unavailable" : loading || !recordingPreferencesReady ? "Loading…" : term ? `${ordered.length} of ${available.length} ${label}` : `${available.length} ${label}`;
   for (const r of ordered) {
     const row = document.createElement("article"); row.className = "recording"; row.dataset.recordingId = r.id;
     const thumbnail = document.createElement("button"); thumbnail.className = "thumbnail-button"; thumbnail.type = "button";
@@ -428,7 +417,6 @@ function render() {
     info.append(ownerRow, h, details);
     const preference = preferenceFor(r.id);
     if (preference.pinned) { const badge = document.createElement("p"); badge.className = "pinned-label"; badge.textContent = "Pinned"; info.append(badge); }
-    if (previewing) { row.append(thumbnail, info); list.append(row); continue; }
     const actions = document.createElement("div"); actions.className = "recording-actions";
     const open = document.createElement("a"); open.href = shareURL(r.id); open.className = "button secondary"; open.textContent = "Open full page";
     const copy = document.createElement("button"); copy.textContent = "Copy link"; copy.type = "button";
@@ -477,6 +465,7 @@ function render() {
     manage.append(manageSummary, organize); actions.append(manage);
     row.append(thumbnail, info, actions); list.append(row);
   }
+  if (!loading && recordingPreferencesReady && !loadError && !organizationError) markReady("reel:recordings-ready");
   if (loadError) message(loadError, true);
   else if (validUser(currentUser) && !recordingPreferencesReady) message(organizationError ? "Library organization is unavailable. Click Refresh to try again." : "Loading library organization…", !!organizationError);
   else if (validUser(currentUser) && !loading) message(!entries.length ? "No uploaded recordings yet. Choose New video to start recording." : !available.length && isArchived() ? "No archived recordings. Archiving organizes your library and does not revoke share links." : !available.length && isPinned() ? "Pin a recording to find it here." : !available.length && folderID ? "No recordings in this folder. Move a recording here from its folder menu." : !filtered.length ? "No recordings match your search." : "");
@@ -554,13 +543,17 @@ async function joinMeeting(event, button) {
   finally { button.disabled = false; button.textContent = label; }
 }
 function upcomingStatus(event, now) {
-  if (event.status !== "scheduled" || event.continuation_status) return meetingStatus(event, now);
+  if (event.status !== "scheduled" || event.continuation_status || captureAlert(event, now)) return meetingStatus(event, now);
   if (event.capture_provider === "desktop") return "Manual recording";
   if (event.capture_provider === "cloud") {
     if (event.consent_mode === "ask") return "Approve bot to record";
     if (event.consent_mode === "approved") return "Bot will join · audio only";
   }
   return "On your calendar";
+}
+function privateRecoveryAvailable(event) {
+  return event.status === "failed" && /^[0-9a-f]{64}$/.test(event.id) && (event.recovery_status || event.recovery_available === true
+    || event.audio_available === true || event.video_available === true || event.transcript_available === true || event.recovery_summary_available === true);
 }
 function eventRow(event, now, conflicts = new Set()) {
   const start = new Date(event.start), end = new Date(event.end);
@@ -573,12 +566,20 @@ function eventRow(event, now, conflicts = new Set()) {
   if (conflicts.has(event.id)) title.append(node("span", "nt-soon nt-conflict", "Conflict"));
   if (event.response === "tentative") title.append(node("span", "nt-soon nt-maybe", "Maybe"));
   main.append(title);
-  const tone = ["joined", "recording", "dispatching", "requesting_entry", "awaiting_admission"].includes(event.status) ? "nt-chip-live" : event.status === "scheduled" ? "nt-chip-on" : "nt-chip-off";
+  const alert = captureAlert(event, now.getTime());
+  const tone = alert || ["joined", "recording", "dispatching", "requesting_entry", "awaiting_admission"].includes(event.status) ? "nt-chip-live" : event.status === "scheduled" ? "nt-chip-on" : "nt-chip-off";
   const label = upcomingStatus(event, now.getTime());
   const side = node("span", "nt-row-actions");
   side.append(node("span", `nt-chip ${tone}`, label));
-  const reason = stopExplanation(event);
+  const reason = stopExplanation(event, now.getTime());
   if (reason) main.append(node("span", "nt-meta", reason));
+  const recoveryStatus = recoveryExplanation(event);
+  if (recoveryStatus) main.append(node("span", "nt-meta", recoveryStatus));
+  if (privateRecoveryAvailable(event)) {
+    const files = node("a", "nt-join", "View private recording files");
+    files.href = libraryURL(`calendar-recovery=${event.id}`);
+    side.append(files);
+  }
   const recovery = recoveryAction(event, { mac: isMac && navigator.maxTouchPoints <= 1, windows: isWindows }, now.getTime());
   if (recovery) {
     const action = node("a", "nt-join", recovery.label);
@@ -620,7 +621,7 @@ function eventRow(event, now, conflicts = new Set()) {
     const link = node("a", "nt-link", "Record without bot");
     link.href = meetingCaptureURL(); side.append(link);
   }
-  if (event.audio_warning || event.status === "failed") main.setAttribute("role", "alert");
+  if (alert) main.setAttribute("role", "alert");
   row.append(main, peopleChips(event.attendees), side);
   return row;
 }
@@ -642,7 +643,7 @@ function renderMeetings() {
   const combined = [...participantMeetings, ...meetings.filter((m) => !ownIDs.has(m.id))];
   const term = el("search").value.trim().toLocaleLowerCase();
   if (term.length >= 3 && term !== transcriptQuery) queueTranscriptSearch(term);
-  if (term.length < 3) { transcriptQuery = ""; transcriptHits = new Map(); }
+  if (term.length < 3 && transcriptQuery) resetTranscriptSearch();
   const matches = (m) => !term || transcriptHits.has(m.id) || [m.title, m.summary, ...(Array.isArray(m.attendees) ? m.attendees : [])].some((value) => typeof value === "string" && value.toLocaleLowerCase().includes(term));
   const since = pastRange === "today" ? new Date().setHours(0, 0, 0, 0) : pastRange === "7" ? Date.now() - 7 * 864e5 : pastRange === "30" ? Date.now() - 30 * 864e5 : 0;
   const withPerson = (m) => (!pastPerson || (Array.isArray(m.attendees) && m.attendees.includes(pastPerson)))
@@ -654,16 +655,18 @@ function renderMeetings() {
 
   const now = new Date();
   const horizon = new Date(now); horizon.setDate(now.getDate() + 2); horizon.setHours(0, 0, 0, 0);
-  const future = upcomingEvents.filter((e) => new Date(e.end) > now && (e.status !== "completed" || e.capture_provider === "desktop") && matches(e)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  const future = upcomingEvents.filter((e) => (new Date(e.end) > now || e.status === "recording") && (e.status !== "completed" || e.capture_provider === "desktop") && matches(e)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   const soon = future.filter((e) => new Date(e.start) < horizon);
   const upcoming = term ? future : soon.length ? soon : future.slice(0, 3);
   {
     const section = node("section", "nt-section"); section.setAttribute("aria-label", "Coming up");
     const heading = node("div", "nt-section-head"); heading.append(node("h2", "", "Coming up"));
     section.append(heading);
-    if (!upcoming.length) section.append(node("p", "nt-empty", upcomingLoading || !upcomingLoaded ? "Loading your calendar…"
+    if (!upcoming.length) section.append(node("p", "nt-empty", upcomingRetry ? "Couldn’t check recording status. Retrying…"
+      : upcomingLoading || !upcomingLoaded ? "Loading your calendar…"
       : term ? "No upcoming meetings match your search." : future.length ? "No more meetings today or tomorrow." : "No upcoming meetings. Check your connection in Meeting calendar."));
-    const shown = showAllUpcoming || term ? upcoming : upcoming.slice(0, 3);
+    const priority = upcoming.filter((e, index) => index < 3 || captureAlert(e, now.getTime()));
+    const shown = showAllUpcoming || term ? upcoming : priority;
     if (shown.some(event => event.status === "scheduled" && event.capture_provider === "desktop" && !event.continuation_status)) {
       const help = isWindows ? "In Notetaker AI Companion settings, check “Automatically join and record eligible meetings”. Keep the app open and this PC awake."
         : isMac && navigator.maxTouchPoints <= 1 ? "To record without a bot, start recording manually on your Mac."
@@ -678,10 +681,20 @@ function renderMeetings() {
       if (label !== day) { day = label; section.append(node("h3", "nt-day", label)); }
       section.append(eventRow(event, now, conflicts));
     }
-    if (upcoming.length > 3 && !term) {
-      const more = node("button", "nt-more-button secondary", showAllUpcoming ? "Show less" : `Show ${upcoming.length - 3} more`); more.type = "button";
+    if (upcoming.length > priority.length && !term) {
+      const more = node("button", "nt-more-button secondary", showAllUpcoming ? "Show less" : `Show ${upcoming.length - priority.length} more`); more.type = "button";
       more.addEventListener("click", () => { showAllUpcoming = !showAllUpcoming; render(); }); section.append(more);
     }
+    list.append(section);
+  }
+
+  const interrupted = upcomingEvents.filter(e => privateRecoveryAvailable(e) && Date.parse(e.end) <= now
+    && Date.parse(e.start) > now - 14 * 864e5 && matches(e)).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+  if (interrupted.length) {
+    const section = node("section", "nt-section");
+    section.setAttribute("aria-label", "Private interrupted recordings");
+    section.append(node("h2", "", "Private interrupted recordings"));
+    for (const event of interrupted) section.append(eventRow(event, now));
     list.append(section);
   }
 
@@ -775,30 +788,29 @@ function renderMeetings() {
   }
   if (!filtered.length && !busy) past.append(node("p", "nt-empty", term || pastPerson || pastRange !== "any" ? "No meetings match. Try a different search or filter." : "No meeting notes yet. Record a meeting or sync a recording from your phone."));
   list.append(past);
+  if (participantFirstPageReady && !meetingLoading && !meetingError && !participantError) {
+    markReady("reel:meetings-first-page");
+    if (!participantLoading) markReady("reel:meetings-ready");
+  }
   if (meetingError || participantError) message([meetingError, participantError].filter(Boolean).join(" "), true);
   else message(busy && !combined.length ? "Loading meetings…" : "");
 }
-// speaker_attribution on a segment says how well speakers were identified, not who
-// spoke. Names, when the service has them, come as "Name: text" lines in transcript_text.
+// Structured transcript segments carry the timing and verified platform speaker labels.
 function transcriptBlocks() {
   const wrap = node("div", "nt-transcript");
-  let lines = typeof note.transcript_text === "string" ? note.transcript_text.split("\n").map((line) => line.trim()).filter(Boolean) : [];
-  // The service opens with a note on how speakers were identified; show it as a note, not as speech.
-  if (/^Speaker identification /.test(lines[0] || "")) { wrap.append(node("p", "nt-read", lines[0])); lines = lines.slice(1); }
-  const named = lines.map((line) => /^([A-Z][^:]{1,40}):\s+(.+)$/.exec(line));
-  if (lines.length > 1 && named.filter(Boolean).length >= lines.length * 0.6) {
-    let last = null, block = null;
-    lines.forEach((line, index) => {
-      const speaker = named[index]?.[1] || last || "Speaker", text = named[index]?.[2] || line;
-      if (speaker !== last) { last = speaker; block = node("div", "nt-turn"); const head = node("div", "nt-turn-head"); head.append(node("strong", "", speaker)); block.append(head); wrap.append(block); }
-      block.append(node("p", "", text));
-    });
-    return wrap;
-  }
   if (!Array.isArray(note.segments) || !note.segments.length) return null;
+  const notice = typeof note.transcript_text === "string" && note.transcript_text.match(/^Speaker identification [^\n]+/);
+  if (notice) wrap.append(node("p", "nt-read", notice[0]));
+  const unavailable = note.segments[0]?.speaker_attribution === "unavailable";
   for (const segment of note.segments) {
     const block = node("div", "nt-turn nt-timed");
-    block.append(node("span", "nt-stamp", Number.isFinite(segment.start) ? duration(segment.start) : ""), node("p", "", segment.text || ""));
+    const speaker = !unavailable && ["google_meet_caption", "teams_caption"].includes(segment.speaker_source)
+      && segment.speaker_match === "caption_text_match" && typeof segment.speaker_name === "string"
+      && segment.speaker_name.length <= 120 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(segment.speaker_name)
+      ? segment.speaker_name.trim() : "";
+    const content = node("div", "");
+    content.append(node("strong", "nt-turn-head", speaker || "Speaker unknown"), node("p", "", segment.text || ""));
+    block.append(node("span", "nt-stamp", Number.isFinite(segment.start) ? duration(segment.start) : ""), content);
     wrap.append(block);
   }
   return wrap;
@@ -880,16 +892,26 @@ function renderTasks() {
   head.querySelector("h2").textContent = `Action items across your meetings${open ? ` (${open} open)` : ""}`;
   list.append(section); message(participantError || "", !!participantError);
 }
-function queueTranscriptSearch(term) {
+function resetTranscriptSearch() {
   clearTimeout(transcriptTimer);
+  ++transcriptSearchNumber;
+  transcriptQuery = "";
+  transcriptHits = new Map();
+}
+function queueTranscriptSearch(term) {
+  resetTranscriptSearch();
+  transcriptQuery = term;
+  const user = currentUser, generation = accountNumber, number = transcriptSearchNumber;
+  const current = () => validUser(user) && currentUser === user && auth.currentUser?.uid === user.uid &&
+    accountNumber === generation && transcriptSearchNumber === number && el("search").value.trim().toLocaleLowerCase() === term;
   transcriptTimer = setTimeout(async () => {
-    if (!validUser(currentUser)) return;
+    if (!current()) return;
     try {
-      const token = await currentUser.getIdToken();
+      const token = await user.getIdToken();
+      if (!current()) return;
       const response = await fetch(`${organization.deliveryServiceURL}/delivery/search?q=${encodeURIComponent(term)}`, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
       const data = response.ok ? await response.json() : null;
-      if (el("search").value.trim().toLocaleLowerCase() !== term) return;
-      transcriptQuery = term;
+      if (!current()) return;
       transcriptHits = new Map((data?.results || []).filter((r) => r && typeof r.id === "string").map((r) => [r.id, String(r.snippet || "")]));
       render();
     } catch { /* title and summary matching still works */ }
@@ -1428,6 +1450,7 @@ function renderNote() {
   article.append(back, head, actions, ...(sharing ? [sharing] : []), bar, ...Object.values(panels)); list.append(article);
   show(names.find((name) => name === noteTab || (noteTab === "Action items" && name.startsWith("Action items"))) || "Summary");
 }
+let upcomingRetry = false;
 async function loadUpcoming() {
   if (publicSignup || !validUser(currentUser) || !organization?.meetingServiceURL) return;
   const user = currentUser, uid = user.uid, number = ++upcomingLoadNumber;
@@ -1440,11 +1463,14 @@ async function loadUpcoming() {
     if (!response.ok) throw new Error();
     const data = await response.json();
     if (!current()) return;
+    upcomingRetry = false;
     upcomingEvents = (Array.isArray(data.meetings) ? data.meetings : []).filter((e) => e && typeof e.title === "string"
       && !Number.isNaN(Date.parse(e.start)) && !Number.isNaN(Date.parse(e.end)) && typeof e.status === "string")
       .map(e => ({ ...e, consent_mode: data.consent_mode }));
     relayMeetingSchedule(uid, data.consent_mode, upcomingEvents);
-  } catch { if (current()) upcomingEvents = []; }
+  } catch {
+    if (current()) { upcomingEvents = []; upcomingRetry = true; }
+  }
   if (current()) { upcomingLoading = false; upcomingLoaded = true; if (isMeetings() && !selectedNote()) render(); }
 }
 // Keep the receipt current while the user is attending the call in another tab.
@@ -1452,7 +1478,8 @@ if (!publicSignup && notetaker) {
   const updateActiveMeeting = () => {
     if (!isMeetings() || selectedNote() || !validUser(currentUser)) return;
     const now = Date.now();
-    if (upcomingEvents.some(event => Date.parse(event.start) - 180000 <= now && now < Date.parse(event.end))) loadUpcoming();
+    if ((upcomingRetry && !upcomingLoading) || upcomingEvents.some(event => event.status === "recording" || event.recovery_status === "processing"
+        || Date.parse(event.start) - 180000 <= now && now < Date.parse(event.end) + 300000)) loadUpcoming();
   };
   setInterval(updateActiveMeeting, 15000);
   document.addEventListener("visibilitychange", () => {
@@ -1531,6 +1558,7 @@ async function loadNote() {
     const data = await response.json(); if (!current()) return;
     if (!data.meeting || data.meeting.id !== id || typeof data.meeting.title !== "string") throw new Error();
     note = data.meeting; noteLoading = false; render();
+    markReady("reel:note-ready");
     if (!privateCopy && !upcomingLoaded) {
       await loadUpcoming();
       if (current() && upcomingEvents.some(e => e.audio_available && e.note_id === id)) render();
@@ -1541,7 +1569,7 @@ async function loadParticipantMeetings({ background = false } = {}) {
   if (publicSignup || !validUser(currentUser)) return;
   const user = currentUser, uid = user.uid, number = ++participantLoadNumber;
   participantLoading = true; participantError = "";
-  if (!background) { participantMeetings = []; render(); }
+  if (!background) { participantMeetings = []; participantFirstPageReady = false; render(); }
   const current = () => number === participantLoadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   try {
     const token = await user.getIdToken(); if (!current()) return;
@@ -1550,7 +1578,6 @@ async function loadParticipantMeetings({ background = false } = {}) {
       const firstPage = cursor === null;
       const url = new URL(DELIVERY_API); url.searchParams.set("limit", "100"); if (cursor !== null) url.searchParams.set("cursor", cursor);
       const page = fetch(url, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-      if (firstPage && !background) loadParticipantOptions(token);
       const response = await page;
       if (!response.ok) throw new Error();
       const data = await response.json(); if (!current()) return;
@@ -1559,14 +1586,17 @@ async function loadParticipantMeetings({ background = false } = {}) {
       cursor = data.next_cursor;
       if (cursor !== null && (typeof cursor !== "string" || seen.has(cursor))) throw new Error();
       if (cursor !== null) seen.add(cursor);
-      if (firstPage && !background && cursor !== null) {
-        participantMeetings = [...results.values()]; render();
+      if (firstPage && !background) {
+        participantFirstPageReady = true;
+        if (cursor !== null) { participantMeetings = [...results.values()]; render(); }
+        // Keep the first authorized meeting response ahead of ancillary options.
+        loadParticipantOptions(token);
       }
     } while (cursor !== null);
     participantLoading = false;
     if (background && (el("ask-home")?.value || namingFolder || namingShared || savingPrompt || pastFolder || selectedNote())) return;
     participantMeetings = [...results.values()]; render();
-  } catch { if (current()) { participantLoading = false; participantError = "Couldn't load participant notes. Check your connection and click Refresh."; render(); } }
+  } catch { if (current()) { participantLoading = false; if (background) { participantMeetings = []; participantFirstPageReady = false; } participantError = "Couldn't load participant notes. Check your connection and click Refresh."; render(); } }
 }
 async function loadParticipantOptions(token) {
   const uid = currentUser.uid, account = accountNumber, number = ++participantOptionsLoadNumber;
@@ -1616,23 +1646,35 @@ async function refresh() {
   const current = () => number === loadNumber && currentUser?.uid === uid && auth.currentUser?.uid === uid;
   loadError = ""; organizationError = ""; organizationMessage = ""; organizationReady = false;
   recordingPreferencesReady = false;
-  let preferencesLoaded = false, foldersLoaded = false, organizationReadFailed = false;
+  entries = []; preferences = new Map(); folders = [];
+  let preferencesLoaded = false, foldersLoaded = false;
   const listeners = [];
   stopListening = () => { listeners.forEach((stop) => stop()); };
-  function organizationLoaded() { recordingPreferencesReady = preferencesLoaded; organizationReady = preferencesLoaded && foldersLoaded && !organizationReadFailed; renderFolders(); render(); }
-  function organizationFailed() {
-    if (!current()) return;
-    preview = []; clearPreview(uid);
-    organizationReadFailed = true; organizationReady = false; organizationError = "Couldn't load library organization. Check your connection and click Refresh.";
+  function organizationLoaded() {
+    recordingPreferencesReady = preferencesLoaded;
+    organizationReady = preferencesLoaded && foldersLoaded;
     renderFolders(); render();
   }
+  function libraryFailed(error, organizationRead = false) {
+    if (!current()) return;
+    ++loadNumber;
+    stopListening();
+    entries = []; preferences = new Map(); folders = [];
+    recordingPreferencesReady = false; organizationReady = false;
+    clearPreview(uid); closePlayer(); closeSharedTitleEditor();
+    el("refresh").disabled = false; setLoading(false);
+    if (organizationRead) organizationError = "Couldn't load library organization. Check your connection and click Refresh.";
+    else loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + error.message;
+    renderFolders(); render();
+  }
+  const organizationFailed = error => libraryFailed(error, true);
   el("refresh").disabled = true;
-  if (!entries.length) setLoading(true);
+  setLoading(true);
   message("Loading your library…");
   renderFolders(); render();
   try {
     if (!db) {
-      const firestore = await import(FB_CDN + "firebase-firestore.js");
+      const firestore = await recordingSDK ?? await import(FB_CDN + "firebase-firestore.js");
       if (!current()) return;
       const database = firestore.getFirestore(auth.app, CLOUD_CONFIG.firestoreDatabase);
       if (EMU) firestore.connectFirestoreEmulator(database, "127.0.0.1", 8080);
@@ -1640,37 +1682,24 @@ async function refresh() {
       db = database;
     }
   } catch (error) {
-    if (!current()) return;
-    el("refresh").disabled = false;
-    setLoading(false);
-    preview = []; clearPreview(uid);
-    loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + error.message;
-    render();
+    libraryFailed(error);
     return;
   }
-  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "recordings"), (snapshot) => {
-    if (!current()) return;
+  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "recordings"), { includeMetadataChanges: true }, (snapshot) => {
+    if (!current() || snapshot.metadata?.fromCache) return;
     entries = snapshot.docs.map((d) => d.data()).filter((r) => /^[a-z0-9]{16,40}$/.test(r.id) && typeof r.title === "string" && !meetingShareIDs.has(r.id))
       .sort((a, b) => createdMillis(b) - createdMillis(a));
     el("refresh").disabled = false;
     setLoading(false);
     render();
-  }, (e) => {
-    if (!current()) return;
-    el("refresh").disabled = false;
-    setLoading(false);
-    el("result-count").textContent = entries.length ? `${entries.length} videos` : "Unavailable";
-    preview = []; clearPreview(uid);
-    loadError = "Couldn't load your recordings. Check your connection and click Refresh. " + e.message;
-    render();
-  }));
-  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryPreferences"), (snapshot) => {
-    if (!current()) return;
+  }, libraryFailed));
+  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryPreferences"), { includeMetadataChanges: true }, (snapshot) => {
+    if (!current() || snapshot.metadata?.fromCache) return;
     preferences = new Map(snapshot.docs.map((d) => [d.id, d.data()]));
     preferencesLoaded = true; organizationLoaded();
   }, organizationFailed));
-  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryFolders"), (snapshot) => {
-    if (!current()) return;
+  listeners.push(fs.onSnapshot(fs.collection(db, "users", uid, "libraryFolders"), { includeMetadataChanges: true }, (snapshot) => {
+    if (!current() || snapshot.metadata?.fromCache) return;
     folders = snapshot.docs.map((d) => ({ id: d.id, ...d.data() })).filter((f) => typeof f.name === "string").sort((a, b) => a.name.localeCompare(b.name));
     foldersLoaded = true; organizationLoaded();
   }, organizationFailed));
@@ -1731,6 +1760,7 @@ try {
   observeReelAccount(am, auth, (user, candidate) => {
     const signedOut = signingOut || !!currentUser;
     ++accountNumber;
+    resetTranscriptSearch();
     if (calendar) { calendar.dispose(); calendar = null; }
     el("meeting-calendar-panel").hidden = true;
     closeSharedTitleEditor();
@@ -1740,7 +1770,7 @@ try {
     if (!publicSignup && notetaker && currentUser?.uid !== user?.uid) relayMeetingSchedule(null, "ask", []);
     if (currentUser && currentUser.uid !== user?.uid) clearPreview(currentUser.uid);
     releaseAudio();
-    currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; preview = validUser(user) && !notetaker ? readPreview(user.uid) : []; el("recordings").replaceChildren();
+    currentUser = user; ++loadNumber; ++meetingLoadNumber; ++upcomingLoadNumber; upcomingEvents = []; upcomingRetry = false; upcomingLoading = false; upcomingLoaded = false; showAllUpcoming = false; pastPerson = ""; pastRange = "any"; ++participantLoadNumber; ++noteLoadNumber; participantMeetings = []; participantLoading = false; participantFirstPageReady = false; participantError = ""; note = null; noteLoading = false; noteError = ""; loadError = ""; meetingError = ""; entries = []; meetings = []; meetingShareIDs = new Set(); meetingLoading = false; if (user) clearPreview(user.uid); el("recordings").replaceChildren();
     preferences = new Map(); folders = []; recordingPreferencesReady = false; organizationReady = false; organizationError = ""; organizationMessage = ""; pendingOrganization.clear(); creatingFolder = false;
     noteFolders = []; sharedFolders = []; savedPrompts = { mine: [], team: [] }; pastFolder = "";
     el("folder-form").hidden = true; el("folder-name").value = ""; el("folder-form").querySelector('button[type="submit"]').disabled = false; renderFolders(); organizationStatus();

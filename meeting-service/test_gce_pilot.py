@@ -545,3 +545,49 @@ def test_queue_reconciliation_warning_excludes_error_details(team, monkeypatch, 
     assert response.status_code == 200
     assert "HTTPError, HTTP 403" in caplog.text
     assert "private diagnostic detail" not in caplog.text
+
+
+def test_auth_handoff_keeps_one_execution_and_wakes_standby_even_if_start_was_lost(overflow, capsys):
+    p = overflow.primary
+    overflow.session.start_code = 503
+    for _ in range(2):
+        assert overflow.request("/internal/bot/auth-handoff", p).status_code == 202
+    logs = capsys.readouterr().out
+    assert logs.count("google_auth_sign_in_required") == 1
+    assert p["callback_token"] not in logs and p["meeting_url"] not in logs
+    assert len([c for c in overflow.calls if c[0] == "post"]) == 1
+    overflow.session.start_code = 200
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert [c[1] for c in overflow.calls if c[0] == "post"] == [overflow.secondary_url + "/start"] * 2
+    assert len([c for c in overflow.calls if c[0] == "private-queue"]) == 1
+    assert overflow.request("/internal/bot/authorize-entry", p).status_code == 204
+    overflow.claimed.add(p["output_prefix"] + "execution.lock")
+    runtime.reconcile_gce_team_queue(runtime._RequestReadCache(overflow.store))
+    assert len([c for c in overflow.calls if c[0] == "post"]) == 2
+    assert overflow.request("/internal/bot/status", p, status="joined", sequence=1).json["status"] == "joined"
+
+
+@pytest.mark.parametrize("reason", ["token", "revoked", "expired", "claimed", "entry", "denied", "no_standby"])
+def test_auth_handoff_only_before_entry_on_an_approved_live_unclaimed_marker(overflow, monkeypatch, reason):
+    p = dict(overflow.primary)
+    key = "executions/" + p["execution_id"]
+    if reason == "token":
+        p["callback_token"] = "wrong"
+    if reason == "revoked":
+        state, gen = overflow.store.load(overflow.key)
+        state["config"]["enabled"] = False
+        overflow.store.cas(overflow.key, state, gen)
+    if reason == "expired":
+        record, gen = overflow.store.load(key)
+        record["entry_deadline"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+        overflow.store.cas(key, record, gen)
+    if reason == "claimed":
+        overflow.claimed.add(p["output_prefix"] + "execution.lock")
+    if reason in {"entry", "denied"}:
+        status = "failed" if reason == "denied" else "requesting_entry"
+        assert overflow.request("/internal/bot/status", p, status=status, sequence=1, detail="denied").status_code == 200
+    if reason == "no_standby":
+        monkeypatch.delenv("BOT_GCE_TEAM_OVERFLOW_INSTANCE")
+    assert overflow.request("/internal/bot/auth-handoff", p).status_code in {403, 409}
+    assert not overflow.store.load(key)[0].get("auth_handoff")
+    assert not [c for c in overflow.calls if c[0] == "post"]

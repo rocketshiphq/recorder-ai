@@ -195,7 +195,7 @@ export function createWindowsRecorder({ BrowserWindow, desktopCapturer, ipcMain,
     const manualOnly=args.meeting?.manual===true;
     const title = manualOnly ? args.title : (args.meeting.title || 'Meeting');
     const calendar = args.meeting.calendar ?? null;
-    const privateLocalOnly = store.getSettings?.(args.ownerUserID)?.localTranscription === true
+    const privateLocalOnly = args.meeting.privateLocalOnly === true || store.getSettings?.(args.ownerUserID)?.localTranscription === true
       || (args.attendeeCopyAllowed === false && !calendar);
     const retryAt = Date.parse(args.meeting.end);
     const attendeeCopy = !manualOnly && args.attendeeCopyAllowed !== false && args.meeting.platform === 'google_meet'

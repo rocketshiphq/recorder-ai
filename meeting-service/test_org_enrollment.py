@@ -89,6 +89,82 @@ def test_enrolment_is_off_unless_configured(monkeypatch):
     assert calendar_runtime.enroll_organization(Store(), Factory(reachable={"a@northwind.example"})) == []
 
 
+def test_directory_names_batch_requests_only_missing_internal_invitees(org, monkeypatch):
+    from googleapiclient import discovery
+
+    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "admin@northwind.example")
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "organization")
+    owner = "owner@northwind.example"
+    a, b, c, d, e = [f"{letter}@northwind.example" for letter in "abcde"]
+    roster = [owner, a, b, c, d, e, "guest@example.com"]
+    record = {"provider": "meet", "owner_email": owner, "attendees": roster + ["unlisted@northwind.example"]}
+    event = {"calendar_id": "primary", "provider_event_id": "event", "participant_roster": roster}
+    names = {owner.upper(): "Calendar Owner"}
+    calls = []
+
+    class Credentials:
+        def with_subject(self, subject):
+            assert subject == "admin@northwind.example"
+            return self
+
+        def refresh(self, request):
+            assert request.http.timeout == 6
+
+    def credentials(scopes):
+        assert scopes == ["https://www.googleapis.com/auth/admin.directory.user.readonly"]
+        return Credentials()
+
+    class Directory:
+        def new_batch_http_request(self, callback):
+            self.callback = callback
+            return self
+
+        def users(self):
+            return self
+
+        def get(self, *, userKey, fields):
+            assert fields == "primaryEmail,aliases,nonEditableAliases,name(displayName,fullName),suspended,archived"
+            return userKey
+
+        def add(self, request, *, request_id):
+            assert request == request_id
+            calls.append(request_id)
+
+        def execute(self):
+            self.callback(a, {"primaryEmail": "alias-owner@northwind.example", "aliases": [a],
+                              "name": {"displayName": "Avery Stone", "fullName": "Legal Name"}}, None)
+            self.callback(b, {"primaryEmail": b, "name": {"fullName": "Bo Novak"}}, None)
+            self.callback(c, {"primaryEmail": c, "name": {}}, None)
+            self.callback(d, {"primaryEmail": "unrelated@northwind.example", "name": {"fullName": "Wrong Person"}}, None)
+            self.callback(e, {"primaryEmail": e, "suspended": True, "name": {"fullName": "Former User"}}, None)
+
+    monkeypatch.setattr(calendar_runtime.GoogleCalendarFactory, "_credentials", staticmethod(credentials))
+    monkeypatch.setattr(discovery, "build", lambda *args, **kwargs: Directory())
+    assert calendar_runtime.directory_attendee_names(record, event, names) == {a: "Avery Stone", b: "Bo Novak"}
+    assert calls == [a, b, c, d, e]
+    assert names == {owner.upper(): "Calendar Owner"}
+
+
+def test_directory_names_are_optional_without_config_or_on_provider_failure(org, monkeypatch):
+    owner = "owner@northwind.example"
+    record = {"provider": "meet", "owner_email": owner, "attendees": [owner]}
+    event = {"calendar_id": "primary", "provider_event_id": "event", "attendees": [owner]}
+    monkeypatch.delenv("MEETING_DIRECTORY_ADMIN", raising=False)
+    assert calendar_runtime.directory_attendee_names(record, event, None) is None
+    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "admin@northwind.example")
+
+    def unavailable(_):
+        raise TimeoutError()
+
+    monkeypatch.setattr(calendar_runtime.GoogleCalendarFactory, "_credentials", staticmethod(unavailable))
+    assert calendar_runtime.directory_attendee_names(record, event, None) == {}
+    assert calendar_runtime.directory_attendee_names(record, event, {owner: "Calendar Name"}) is None
+    assert calendar_runtime.directory_attendee_names(record, {**event, "calendar_id": "browser"}, None) is None
+    assert calendar_runtime.directory_attendee_names(record, {**event, "attendees": []}, None) is None
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    assert calendar_runtime.directory_attendee_names(record, event, None) is None
+
+
 def test_only_the_verified_company_address_can_use_an_enrolled_id(org):
     uid = org_placeholder_uid("avery@northwind.example")
     assert same_account(uid, {"sub": "firebase-avery", "email": "avery@northwind.example", "email_verified": True})

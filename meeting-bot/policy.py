@@ -6,6 +6,7 @@ from datetime import datetime
 from urllib.parse import urlsplit, parse_qs, urlencode
 
 PROVIDERS = {'meet', 'zoom', 'teams'}
+AUTH_HANDOFF = 75  # Worker exit: leave this unclaimed marker for the standby.
 
 
 def meeting_url(provider, value):

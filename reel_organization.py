@@ -74,6 +74,43 @@ def firebase_project():
     return project if re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project) else ""
 
 
+def _team_account(token):
+    """Check only the caller's account, without project-wide user access."""
+    import requests
+
+    key = os.getenv("REEL_FIREBASE_WEB_API_KEY", "").strip()
+    if not key or not token:
+        raise ValueError("Unable to verify team account")
+    response = requests.post(
+        "https://identitytoolkit.googleapis.com/v1/accounts:lookup",
+        headers={"X-Goog-Api-Key": key}, json={"idToken": token},
+        timeout=5, allow_redirects=False,
+    )
+    if response.status_code != 200:
+        raise ValueError("Unable to verify team account")
+    account, = response.json()["users"]
+    return account
+
+
+def require_current_team_session(project, claims, token):
+    """Compare each signed team identity with Firebase's current account state."""
+    if public_account_access():
+        return
+    uid, auth_time = claims.get("sub"), claims.get("auth_time")
+    if (not isinstance(uid, str) or not 0 < len(uid) <= 128
+            or claims.get("aud") != project or claims.get("iss") != f"https://securetoken.google.com/{project}"
+            or type(auth_time) is not int or auth_time <= 0 or (claims.get("firebase") or {}).get("tenant")):
+        raise ValueError("Invalid team identity")
+    account = _team_account(token)
+    since = account.get("validSince")
+    if (account.get("localId") != uid or account.get("disabled", False) is not False
+            or account.get("emailVerified") is not True
+            or not account.get("email") or account["email"].lower() != claims["email"].lower()
+            or not isinstance(since, str) or not re.fullmatch(r"[0-9]{1,19}", since)
+            or auth_time < int(since)):
+        raise ValueError("Invalid team session")
+
+
 def _safe_url(value, *, origin_only):
     if not value or any(ord(char) < 32 or char.isspace() for char in value):
         return ""

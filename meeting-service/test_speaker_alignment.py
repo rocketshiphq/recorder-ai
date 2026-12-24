@@ -281,23 +281,43 @@ def test_a_repeat_long_after_the_line_is_kept_as_new_speech():
 
 
 def test_caption_led_transcripts_give_the_summariser_named_dialogue():
-    from cloud_processing import caption_led
     from speech import _dialogue
     led = align('Short chunk.', caption(60, 75, LONG_AVA, 'Ava'), caption(76, 90, LONG_BEN, 'Ben'))
-    assert caption_led(led)
+    assert led['speaker_coverage'] == 1
     turns = _dialogue(led['text'], led['segments'])
     assert [turn['speaker_name'] for turn in turns] == ['Ava', 'Ben']
     matched = align(' '.join([LONG_AVA, LONG_BEN, 'After that the group agreed to pause the older videos and revisit pricing in January']),
                     caption(60, 75, LONG_AVA, 'Ava'))
-    assert not caption_led(matched)
+    assert matched['speaker_coverage'] < 1
+    assert [turn['speaker_name'] for turn in _dialogue(matched['text'], matched['segments'])] == ['Ava', None]
 
 
-def test_call_display_names_are_linked_to_invited_emails_only_when_unambiguous():
-    from cloud_processing import speaker_name_hints
-    attendees = ['avery@northwind.example', 'andy@client.example', 'sam.lee@x.com', 'sam.ray@x.com', 'quinn@northwind.example']
-    parts = [{'speaker_name': name} for name in ('Avery Stone', 'Andy Chang', 'Sam Lee', 'Quinn', 'Quinn R', 'Guest 7')]
-    hints = speaker_name_hints(attendees, {'andy@client.example': 'Andrew'}, parts)
-    assert hints == {'avery@northwind.example': 'Avery Stone', 'andy@client.example': 'Andrew'}
+def test_calendar_display_names_only_corroborate_unique_full_caption_labels():
+    from cloud_processing import attributed_transcript
+    attendees = ['a@northwind.example', 'b@northwind.example', 'c@northwind.example',
+                 'd@northwind.example', 'guest@example.com', 'quinn@northwind.example']
+    names = dict(zip(attendees, ['Avery Stone', 'Andrew Chang', 'Sam Lee', 'Sam Lee', 'Guest 7', 'Quinn Harper']))
+    labels = ['avery stone', 'Andy Chang', 'Sam Lee', 'Quinn', 'Other Person']
+    segments = [{'start': 0, 'end': 10, 'text': 'Send the report. Review the build. Confirm the proposal. Check the dates. Share the slides.'}]
+    turns = [caption(index, index + 1, text.strip(), label) for index, (text, label) in enumerate(zip(segments[0]['text'].split('.')[:-1], labels))]
+    result = attributed_transcript(segments, validate_caption_artifact(artifact(*turns), EXECUTION_ID, 'meet', 10), attendees, names)
+    assert [part['speaker_name'] for part in result['segments']] == labels
+    assert [part.get('speaker_roster_name') for part in result['segments']] == ['Avery Stone', None, None, None, None]
+    assert result['speaker_coverage'] == 1
+
+
+def test_matching_calendar_names_do_not_label_unknown_words_or_colliding_caption_ids():
+    from cloud_processing import attributed_transcript
+    attendee_names = {'a@example.com': 'Avery Stone'}
+    text = 'Send the report. Unmatched words here. Share the slides.'
+    segments = [{'start': 0, 'end': 10, 'text': text}]
+    turns = [caption(0, 1, 'Send the report', 'Avery Stone', speaker_id='one'),
+             caption(2, 3, 'Share the slides', 'AVERY STONE', speaker_id='two')]
+    result = attributed_transcript(segments, validate_caption_artifact(artifact(*turns), EXECUTION_ID, 'meet', 10), list(attendee_names), attendee_names)
+    assert [part.get('speaker_name') for part in result['segments']] == ['Avery Stone', None, 'AVERY STONE']
+    assert not any('speaker_roster_name' in part for part in result['segments'])
+    unavailable = attributed_transcript(segments, None, list(attendee_names), attendee_names)
+    assert not any('speaker_name' in part or 'speaker_roster_name' in part for part in unavailable['segments'])
 
 
 def test_an_explicit_request_naming_an_invited_person_sets_the_owner():

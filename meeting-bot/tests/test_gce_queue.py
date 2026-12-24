@@ -52,6 +52,18 @@ class PilotQueueTests(unittest.TestCase):
         worker.assert_called_once()
         marker.delete.assert_not_called()
 
+    def test_handed_off_marker_waits_for_peer_without_relaunch_or_deletion(self):
+        with patch.object(gce_queue, 'handed_off', {}):
+            worker, marker = self.consume([False], gce_queue.AUTH_HANDOFF)
+            worker.assert_called_once()
+            marker.delete.assert_not_called()
+            worker, marker = self.consume([False])
+            worker.assert_not_called()
+            marker.delete.assert_not_called()
+            worker, marker = self.consume([True])
+            worker.assert_not_called()
+            marker.delete.assert_called_once()
+
     def test_expired_marker_is_retained_until_terminal_callback_succeeds(self):
         self.data['entry_deadline'] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         worker, marker = self.consume([False, False])

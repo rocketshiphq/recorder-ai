@@ -24,7 +24,7 @@ struct MeetingCalendarsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             header
-            if ReelProduct.current != .notetaker { joiningStatus }
+
             meetingList
             Divider()
             controls
@@ -75,42 +75,6 @@ struct MeetingCalendarsView: View {
             }
             .help("Calendar settings")
         }
-    }
-
-    private var joiningStatus: some View {
-        let hasConsent = joining.hasStandingConsentForCurrentScope
-        let isReady = hasConsent && joining.autoJoin
-            && joining.visibleCalendarStatus.hasPrefix("Joining in Chrome is on")
-        let status = !hasConsent ? "Set up \(ReelProduct.current.displayName) to join meetings on this Mac."
-            : !joining.autoJoin ? "Paused on this Mac"
-            : isReady ? "On for this Mac while it’s awake" : joining.visibleCalendarStatus
-        return HStack(spacing: 10) {
-            Image(systemName: isReady ? "checkmark.circle.fill" : "laptopcomputer")
-                .font(ReelTypography.ui(15, weight: .semibold))
-                .foregroundStyle(mintText)
-                .frame(width: 34, height: 34)
-                .background(ReelPanelPalette.salmon.opacity(0.17), in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Calendar joining on this Mac").font(ReelTypography.subheadline.weight(.semibold))
-                Text(status)
-                    .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
-            }
-            Spacer()
-            if hasConsent {
-                Toggle("Calendar joining on this Mac", isOn: Binding(
-                    get: { joining.autoJoin }, set: { joining.setAutomaticJoining($0) }))
-                    .toggleStyle(.switch).labelsHidden().controlSize(.small)
-                    .disabled(joining.busy)
-            } else {
-                Button("Set Up…") { (NSApp.delegate as? AppDelegate)?.showMeetingSetup() }
-                    .buttonStyle(ReelProminentButtonStyle())
-                    .disabled(model.phase != .idle || joining.busy)
-            }
-        }
-        .padding(11)
-        .background(ReelPanelPalette.salmon.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var meetingList: some View {
@@ -221,7 +185,7 @@ struct MeetingCalendarsView: View {
                 Label(platformName(meeting.platform) + " link ready", systemImage: "link")
                     .font(ReelTypography.caption).foregroundStyle(ReelPanelPalette.muted)
             }
-            if let meeting = joining.selected, !joining.hasStandingConsent(for: meeting) {
+            if joining.selected != nil {
                 Toggle("Participants have agreed to recording", isOn: $manualConsent)
                     .toggleStyle(.checkbox)
                     .disabled(joining.busy)
@@ -252,10 +216,10 @@ struct MeetingCalendarsView: View {
                         Button("Cancel Join") { joining.cancel() }
                     } else if let meeting = joining.selected {
                         Button("Join & Record") {
-                            joining.join(meeting, confirmed: manualConsent || joining.hasStandingConsent(for: meeting),
+                            joining.join(meeting, confirmed: manualConsent,
                                          includeMicrophone: meeting.calendarID == "manual" ? model.meetingMicrophoneEnabled : true)
                         }
-                        .disabled(model.phase != .idle || !(manualConsent || joining.hasStandingConsent(for: meeting)))
+                        .disabled(model.phase != .idle || !manualConsent)
                         Button("Record open call") { recordOpenCall(meeting) }
                             .buttonStyle(ReelProminentButtonStyle())
                             .disabled(model.phase != .idle)

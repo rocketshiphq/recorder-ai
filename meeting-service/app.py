@@ -19,7 +19,7 @@ from flask import Flask, Request, Response, jsonify, request
 
 from reel_organization import (explicit_meeting_owner, firebase_project, is_internal_email, meeting_owner_allowed,
                                organization_domain, public_account_access, public_google_account, public_staging_uid_allowed,
-                               trusted_origins)
+                               require_current_team_session, trusted_origins)
 
 MAX_REQUEST = 300 * 1024
 MAX_TRANSCRIPT = 95_000
@@ -454,6 +454,10 @@ def verified_share_user(authorization):
             or claims.get("email_verified") is not True
             or not (public_google_account(claims) if public_account_access() else is_internal_email(claims.get("email")))):
         raise BridgeError("Recording access denied", 403)
+    try:
+        require_current_team_session(project, claims, authorization[7:])
+    except Exception:
+        raise BridgeError("Invalid Firebase token", 401) from None
     return uid
 
 
@@ -743,6 +747,7 @@ def verify_firebase(token, speech=False):
         raise BridgeError("Verified Firebase account required", 401)
     if not allowed_claims(claims, speech):
         raise BridgeError("Account is not allowed", 403)
+    require_current_team_session(project, claims, token)
     return claims
 
 

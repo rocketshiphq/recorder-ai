@@ -41,6 +41,23 @@ test('reminders are off by default and an opt-in schedules one local toast at me
   assert.deepEqual(f.clicks, ['focus']);
 });
 
+test('live recording alerts focus the opaque event, dedupe each issue and expire on account change', () => {
+  const f=fixture(),eventID='a'.repeat(64);
+  const issue={eventID,kind:'pending',message:'Check admission.'};
+  const update={owner:'owner-a',reminders:false,meetings:[meeting()],recordingIssues:[issue]};
+  f.scheduler.update(update);
+  f.scheduler.update(update);
+  assert.equal(f.timers.size,0); assert.equal(f.shown.length,1);
+  assert.equal(f.shown[0].options.body,issue.message);
+  assert.match(f.shown[0].options.toastXml,new RegExp('meetingId='+eventID));
+  assert.doesNotMatch(f.shown[0].options.toastXml,/Planning|owner-a/);
+  f.shown[0].click(); assert.deepEqual(f.clicks,['focus']);
+  f.scheduler.update({...update,recordingIssues:[{...issue,kind:'capture_stale',message:'Check the call.'}]});
+  assert.equal(f.shown.length,2);
+  f.scheduler.update({owner:'owner-b',reminders:false,meetings:[]});
+  f.shown[1].click(); assert.deepEqual(f.clicks,['focus']);
+});
+
 test('turning reminders off or changing account cancels pending notifications', () => {
   const f = fixture();
   f.scheduler.update({ owner: 'owner-a', reminders: true, meetings: [meeting()] });

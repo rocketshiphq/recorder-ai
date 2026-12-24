@@ -35,7 +35,7 @@ final class MeetingJoinCoordinator: ObservableObject {
             Task { await refresh() }
         }
     }
-    @Published private(set) var autoJoin = OrganizationState.defaults.bool(forKey: "meetingCalendar.localAutoJoin")
+    @Published private(set) var autoJoin = false
     @Published private(set) var standingConsent = OrganizationState.defaults.bool(forKey: "meetingCalendar.standingConsent")
     @Published private(set) var desktopCalendarSelection = CalendarSelection.load(from: OrganizationState.defaults)
     @Published private var googleCalendarIDs: Set<String> = []
@@ -51,34 +51,22 @@ final class MeetingJoinCoordinator: ObservableObject {
     private var localFirstEntries = Set<String>()
     @Published private var localFirstApproved = false
     private var verifiedAttendedRouting: DesktopCalendarRouting?
-    private var verifiedGoogleScopeRevision: String?
-
-    var localAutomationEnabled: Bool {
-        ReelProduct.current != .notetaker && MeetingSetupJoining.allowsAutomaticJoining(localOptIn: autoJoin,
-            localFirstApproved: localFirstApproved && hasScopedGoogleConsent,
-            standingConsent: hasStandingConsentForCurrentScope, manuallyPaused: macJoiningPaused)
-    }
+    private var lastAttendedStatusCheck: Date?
 
     var needsGoogleConsentForLocalPriority: Bool {
         localFirstApproved && !linkedGoogleCalendarIDs.isEmpty && !hasScopedGoogleConsent
     }
 
-    private var macJoiningPaused: Bool {
-        MeetingSetupJoining.manuallyPaused(owner: AppModel.shared.account?.userID, defaults: OrganizationState.defaults)
-    }
-
-    private var macIsAvailable: Bool {
-        guard AXIsProcessTrusted(), Permissions.screenRecording,
-              NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") != nil,
-              let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return session[kCGSessionOnConsoleKey as String] as? Bool == true &&
-            session["CGSSessionScreenIsLocked"] as? Bool != true && CGDisplayIsAsleep(CGMainDisplayID()) == 0
-    }
-
-    var localAutomationAvailable: Bool { localAutomationEnabled && macIsAvailable }
-
     func blocksAttendedRoom(_ call: ActiveMeeting) -> Bool {
         hasCurrentAccount && verifiedAttendedRouting?.blocksAttendedRoom(call.roomURL, now: Date()) == true
+    }
+
+    func refreshAttendedStatusIfNeeded() async {
+        guard AppModel.shared.account != nil else { return }
+        let now = Date()
+        if let lastAttendedStatusCheck, now.timeIntervalSince(lastAttendedStatusCheck) < 10 { return }
+        lastAttendedStatusCheck = now
+        await refresh()
     }
 
     func confirmAttendedRoom(_ call: ActiveMeeting) async -> Bool {
@@ -179,18 +167,6 @@ final class MeetingJoinCoordinator: ObservableObject {
             defaults.stringArray(forKey: "meetingCalendar.standingConsentCalendars").map(Set.init) == includedCalendars(scope)
     }
 
-    /// Pasted links always require explicit per-meeting consent.
-    func hasStandingConsent(for meeting: CalendarMeeting) -> Bool {
-        guard meeting.calendarID != "manual", hasStandingConsentForCurrentScope else { return false }
-        if meeting.calendarID == "reel-cloud" {
-            let selected = OrganizationState.defaults.stringArray(forKey: "meetingCalendar.standingGoogleCalendars")
-            guard let selected else { return true } // Existing users enabled all linked Google calendars.
-            return !googleCalendarIDs.isEmpty && Set(selected) == googleCalendarIDs
-        }
-        return EKEventStore.authorizationStatus(for: .event) == .fullAccess &&
-            includedCalendars(refreshScope).contains(meeting.calendarID)
-    }
-
     @Published private(set) var savingScheduledMeetingSettings = false
 
     func beginScheduledMeetingSettingsChange() -> Bool {
@@ -237,8 +213,7 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     func setAutomaticJoining(_ enabled: Bool) {
-        guard !enabled || ReelProduct.current != .notetaker else { return }
-        guard !enabled || hasStandingConsentForCurrentScope else { return }
+        guard !enabled else { return }
         let defaults = OrganizationState.defaults
         if let owner = AppModel.shared.account?.userID {
             MeetingSetupJoining.setManuallyPaused(!enabled, owner: owner, defaults: defaults)
@@ -290,27 +265,8 @@ final class MeetingJoinCoordinator: ObservableObject {
     func completeSetup(expectedOwner: String, expectedGeneration: UInt64,
                        selectedCalendarIDs: Set<String>,
                        includedCalendarIDs: Set<String>, googleCalendarIDs: Set<String>) -> Bool {
-        let scope = refreshScope
-        let appOwner = AppModel.shared.account?.userID ?? "local:\(getuid())"
-        guard AppModel.shared.account != nil, !refreshing, consentOwner == expectedOwner, appOwner == expectedOwner,
-              hasCurrentAccount, scope.generation == expectedGeneration,
-              (scope.selection.savedIDs ?? []) == selectedCalendarIDs,
-              includedCalendars(scope) == includedCalendarIDs, linkedGoogleCalendarIDs == googleCalendarIDs,
-              (!googleCalendarIDs.isEmpty || (!includedCalendarIDs.isEmpty && EKEventStore.authorizationStatus(for: .event) == .fullAccess)),
-              AXIsProcessTrusted(), LocalMeetingJoin.chromeControlsReady,
-              AppModel.shared.phase == .idle else { return false }
-        let defaults = OrganizationState.defaults
-        if scope.selection.savedIDs == nil {
-            CalendarSelection.save(selectedCalendarIDs, to: defaults)
-            desktopCalendarSelection = .saved(selectedCalendarIDs)
-        }
-        defaults.set(googleCalendarIDs.sorted(), forKey: "meetingCalendar.standingGoogleCalendars")
-        defaults.set(expectedOwner, forKey: "meetingCalendar.standingConsentOwner")
-        saveConsentScope(selectedCalendarIDs, included: includedCalendarIDs)
-        defaults.set(true, forKey: "meetingCalendar.standingConsent")
-        standingConsent = true
-        setAutomaticJoining(true)
-        return true
+        // Legacy setup can never grant permission to enter future calls.
+        return false
     }
 
     func updateBackgroundMonitoring() {
@@ -329,20 +285,20 @@ final class MeetingJoinCoordinator: ObservableObject {
         }
     }
 
-    func refresh(allowAutomaticJoin: Bool = true) async {
+    func refresh() async {
         if let refreshTask {
             await refreshTask.task.value
-            if !Task.isCancelled, refreshTask.scope != refreshScope { await refresh(allowAutomaticJoin: allowAutomaticJoin) }
+            if !Task.isCancelled, refreshTask.scope != refreshScope { await refresh() }
             return
         }
         let scope = refreshScope
         let task = Task {
             defer { self.refreshTask = nil }
-            await self.reloadCalendars(scope: scope, allowAutomaticJoin: allowAutomaticJoin)
+            await self.reloadCalendars(scope: scope)
         }
         refreshTask = (scope, task)
         await task.value
-        if !Task.isCancelled, scope != refreshScope { await refresh(allowAutomaticJoin: allowAutomaticJoin) }
+        if !Task.isCancelled, scope != refreshScope { await refresh() }
     }
 
     private var refreshScope: RefreshScope {
@@ -350,7 +306,7 @@ final class MeetingJoinCoordinator: ObservableObject {
                      selection: CalendarSelection.load(from: OrganizationState.defaults))
     }
 
-    private func reloadCalendars(scope: RefreshScope, allowAutomaticJoin: Bool) async {
+    private func reloadCalendars(scope: RefreshScope) async {
         let owner = await CloudAuth.shared.current?.userID
         guard refreshScope == scope, AppModel.shared.account?.userID == owner else { return }
         let currentConsentOwner = owner ?? "local:\(getuid())"
@@ -372,7 +328,7 @@ final class MeetingJoinCoordinator: ObservableObject {
             routingRevision += 1; accountIdentity = owner; calendarAccountGeneration = scope.generation
             requiredEntryMeetings = []; localFirstEntries = []; desktopEntries = [:]
             localFirstApproved = false; verifiedAttendedRouting = nil
-            googleCalendarIDs = []; googleCalendarVerified = false; verifiedGoogleScopeRevision = nil
+            googleCalendarIDs = []; googleCalendarVerified = false
             skippedOccurrences = MeetingOccurrenceSkips(owner: owner, defaults: OrganizationState.defaults)
         }
         // Never retain another refresh/account's authority while a routing request is pending.
@@ -399,22 +355,13 @@ final class MeetingJoinCoordinator: ObservableObject {
         var verifiedGoogleIDs = Set<String>()
         var entryMeetings = Set<String>()
         var firstEntries = Set<String>()
-        var googleScopeRevision: String?
-        var readinessAttempted = false
         if let session = await CloudAuth.shared.current {
             guard session.userID == owner else { return }
             do {
                 let current = try await CloudAuth.shared.validSession()
                 guard current.userID == session.userID else { return }
-                let localFirst = ReelProduct.current != .notetaker && hasStandingConsentForCurrentScope && hasScopedGoogleConsent && !macJoiningPaused && macIsAvailable
-                if localFirst && localFirstApproved {
-                    readinessAttempted = true
-                    await sendDesktopReadiness(token: current.idToken, scope: scope, scopeRevision: verifiedGoogleScopeRevision)
-                }
-                guard refreshScope == scope, AppModel.shared.account?.userID == owner else { return }
-                let coordinated = localFirst && !macJoiningPaused && hasStandingConsentForCurrentScope && macIsAvailable
                 var request = URLRequest(url: ScheduledDesktopCalendarRequest.feed(
-                    base: base, localFirst: coordinated, botFirst: ReelProduct.current == .notetaker), timeoutInterval: 15)
+                    base: base, localFirst: false, botFirst: true), timeoutInterval: 15)
                 request.setValue("Bearer \(current.idToken)", forHTTPHeaderField: "Authorization")
                 let (data, response) = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
                 guard await CloudAuth.shared.current?.userID == current.userID, refreshScope == scope else { return }
@@ -423,7 +370,6 @@ final class MeetingJoinCoordinator: ObservableObject {
                    let events = body["events"] as? [[String: Any]],
                    let routing = DesktopCalendarRouting(payload: body, now: Date()) {
                     verifiedGoogleIDs = Set(body["calendar_ids"] as? [String] ?? [])
-                    googleScopeRevision = body["scope_revision"] as? String
                     desktopRouting = routing; routingRevision += 1
                     localFirstApproved = routing.localFirstApproved
                     verifiedAttendedRouting = routing
@@ -461,15 +407,10 @@ final class MeetingJoinCoordinator: ObservableObject {
         googleCalendarVerified = owner != nil && !cloudFailure
         if !cloudFailure {
             googleCalendarIDs = verifiedGoogleIDs
-            verifiedGoogleScopeRevision = googleScopeRevision
         }
         if !cloudFailure, standingConsent,
            let saved = OrganizationState.defaults.stringArray(forKey: "meetingCalendar.standingGoogleCalendars"),
            verifiedGoogleIDs != Set(saved) { invalidateStandingConsent() }
-        if allowAutomaticJoin, !readinessAttempted, !cloudFailure, localFirstApproved, hasScopedGoogleConsent,
-           localAutomationAvailable, let session = await CloudAuth.shared.current, session.userID == owner {
-            await sendDesktopReadiness(token: session.idToken, scope: scope, scopeRevision: googleScopeRevision)
-        }
         guard refreshScope == scope, AppModel.shared.account?.userID == owner else { return }
         found = found.filter { DesktopCalendarRouting.allowsLocal($0, routing: desktopRouting) }
         cloudMeetings = cloudFound.sorted { $0.start < $1.start }
@@ -490,21 +431,7 @@ final class MeetingJoinCoordinator: ObservableObject {
                     verifiedGoogleIDs.isEmpty {
             calendarStatus = discovery.authorizationMessage
         }
-        else if ReelProduct.current == .notetaker { calendarStatus = "Only the bot can join automatically. Recording on this Mac is manual." }
-        else if !hasStandingConsentForCurrentScope { calendarStatus = "Set up automatic joining for your selected calendars." }
-        else if !localAutomationEnabled { calendarStatus = "Joining in Chrome on this Mac is paused." }
-        else if !AXIsProcessTrusted() { calendarStatus = "To join in Chrome, allow \(ReelProduct.current.displayName) in System Settings → Privacy & Security → Accessibility." }
-        else if includedCalendars(scope).isEmpty && verifiedGoogleIDs.isEmpty { calendarStatus = discovery.authorizationMessage }
-        else { calendarStatus = "Joining in Chrome is on while this Mac is awake. \(meetings.filter { $0.calendarID != "manual" }.count) upcoming or ongoing meetings found." }
-        if allowAutomaticJoin && !ProductOwnership.localOnlyNotetaker && localAutomationAvailable && !busy && AppModel.shared.phase == .idle {
-            if let due = meetings.first(where: {
-                canScheduleAutomaticJoin($0) &&
-                !isSkipped($0) && hasStandingConsent(for: $0) && schedule.shouldAttempt(key: Self.key($0), start: $0.start, end: $0.end, now: Date()) && AppModel.shared.existingMeeting(forOccurrence: $0.id) == nil
-            }) {
-                schedule.begin(key: Self.key(due), now: Date())
-                join(due, confirmed: true, includeMicrophone: false, automatic: true)
-            }
-        }
+        else { calendarStatus = "Only the bot can join automatically. Click Join to open a meeting on this Mac." }
     }
 
     func chooseManualDesktop(_ meeting: CloudCalendarMeeting) async throws -> String {
@@ -603,7 +530,7 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     func join(_ meeting: CalendarMeeting, confirmed: Bool, includeMicrophone: Bool = true, automatic: Bool = false) {
-        guard confirmed, !busy, AppModel.shared.phase == .idle else { return }
+        guard MeetingSetupJoining.allowsLocalEntry(confirmed: confirmed, automatic: automatic), !busy, AppModel.shared.phase == .idle else { return }
         guard AppModel.shared.existingMeeting(forOccurrence: meeting.id) == nil else { status = "This meeting is already in your \(ReelProduct.current.displayName) library."; return }
         busy = true; accessibilitySettingsURL = nil; status = "Preparing to join"
         automaticJoinInFlight = automatic
@@ -877,27 +804,9 @@ final class MeetingJoinCoordinator: ObservableObject {
                       body: reason.isEmpty ? "Open \(ReelProduct.current.displayName) to join and record this meeting." : reason, url: url.url)
     }
 
-    func canScheduleAutomaticJoin(_ meeting: CalendarMeeting) -> Bool {
-        let entryRequired = requiredEntryMeetings.contains(meeting.id)
-        return (!desktopClaimsRequired && !entryRequired) || verifiedDesktopEventID(for: meeting, hybridEntry: entryRequired) != nil
-    }
-
     private func verifiedDesktopEventID(for meeting: CalendarMeeting, hybridEntry: Bool = false) -> String? {
         guard hybridEntry || desktopRouting?.requiresDesktopClaims == true else { return nil }
         return cloudIDs.first { $0.value == meeting.id && $0.key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil }?.key
-    }
-
-    private func sendDesktopReadiness(token: String, scope: RefreshScope, scopeRevision: String?) async {
-        guard !busy, AppModel.shared.phase == .idle, localAutomationAvailable, hasScopedGoogleConsent else { return }
-        do {
-            _ = try await ScreenCapture.shareableContent()
-            guard refreshScope == scope, localAutomationAvailable, hasScopedGoogleConsent, !busy, AppModel.shared.phase == .idle else { return }
-            let request = try ScheduledDesktopCalendarRequest.readiness(base: base, token: token, scopeRevision: scopeRevision)
-            _ = try await URLSession.shared.data(for: request, delegate: DesktopCalendarRedirectBlocker())
-        } catch {
-            // Missing readiness must not block reading ownership or manually joining.
-            log.debug("Desktop calendar readiness could not be refreshed")
-        }
     }
 
     private func requestDesktopClaim(_ claim: DesktopClaim, action: DesktopClaimAction,
@@ -984,7 +893,7 @@ final class MeetingJoinCoordinator: ObservableObject {
     }
 
     private func isAutomaticCaptureAuthorized(for meeting: CalendarMeeting, consentRevision: Int) -> Bool {
-        consentRevision == automaticConsentRevision && localAutomationEnabled && !isSkipped(meeting) && hasStandingConsent(for: meeting)
+        false
     }
 
     private func captureAuthorized(_ meeting: CalendarMeeting, expectedOwner: String?,

@@ -63,16 +63,11 @@ final class MeetingSetupTests: XCTestCase {
         XCTAssertTrue(MeetingSetupJoining.shouldMonitorInBackground(defaults: defaults))
     }
 
-    func testInheritedAutomaticJoiningRequiresCloudApprovalAndCurrentStandingConsent() {
-        for localOptIn in [false, true] {
-            for cloudApproved in [false, true] {
-                XCTAssertEqual(MeetingSetupJoining.allowsAutomaticJoining(localOptIn: localOptIn,
-                    localFirstApproved: cloudApproved, standingConsent: true, manuallyPaused: false), localOptIn || cloudApproved)
-                XCTAssertFalse(MeetingSetupJoining.allowsAutomaticJoining(localOptIn: localOptIn,
-                    localFirstApproved: cloudApproved, standingConsent: false, manuallyPaused: false))
-                XCTAssertFalse(MeetingSetupJoining.allowsAutomaticJoining(localOptIn: localOptIn,
-                    localFirstApproved: cloudApproved, standingConsent: true, manuallyPaused: true))
-            }
+    func testLocalEntryRequiresExplicitConfirmationAndRejectsScheduledRequests() {
+        XCTAssertTrue(MeetingSetupJoining.allowsLocalEntry(confirmed: true, automatic: false))
+        XCTAssertFalse(MeetingSetupJoining.allowsLocalEntry(confirmed: false, automatic: false))
+        for confirmed in [true, false] {
+            XCTAssertFalse(MeetingSetupJoining.allowsLocalEntry(confirmed: confirmed, automatic: true))
         }
     }
 

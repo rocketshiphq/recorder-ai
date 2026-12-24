@@ -48,7 +48,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     ` }));
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
       export const getFirestore=()=>({}); export const collection=(...x)=>x; export const query=x=>x;
-      export const orderBy=()=>null; export const onSnapshot=(_q,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
+      export const orderBy=()=>null; export const onSnapshot=(_q,options,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
     `}));
     let syncRequests = 0;
     await page.route('https://meetings.example.test/**', route => {
@@ -167,7 +167,11 @@ test('a host with one address per product keeps each page on its own address', a
       export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false, googleAccountLabel='a work account';
       const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
       const auth={currentUser:user}; const am={signOut:async()=>{auth.currentUser=null; window.reelAuth(null,null)}, signInWithPopup:async()=>{}};
-      export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{window.reelAuth=cb;cb(user,user)};
+      export const loadAuth=async()=>{
+        if (!sessionStorage.authReady) await new Promise(resolve=>{window.finishAuth=()=>{sessionStorage.authReady='1';resolve()}});
+        return {auth,am};
+      };
+      export const observeReelAccount=(_am,_auth,cb)=>{window.reelAuth=cb;cb(user,user)};
       export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()}); export const googleSignInProvider=()=>({});
     ` }));
     let firestoreRequests = 0;
@@ -175,11 +179,17 @@ test('a host with one address per product keeps each page on its own address', a
       if (page.url().includes('/notetaker-page') && request.url().endsWith('/firebase-firestore.js')) firestoreRequests++;
     });
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
-      export const getFirestore=()=>({}); export const collection=(...x)=>x; export const query=x=>x;
-      export const orderBy=()=>null; export const onSnapshot=(q,cb)=>{
+      window.evaluatedRecorderSDK = true;
+      export const getFirestore=()=>{window.openedRecordingDatabase=true;return {}}; export const collection=(...x)=>x; export const query=x=>x;
+      export const orderBy=()=>null; export const onSnapshot=(q,options,cb,error)=>{
         if(q.at(-1)==="recordings"){
-          window.sendVideos=title=>cb({docs:[{data:()=>({id:"a".repeat(32),title,status:"ready",durationSeconds:42})}]});
+          window.failRecordings=()=>error(new Error("Permission denied"));
+          window.sendVideos=(title,fromCache=false)=>cb({metadata:{fromCache},docs:[{data:()=>({id:"a".repeat(32),title,status:"ready",durationSeconds:42})}]});
           if (!sessionStorage.hold) queueMicrotask(()=>window.sendVideos("First recording"));
+        } else if (q.at(-1)==="libraryFolders") {
+          window.failFolders=()=>error(new Error("Permission denied"));
+          window.sendFolders=()=>cb({docs:[{id:"fixture",data:()=>({name:"Private folder"})}]});
+          queueMicrotask(window.sendFolders);
         } else queueMicrotask(()=>cb({docs:[]}));
         return ()=>{};
       };
@@ -192,7 +202,11 @@ test('a host with one address per product keeps each page on its own address', a
     await page.route('https://delivery.example.test/**', route => route.fulfill({json:{meetings:[],next_cursor:null}}));
     const hosted = `http://127.0.0.1:${server.address().port}`;
     await page.addInitScript(() => Object.defineProperty(navigator, 'platform', {value:'Win32'}));
-    await page.goto(`${hosted}/recorder`);
+    await page.goto(`${hosted}/recorder`, {waitUntil:'commit'});
+    await page.waitForFunction(() => window.evaluatedRecorderSDK && !!window.finishAuth, null, {timeout:5000});
+    assert.equal(await page.evaluate(() => !!window.openedRecordingDatabase), false);
+    assert.equal(await page.locator('.recording').count(), 0);
+    await page.evaluate(() => window.finishAuth());
     await page.getByText('First recording', {exact:true}).waitFor();
     assert.equal(await page.locator('#nav-recent').count(), 0);
     assert.equal(await page.locator('[data-recorder-download]').textContent(), 'Download Recorder AI for Windows');
@@ -201,12 +215,28 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await page.locator('.record-menu [data-recorder]').last().getAttribute('href'), hosted + '/notetaker-page/record');
     await page.evaluate(() => { sessionStorage.hold = '1'; });
     await page.reload();
-    await page.getByText('First recording', {exact:true}).waitFor({timeout:5000});
-    assert.equal(await page.locator('.recording-actions').count(), 0);
     await page.waitForFunction(() => !!window.sendVideos);
+    await page.evaluate(() => window.sendVideos('Cached recording', true));
+    assert.equal(await page.getByText('First recording', {exact:true}).count(), 0);
+    assert.equal(await page.getByText('Cached recording', {exact:true}).count(), 0);
+    assert.equal(await page.locator('.recording-actions').count(), 0);
+    assert.equal(await page.evaluate(() => performance.getEntriesByName('reel:recordings-ready').length), 0);
     await page.evaluate(() => window.sendVideos('Updated recording'));
     await page.getByText('Updated recording', {exact:true}).waitFor();
+    assert.equal(await page.evaluate(() => performance.getEntriesByName('reel:recordings-ready').length), 1);
     assert.equal(await page.getByText('First recording', {exact:true}).count(), 0);
+    await page.getByText('Private folder', {exact:true}).first().waitFor();
+    await page.evaluate(() => { window.failRecordings(); window.sendFolders(); window.sendVideos('Late title'); });
+    assert.equal(await page.locator('.recording').count(), 0);
+    assert.equal(await page.getByText('Private folder', {exact:true}).count(), 0);
+    assert.equal(await page.locator('#result-count').textContent(), 'Unavailable');
+    await page.locator('#refresh').click();
+    await page.evaluate(() => window.sendVideos('Recovered recording'));
+    await page.getByText('Recovered recording', {exact:true}).waitFor();
+    await page.getByText('Private folder', {exact:true}).first().waitFor();
+    await page.evaluate(() => { window.failFolders(); window.sendFolders(); window.sendVideos('Late title'); });
+    assert.equal(await page.locator('.recording').count(), 0);
+    assert.equal(await page.getByText('Private folder', {exact:true}).count(), 0);
     await page.locator('#sign-out').click();
     assert.equal(await page.locator('.recording').count(), 0);
     assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(k => k.includes('library-preview'))), false);
@@ -234,7 +264,9 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await page.getByText(phoneNote.summary).count(), 1);
     const task = 'Owner: Send the signed contract to finance today (due: Friday)';
     const detail = { ...phoneNote, summary: 'Outcome\nThe renewal is moving ahead.\n\nKey points\n• Budget: A pause was recommended for the winter pilot.\n\nDecisions\n• Renew for one year.\n\nAction items\n• ' + task + '\n• Alex: Update the plan.\n• Owner unconfirmed: Confirm the venue.\n\nOpen questions\n• Is hiring approved?',
-      segments: [{start: 65, text: 'Send the signed contract to finance today.'}], workspace: { access: 'recipient', can_edit: true, tasks: {} } };
+      transcript_text: 'Speaker identification is partial. Names are platform display labels. Timings are approximate.\n\nAlex: Send the signed contract to finance today.\nSpeaker unknown: The venue is still undecided.',
+      segments: [{start: 65, text: 'Send the signed contract to finance today.', speaker_name: 'Alex', speaker_source: 'google_meet_caption', speaker_match: 'caption_text_match', speaker_attribution: 'partial'},
+        {start: 91, text: 'The venue is still undecided.'}], workspace: { access: 'recipient', can_edit: true, tasks: {} } };
     const endpoint = 'https://delivery.example.test/delivery/meetings/' + phoneNote.id;
     await page.route(endpoint, route => route.fulfill({ json: { meeting: detail } }));
     await page.route(endpoint + '/tasks', route => {
@@ -254,6 +286,8 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await recap.locator('.nt-source').count(), 1);
     await recap.getByRole('button', { name: 'Show transcript at 1:05' }).click();
     assert.equal(await page.locator('.nt-turn p:focus').textContent(), detail.segments[0].text);
+    assert.deepEqual(await page.locator('.nt-turn .nt-stamp').allTextContents(), ['1:05', '1:31']);
+    assert.deepEqual(await page.locator('.nt-turn strong').allTextContents(), ['Alex', 'Speaker unknown']);
     await page.getByRole('tab', { name: 'Action items (3)' }).click();
     assert.equal(await page.locator('#note-task-0').isChecked(), true);
     await page.getByRole('tab', { name: 'Summary' }).click();
@@ -299,7 +333,7 @@ test('workspace loads against the existing team Hosting auth modules', async () 
     `}));
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
       export const getFirestore=()=>({});export const collection=(...x)=>x;export const query=x=>x;export const orderBy=()=>null;
-      export const onSnapshot=(_q,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
+      export const onSnapshot=(_q,options,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
     `}));
     await page.route('https://meetings.example.test/**', route => route.fulfill({json:{events:[],meetings:[],capabilities:{calendar:true}}}));
     await page.route('https://delivery.example.test/**', route => route.fulfill({json:{meetings:[],next_cursor:null}}));
@@ -330,31 +364,47 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     ` }));
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
       export const getFirestore=()=>({}); export const collection=(...x)=>x; export const query=x=>x;
-      export const orderBy=()=>null; export const onSnapshot=(_q,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
+      export const orderBy=()=>null; export const onSnapshot=(_q,options,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
     `}));
     const soon = new Date(Date.now() + 5 * 60000), later = new Date(Date.now() + 35 * 60000);
     const eventId = 'e'.repeat(64);
     const consentId = 'f'.repeat(64);
-    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' }));
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
+      window.fixtureScheduleMessages = [];
+      window.addEventListener('message', e => { if (e.data?.type === 'REEL_MEETING_SCHEDULE') window.fixtureScheduleMessages.push(e.data); });
+    });
     const liveMeeting = { start: new Date(Date.now() - 60000).toISOString(), end: later.toISOString(), attendees: [] };
     const recoveryFixtures = [
       { ...liveMeeting, id: 'a'.repeat(64), title: 'Interrupted desktop', status: 'completed', capture_provider: 'desktop', stop_reason: 'source_lost' },
       { ...liveMeeting, id: 'b'.repeat(64), title: 'Denied room', status: 'failed', failure_category: 'lobby_denied' },
-      { ...liveMeeting, id: 'c'.repeat(64), title: 'Waiting room', status: 'awaiting_admission' },
+      { ...liveMeeting, id: 'c'.repeat(64), title: 'Waiting room', status: 'awaiting_admission', capture_provider: 'cloud', start: new Date(Date.now()-120000).toISOString() },
+    ];
+    const healthFixtures = [
+      { ...liveMeeting, id: '2'.repeat(64), title: 'Delayed start', start: new Date(Date.now()-120000).toISOString(), status: 'requesting_entry', capture_provider: 'cloud' },
+      { ...liveMeeting, id: '3'.repeat(64), title: 'Stale capture', status: 'recording', capture_provider: 'cloud', capture_stale: true, audio_warning: 'prolonged_silence' },
+      { ...liveMeeting, id: '4'.repeat(64), title: 'Silent capture', status: 'recording', capture_provider: 'cloud', audio_warning: 'prolonged_silence' },
+      { ...liveMeeting, id: '5'.repeat(64), title: 'Provider gate', status: 'failed', capture_provider: 'cloud', failure_category: 'auth', local_fallback_allowed: false },
+      { ...liveMeeting, id: '6'.repeat(64), title: 'Technical failure', status: 'failed', capture_provider: 'cloud', failure_category: 'startup', local_fallback_allowed: true },
+      { ...liveMeeting, id: '7'.repeat(64), title: 'Private recovery', status: 'failed', capture_provider: 'cloud', failure_category: 'capture_interrupted',
+        start: new Date(Date.now()-120000).toISOString(), end: new Date(Date.now()-1000).toISOString(), recovery_status: 'recovered',
+        transcript_available: true, recovery_summary_available: true, local_fallback_allowed: true },
     ];
     const consentEvent = { ...liveMeeting, id: consentId, title: 'Live cloud call', status: 'awaiting_consent', capture_provider: 'cloud' };
     const futureConsent = { ...consentEvent, id: 'd'.repeat(64), title: 'Future cloud call', start: soon.toISOString() };
     const desktopConsent = { ...consentEvent, id: '1'.repeat(64), title: 'Live desktop call', capture_provider: 'desktop' };
     const joins = [], approvals = [];
+    let unavailable = true;
     await page.route('https://meetings.example.test/**', route => {
       const url = new URL(route.request().url());
+      if (url.pathname === '/calendar/meetings' && unavailable) return route.fulfill({status:503});
       if (url.pathname === `/calendar/meetings/${eventId}/join`) { joins.push(route.request().headers().authorization); return route.fulfill({json:{url:'https://meet.example.test/abc'}}); }
       if (url.pathname === `/calendar/meetings/${consentId}/approve`) {
         approvals.push({method:route.request().method(), token:route.request().headers().authorization, body:route.request().postDataJSON()});
         return route.fulfill({json:{status:'dispatching'}});
       }
-      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures, consentEvent, futureConsent, desktopConsent],
-        events:[consentEvent, futureConsent, desktopConsent], config:{enabled:true,calendar_ids:['primary'],consent_mode:'ask'}, capabilities:{calendar:true,provider:'desktop',cloud_providers:['google_meet']}, consent_mode:'ask'}});
+      return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures, ...healthFixtures, consentEvent, futureConsent, desktopConsent],
+        events:[consentEvent, futureConsent, desktopConsent, ...healthFixtures], config:{enabled:true,calendar_ids:['primary'],consent_mode:'ask'}, capabilities:{calendar:true,provider:'desktop',cloud_providers:['google_meet']}, consent_mode:'ask'}});
     });
     const note = {id:'reel_'+'a'.repeat(64),title:'Peak weekly',started_at:'2026-11-25T10:00:00Z',attendees:['avery@northwind.example'],summary:'Outcome\nBudgets hold.',duration_seconds:1800};
     const asked = [];
@@ -367,6 +417,9 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     });
     await page.context().route('https://meet.example.test/**', route => route.fulfill({contentType:'text/html', body:'<title>meeting</title>'}));
     await page.goto(`http://127.0.0.1:${server.address().port}/reel/notetaker#meetings`);
+    await page.getByText('Couldn’t check recording status. Retrying…', {exact:true}).waitFor();
+    unavailable = false;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     const resume = page.getByRole('link',{name:'Resume notes'});
     await resume.waitFor();
     assert.equal(await resume.getAttribute('href'), 'reel-notetaker://resume-meeting?id=' + 'a'.repeat(64));
@@ -379,6 +432,45 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
       return ['google_meet', 'teams', 'zoom', undefined].map(meeting_platform =>
         recoveryAction({...entry, meeting_platform}, {mac:false, windows:true}, now));
     });
+    const botStates = await page.evaluate(async () => {
+      const {meetingStatus, recoveryAction, stopExplanation} = await import('/meeting-calendar.js');
+      const now = Date.now();
+      const event = { id:'b'.repeat(64), status:'failed', failure_category:'auth', capture_provider:'cloud',
+        start:new Date(now-60000).toISOString(), end:new Date(now+60000).toISOString() };
+      return [meetingStatus({...event, status:'dispatching'}, now), meetingStatus({...event, status:'requesting_entry'}, now),
+        meetingStatus(event), stopExplanation(event), recoveryAction(event, {}, now),
+        recoveryAction(event, {}, now + 61000), recoveryAction({...event, continuation_status:'begun'}, {}, now),
+        recoveryAction({...event, local_fallback_allowed:true}, {windows:true}, now),
+        recoveryAction({...event, local_fallback_allowed:false}, {mac:true}, now),
+        meetingStatus({...event, status:'requesting_entry'}, now + 1)];
+    });
+    assert.deepEqual(botStates.slice(0,3), ['Preparing to join','Preparing to join','Cloud bot couldn’t sign in or verify access']);
+    assert.match(botStates[3], /workspace admin/);
+    assert.equal(botStates[4].label, 'Record without bot');
+    assert.match(botStates[4].url, /record.*mode=meeting/);
+    assert.deepEqual(botStates.slice(5,7), [null,null]);
+    assert.deepEqual(botStates[7], {label:'Record privately on this PC', url:'reel-notetaker://record-open-call?id='+'b'.repeat(64)});
+    assert.equal(botStates[8], null);
+    assert.equal(botStates[9], 'Recording start delayed');
+    const alertRows = name => page.locator('.nt-upcoming').filter({hasText:name});
+    await alertRows('Delayed start').getByRole('alert').getByText(/Recording hasn’t started within a minute/).waitFor();
+    await alertRows('Stale capture').getByRole('alert').getByText(/No recorder update for 90 seconds/).waitFor();
+    await alertRows('Silent capture').getByRole('alert').getByText(/No audio for 90 seconds/).waitFor();
+    assert.equal(await alertRows('Provider gate').getByRole('link', {name:/record/i}).count(), 0);
+    const technical = alertRows('Technical failure').getByRole('link', {name:'Record privately on this Mac'});
+    assert.equal(await technical.getAttribute('href'), 'reel-notetaker://record-open-call?id=' + '6'.repeat(64));
+    const privateRecovery = page.getByRole('region', {name:'Private interrupted recordings'});
+    await privateRecovery.getByText(/Private partial transcript and available notes/).waitFor();
+    const privateLink = await privateRecovery.getByRole('link', {name:'View private recording files'}).getAttribute('href');
+    const relayedHealth = await page.evaluate(() => {
+      const events = window.fixtureScheduleMessages.at(-1).events;
+      return [events.find(e => e.id === '3'.repeat(64)), events.find(e => e.id === '5'.repeat(64)), events.find(e => e.id === '6'.repeat(64))];
+    });
+    assert.equal(relayedHealth[0].capture_provider, 'cloud');
+    assert.equal(relayedHealth[0].capture_stale, true);
+    assert.equal(relayedHealth[0].audio_warning, 'prolonged_silence');
+    assert.equal(relayedHealth[1].local_fallback_allowed, false);
+    assert.equal(relayedHealth[2].local_fallback_allowed, true);
     const resumeOnPC = {label:'Resume notes on this PC',url:'reel-notetaker://resume-meeting?id=' + 'a'.repeat(64)};
     assert.deepEqual(windowsActions,[resumeOnPC,resumeOnPC,null,null]);
     assert.equal(await page.getByRole('link',{name:'Take notes on this Mac'}).getAttribute('href'), 'reel-notetaker://record-open-call?id=' + 'b'.repeat(64));
@@ -397,9 +489,18 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     assert.equal(await page.locator('.nt-answer p').first().textContent(), 'Budgets hold for December.');
     assert.equal(await page.locator('.nt-answer li').textContent(), 'Revisit in January');
     assert.equal(await page.locator('.nt-answer a').getAttribute('href'), `http://127.0.0.1:${server.address().port}/reel/notetaker#meetings/${note.id}`);
+    assert.match(privateLink, /#calendar-recovery=7{64}$/);
+    await privateRecovery.getByRole('link', {name:'View private recording files'}).click();
+    const privateRow = page.locator(`[data-event-id="${'7'.repeat(64)}"]`);
+    await privateRow.getByRole('button', {name:'Download partial transcript'}).waitFor();
+    assert.equal(await privateRow.getByRole('button', {name:'Download partial notes'}).count(), 1);
+    await page.locator('#nav-meetings').click();
 
-    assert.equal(await page.getByRole('link', {name:'Add Notetaker'}).count(), 1);
     const addNotetaker = page.locator('.nt-upcoming').filter({hasText:'Live cloud call'}).getByRole('link', {name:'Add Notetaker'});
+    await page.getByRole('region', {name:'Coming up'}).waitFor();
+    if (await page.getByRole('button', {name:/Show .* more/}).isVisible()) await page.getByRole('button', {name:/Show .* more/}).click();
+    await addNotetaker.waitFor();
+    assert.equal(await page.getByRole('link', {name:'Add Notetaker'}).count(), 1);
     await addNotetaker.click();
     await page.waitForURL(url => url.hash === `#calendar-meeting=${consentId}`);
     const consentRow = page.locator('.mc-event').filter({hasText:'Live cloud call'});
@@ -455,7 +556,7 @@ test('Notetaker creates an AI connection key once and shows how to add it', asyn
     ` }));
     await page.route('https://sdk.example.test/firebase-firestore.js', route => route.fulfill({contentType:'text/javascript',body:`
       export const getFirestore=()=>({}); export const collection=(...x)=>x; export const query=x=>x;
-      export const orderBy=()=>null; export const onSnapshot=(_q,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
+      export const orderBy=()=>null; export const onSnapshot=(_q,options,cb)=>{queueMicrotask(()=>cb({docs:[]}));return ()=>{}};
     `}));
     await page.route('https://meetings.example.test/**', route => route.fulfill({json:{meetings:[],events:[],config:{enabled:true,calendar_ids:['primary']},capabilities:{calendar:true}}}));
     let tokens = [];
@@ -748,15 +849,19 @@ test('standalone viewer starts metadata before configuration and respects denied
     const html = (await readFile(join(web, 'v.html'), 'utf8'))
       .replace('data-storage-bucket=""', 'data-storage-bucket="example.test"')
       .replace('<head>', '<head><meta name="reel-share-base" content="/recorderai/v">');
-    let status, locked, reads, releaseConfig;
+    let status, locked, reads, releaseConfig, playbackReady = false, heldTranscript = Promise.resolve();
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
       const path = url.pathname;
       if (url.hostname === 'firebasestorage.googleapis.com') {
         const file = decodeURIComponent(path).split('/').pop();
         reads.push(file);
+        if (file === 'transcript.json') {
+          await heldTranscript;
+          return route.fulfill({ json: { segments: [{ start: 0, end: 2, text: 'Fixture caption' }] }, headers: { 'Access-Control-Allow-Origin': '*' } });
+        }
         if (file !== 'meta.json') return route.abort();
-        return route.fulfill({ status, json: { locked, status: 'ready', playback: { mp4: true } },
+        return route.fulfill({ status, json: { id, locked, status: 'ready', playback: { mp4: playbackReady, hls: false }, transcriptStatus: 'ready' },
           headers: { 'Access-Control-Allow-Origin': '*' } });
       }
       if (url.origin !== host) return route.abort();
@@ -783,6 +888,35 @@ test('standalone viewer starts metadata before configuration and respects denied
       assert.deepEqual(reads, ['meta.json']);
       assert.equal(await page.locator('#player').getAttribute('src'), null);
     }
+    reads = []; status = 200; locked = false;
+    let resume;
+    releaseConfig = new Promise(resolve => { resume = resolve; });
+    const transcriptRequest = page.waitForRequest(/transcript\.json\?alt=media/, { timeout: 4000 });
+    await page.goto(host + '/recorderai/v/' + id, { waitUntil: 'commit' });
+    try { await transcriptRequest; } finally { resume(); }
+    await page.locator('#segments li').filter({ hasText: 'Fixture caption' }).waitFor({ timeout: 4000 });
+    assert.equal(await page.locator('#player').getAttribute('src'), null);
+    await page.locator('#tab-transcript').click();
+    await page.locator('#transcript-search').fill('Fixture');
+    assert.equal(await page.locator('#transcript-match-count').textContent(), '1 match');
+    assert.equal(await page.evaluate(() => performance.getEntriesByName('reel:transcript-ready').length), 1);
+    assert.deepEqual(reads, ['meta.json', 'transcript.json']);
+    reads = []; playbackReady = false;
+    const delayed = Promise.withResolvers(); heldTranscript = delayed.promise;
+    try {
+      const request = page.waitForRequest(/transcript\.json\?alt=media/, { timeout: 4000 });
+      await page.goto(host + '/recorderai/v/' + id, { waitUntil: 'commit' });
+      await request;
+      await page.getByText('Preparing video…', { exact: true }).waitFor();
+      playbackReady = true;
+      await page.locator('#player[src]').waitFor({ state: 'attached', timeout: 5000 });
+      assert.equal(reads.filter(name => name === 'meta.json').length, 2);
+      assert.equal(reads.filter(name => name === 'transcript.json').length, 1);
+      assert.equal(await page.evaluate(() => performance.getEntriesByName('reel:transcript-ready').length), 0);
+      delayed.resolve();
+      await page.locator('#segments li').filter({ hasText: 'Fixture caption' }).waitFor({ timeout: 4000 });
+      assert.equal(reads.filter(name => name === 'transcript.json').length, 1);
+    } finally { delayed.resolve(); }
   } finally { await browser.close(); }
 });
 
@@ -792,6 +926,13 @@ test('standalone viewer paints supplied transcript before modules and reuses its
     const page = await browser.newPage();
     const host = 'https://watch.example.test';
     const id = 'd'.repeat(32);
+    await page.addInitScript(() => {
+      window.playCalls = 0;
+      HTMLMediaElement.prototype.play = function () {
+        window.playCalls++;
+        return Promise.resolve();
+      };
+    });
     const hostile = '<img src=x onerror=alert(1)> hello';
     const meta = { id, schemaVersion: 2, status: 'ready', locked: false, expiresAt: null,
       linkPreviewAllowed: true, transcriptStatus: 'ready', title: '<b>Recording</b>', playback: { mp4: true } };
@@ -830,11 +971,28 @@ test('standalone viewer paints supplied transcript before modules and reuses its
     await line.waitFor({ state: 'visible', timeout: 1000 });
     assert.equal(await page.locator('#title').textContent(), meta.title);
     assert.equal(await line.locator('img').count(), 0);
+    const play = page.getByRole('button', { name: 'Play recording' });
+    await play.waitFor({ state: 'visible', timeout: 1000 });
+    assert.equal(await page.evaluate(() => window.playCalls), 0);
+    await play.focus();
+    await page.keyboard.press('Enter');
+    await play.waitFor({ state: 'hidden', timeout: 1000 });
+    assert.equal(await page.evaluate(() => window.playCalls), 1);
     resume();
     await page.locator('#segments li span').waitFor({ state: 'visible', timeout: 5000 });
+    await play.click();
+    assert.equal(await page.evaluate(() => window.playCalls), 2);
     await page.locator('#tab-overview').click();
     await page.locator('#tab-transcript').click();
     assert.equal(await page.locator('#segments li').count(), 1);
     assert.deepEqual(reads.filter(file => file === 'meta.json' || file === 'transcript.json'), []);
+
+    releaseConfig = new Promise(resolve => { resume = resolve; });
+    await page.goto(host + '/recorderai/v/' + id + '?t=2', { waitUntil: 'commit' });
+    await line.waitFor({ state: 'visible', timeout: 1000 });
+    assert.equal(await play.isVisible(), false);
+    assert.equal(await page.evaluate(() => window.playCalls), 0);
+    resume();
+    await play.waitFor({ state: 'visible', timeout: 5000 });
   } finally { await browser.close(); }
 });

@@ -8,7 +8,8 @@ import wave
 import httpx
 from flask import jsonify, request
 
-from speaker_alignment import MAX_SEGMENTS, SOURCES, _valid_display_field, _valid_time
+from speaker_alignment import (MAX_SEGMENTS, SOURCES, _valid_display_field, _valid_time,
+                               reconcile_roster_display_names)
 
 MAX_AUDIO = 20 * 1024 * 1024
 MAX_SPEECH_REQUEST = 21 * 1024 * 1024
@@ -194,14 +195,22 @@ def _owner_aliases(context):
     return people
 
 
-def _first_person_commitment(excerpt, transcript, dialogue, aliases, task):
+def _first_person_commitment(excerpt, transcript, dialogue, aliases, task, owner_name_hint):
     # A repeated excerpt or one joined across turns cannot identify its speaker.
     occurrence = excerpt.search(transcript)
     if excerpt.search(transcript, occurrence.end()):
         return False
     turn = next((turn for turn in dialogue if turn['text_start'] <= occurrence.start()
                  and occurrence.end() <= turn['text_end']), None)
-    if not turn or not turn['speaker_name'] or _name_key(turn['speaker_name']) not in aliases:
+    if not turn or not turn['speaker_name']:
+        return False
+    if turn.get('speaker_source') == SOURCES['meet']:
+        # A single first name or an email-derived alias may belong to a guest.
+        # Require an independently observed full display name and one matching
+        # calendar display name before grounding a first-person commitment.
+        if not owner_name_hint or turn.get('speaker_roster_name') != owner_name_hint:
+            return False
+    elif _name_key(turn['speaker_name']) not in aliases:
         return False
     speaker_ids = {turn['speaker_id'] for turn in dialogue if turn.get('speaker_id')
                    and _name_key(turn['speaker_name']) in aliases}
@@ -238,40 +247,61 @@ def _first_person_commitment(excerpt, transcript, dialogue, aliases, task):
 
 def _grounded_owner(owner, evidence, text, context, task='', dialogue=()):
     """Require a unique roster match with an explicit assignment or verified commitment."""
-    if not owner or not evidence:
+    if not evidence.strip():
         return ''
     excerpt = re.compile(r'(?<!\w)' + re.escape(' '.join(evidence.split()).casefold()) + r'(?!\w)')
     transcript = ' '.join(text.split()).casefold()
-    if not excerpt.search(transcript):
+    occurrence = excerpt.search(transcript)
+    if not occurrence:
         return ''
+    if not owner:
+        # Only recover an omitted model owner from a unique, explicit named assignment.
+        # Include the original surrounding sentence so clipped qualifications do not pass.
+        if excerpt.search(transcript, occurrence.end()):
+            return ''
+        start = max(transcript.rfind(mark, 0, occurrence.start()) for mark in '.!?;…') + 1
+        end = occurrence.end()
+        if transcript[end - 1] not in '.!?;…':
+            rest = re.search(r'[.!?;…]', transcript[end:])
+            end = end + rest.start() if rest else len(transcript)
+        source = transcript[start:end]
+        if re.search(r'\b(?:not|never|cannot|won t|can t|if|unless|maybe|perhaps|might|assuming|depending|provided|providing|when|once|as long as|subject to|in case|on condition)\b', _name_key(source)):
+            return ''
+        confirmed = [_grounded_owner(person['email'], evidence, text, context, task)
+                     for person in context]
+        confirmed = [label for label in confirmed if label]
+        return confirmed[0] if len(confirmed) == 1 else ''
     people = _owner_aliases(context)
     owner_key = _name_key(owner)
-    matches = [(label, aliases) for label, aliases in people if owner_key in aliases]
+    matches = [index for index, (_, aliases) in enumerate(people) if owner_key in aliases]
     if len(matches) != 1:
         return ''
-    label, aliases = matches[0]
+    index = matches[0]
+    label, aliases = people[index]
     unique = [alias for alias in aliases if sum(alias in other for _, other in people) == 1]
     verbs = _name_key(task).split()
     if not verbs:
         return ''
     task_phrase = re.escape(' '.join(verbs)) + r'\b'
     raw_task_phrase = r'[\W_]+'.join(re.escape(word) for word in verbs) + r'\b'
-    lead = r'(?:(?:so )?please |(?:can|could|would|will) you |(?:will|shall|must|should)(?: also)? |(?:needs?|agreed|committed|promised) to |is (?:to|responsible for) )'
+    lead = r'(?:(?:so )?please |(?:can|could|would|will) you |(?:will|shall|must|should)(?: also)? |(?:needs?|agreed|committed|promised) to |is (?:to|going to|responsible for) )'
     for clause in re.split(r'[.!?;\n]+', evidence):
         quoted = _name_key(clause)
-        if re.search(r'\b(?:not|never|cannot|won t|isn t|wasn t|doesn t|didn t|can t)\b', quoted):
+        if re.search(r'\b(?:not|never|cannot|won t|isn t|wasn t|doesn t|didn t|can t|if|unless|maybe|perhaps|might|assuming|depending|provided|providing|when|once|as long as|subject to|in case|on condition)\b', quoted):
             continue
         for alias in unique:
             named_commitment = r'(?:^| )' + re.escape(alias) + ' ' + lead + task_phrase
             raw_alias = r'[\W_]+'.join(re.escape(word) for word in alias.split())
-            named_directive = r'(?<!\w)' + raw_alias + r'\s*[:,]\s*(?:(?:so\s+)?please\s+)?' + raw_task_phrase
+            named_directive = (r'(?<!\w)' + raw_alias + r'\s*[:,]\s*'
+                               r'(?:(?:so\s+)?please\s+|(?:can|could|would|will)\s+you\s+)?' + raw_task_phrase)
             # "I would ask Riley to test …": an explicit request naming the person.
             named_request = (r'(?:^| )(?:ask|asked|asking|get|getting|have) ' + re.escape(alias)
                              + r' to (?:(?:already|also|just|please|then) )?' + task_phrase)
             if (re.search(named_commitment, quoted) or re.search(named_directive, clause.casefold())
                     or re.search(named_request, quoted)):
                 return label
-    if dialogue and _first_person_commitment(excerpt, transcript, dialogue, unique, task):
+    if dialogue and _first_person_commitment(
+            excerpt, transcript, reconcile_roster_display_names(dialogue, context), unique, task, context[index]['name_hint']):
         return label
     return ''
 
@@ -310,16 +340,16 @@ def summarize_text(text, title='', attendees=None, transport=None, *, attendee_n
             or any(not isinstance(x, str) or len(x) > 320 or not re.fullmatch(r'[^\s@]+@[^\s@]+', x) for x in attendees)):
         raise SpeechError('Invalid summary content')
     context = attendee_context(attendees, attendee_names)
-    dialogue = _dialogue(text, speaker_turns)
+    dialogue = reconcile_roster_display_names(_dialogue(text, speaker_turns), context)
     meeting_input = {'title': title, 'attendees': attendees, 'attendee_context': context}
     if dialogue:
         meeting_input.update(speaker_attribution='caption_text_match', dialogue=[
-            {key: turn[key] for key in ('text', 'speaker_name', 'speaker_source', 'speaker_match') if key in turn}
+            {key: turn[key] for key in ('text', 'speaker_name', 'speaker_source', 'speaker_match', 'speaker_roster_name') if key in turn}
             for turn in dialogue])
         attribution_instructions = (
             'Dialogue may be partially attributed. Use a speaker display label only where the turn has a caption_text_match from the stated platform source. '
             'A null speaker_name means the speaker is unknown. Do not infer who speaks from roster order, adjacent turns, direct address, or a similar-sounding name. '
-            'A display label is not proof of an email identity. An explicit first-person commitment can have a named owner only when its excerpt is within one matched turn and its display label maps unambiguously to that invited person. '
+            'A display label is not proof of an email identity. A speaker_roster_name is a corroborating exact invitee display-name match, supplied only for a uniquely matched Meet speaker. For a Meet first-person commitment use a named owner only when its excerpt is within one matched turn and it has this corroborating name. For Teams first-person commitments, the turn must map unambiguously to an invited person. '
             'Otherwise use an owner only when the excerpt explicitly names an unambiguous invited person as responsible, or leave owner empty and preserve the task. '
             'Do not silently map a different name to an invited person. ')
     else:
@@ -353,7 +383,7 @@ def summarize_text(text, title='', attendees=None, transport=None, *, attendee_n
                 'Retain central current business metrics with their timeframe and targets; prioritize these over incidental diagnostic examples. '
                 'Put only follow-up tasks explicitly agreed or assigned in action_items. Each task is a short verb-led sentence, without an owner prefix. '
                 'A topic mention, an unresolved deadline, or a condition on a future decision is not itself an assigned task. '
-                'For each action, evidence is a short verbatim transcript excerpt supporting the task and its owner; never fabricate or rewrite a quote. '
+                'For each action, evidence is a short verbatim transcript excerpt supporting the task and its owner; include the named person or the first-person commitment in the excerpt, and never fabricate or rewrite a quote. '
                 + action_instructions
                 + 'Every task must remain understandable on its own. If a verbatim fragment would be vague, write a clear descriptive task and leave its owner empty instead. '
                 'Attendee context and email local-parts are spelling hints, not evidence of attendance, speaking, or task ownership. '

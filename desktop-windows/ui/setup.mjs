@@ -20,14 +20,6 @@ let pendingContinuationMicrophone=false;
 let actionError = null;
 let dismissedSaveID = null;
 let transcriptOpening = false;
-const dismissedRecovery = new Set();
-const recoveryText = {
-  lobby_denied: 'The cloud note taker was not admitted.',
-  lobby_timeout: 'Cloud meeting admission timed out.',
-  auth: 'Cloud sign-in prevented the note taker from joining.',
-  capture_interrupted: 'Cloud capture stopped before the meeting ended.',
-  startup: 'Cloud capture could not start.'
-};
 const stopReasonText = {
   user_stopped: 'The recording was stopped by its operator.',
   source_lost: 'The recording stopped after losing its audio or video source.',
@@ -55,7 +47,7 @@ function showError(message = '') {
 function calendarReady() { return snapshot?.calendarAvailable ?? snapshot?.profile?.calendarConnected; }
 function currentSettings() {
   const s = localSettings ?? snapshot?.settings ?? {};
-  return { ...(s.calendarSource==='outlook'?{calendarSource:'outlook'}:{}), autoJoin: s.autoJoin === true, participantConsent: s.participantConsent === true,
+  return { ...(s.calendarSource==='outlook'?{calendarSource:'outlook'}:{}), autoJoin: false, participantConsent: s.participantConsent === true,
     systemAudioConsent: s.systemAudioConsent === true, meetingReminders: s.meetingReminders === true,
     ...(typeof s.automaticMicrophone==='boolean'?{automaticMicrophone:s.automaticMicrophone}:{}),
     localTranscription: s.localTranscription === true, attendedCountdown:s.attendedCountdown!==false, attendedAdHoc:s.attendedAdHoc===true,
@@ -63,6 +55,7 @@ function currentSettings() {
 }
 function onboarding() {
   byId('setupView').classList.remove('hidden'); byId('dashboard').classList.add('hidden');
+  clear(byId('meetingsList'));
   byId('settingsShortcut').classList.add('hidden');
   const profile = snapshot?.profile;
   const step = !profile ? 1 : calendarReady() ? 3 : 2;
@@ -91,6 +84,18 @@ function onboarding() {
   }
   else {
     const settings = currentSettings();
+    // Cloud status remains available before any permission to record locally.
+    for (const meeting of snapshot.meetings ?? []) {
+      const issue=meeting.recordingIssue;
+      if (!issue) continue;
+      const notice=node('div','meeting-row');
+      notice.dataset.recoveryEventId=issue.eventID;
+      notice.tabIndex=-1;
+      notice.append(node('p','meeting-meta',`${meeting.title || 'Meeting'} · ${issue.message}`),
+        button('Refresh recording status','refresh',false));
+      content.append(notice);
+    }
+    focusReminderMeeting();
     content.append(consentControls(settings, false));
     const done = button('Save and continue', 'finishSetup');
     done.disabled = !(settings.participantConsent && settings.systemAudioConsent && typeof settings.automaticMicrophone==='boolean');
@@ -146,12 +151,7 @@ function consentControls(settings, dashboard) {
     for (const cal of (snapshot?.calendars ?? [])) group.append(calendarCheckbox(cal.title || cal.id, selected.has(cal.id), cal.id));
     wrap.append(group);
     const enabled=calendarReady() && settings.participantConsent && settings.systemAudioConsent;
-    const auto=node('label','setting'); const box=node('input'); box.type='checkbox'; box.dataset.setting='autoJoin'; box.checked=settings.autoJoin; box.disabled=!enabled;
-    const text=node('span'); text.append(node('strong','','Automatically join and record eligible meetings'));
-    text.append(node('small','',!enabled?'Connect your calendar and confirm both permissions to enable auto-join.'
-      :typeof settings.automaticMicrophone!=='boolean'?'Choose automatic meeting audio before Notetaker AI joins meetings.'
-      :'Notetaker AI joins selected upcoming meetings and starts local capture.'));
-    auto.append(box,text); wrap.append(auto);
+    wrap.append(node('p','muted','Notetaker AI can join eligible meetings automatically. This Companion never opens calls as you. Click Join when you want this PC to enter a meeting.'));
     const reminder=node('label','setting'); const reminderBox=node('input'); reminderBox.type='checkbox';
     reminderBox.dataset.setting='meetingReminders'; reminderBox.checked=settings.meetingReminders;
     const reminderText=node('span'); reminderText.append(node('strong','','Prompt when a calendar meeting starts'));
@@ -195,9 +195,11 @@ function renderManualWindowCapture(signedIn) {
   const capture=snapshot?.manualCapture ?? {phase:'idle'}, select=byId('captureWindowSelect');
   const continuation=(snapshot?.resumeCandidates??[]).find(item=>item.eventID===pendingContinuationEventID);
   const resuming=Boolean(pendingResumeEventID);
+  const privateRecovery=(continuation??snapshot?.resumeCandidates?.find(item=>item.eventID===pendingResumeEventID))?.privateLocalOnly;
   byId('manualWindowTitle').textContent=resuming?'Resume this local meeting note':continuation?'Continue recording locally':'Record a window';
   byId('manualWindowDisclosure').textContent=resuming||continuation
     ? 'Choose the meeting window that is already joined on this PC. Reel records only the window you select and its computer sound. It will not open or join a meeting, add a participant, or send another admission request. The app cannot identify a meeting from a window title, so review the preview before recording.'
+      + (privateRecovery ? ' The recording and notes stay on this PC. No copies are sent to attendees.' : '')
     : 'Choose an open app window. Its video and computer audio are saved on this device.'
       + (snapshot?.settings?.localTranscription === true ? ' Transcription and a short summary run on this device after saving.' : ' You can choose transcription after saving.');
   byId('captureWindowConsentText').textContent=resuming||continuation
@@ -253,7 +255,7 @@ function openLocalCapturePanel(eventID=null,mode='record') {
     const candidate=(snapshot.resumeCandidates??[]).find(item=>item.eventID===eventID);
     if(!candidate) { showError('This meeting is no longer available for local recording. Refresh the current calendar and try again.'); return; }
     if(mode==='resume'&&!candidate.recording?.id) { showError('No saved local note matches this current meeting on this PC.'); return; }
-    if(mode!=='resume'&&!['lobby_denied','lobby_timeout'].includes(candidate.failureCategory)) {
+    if(mode!=='resume'&&(!candidate.failureCategory||candidate.recording?.id)) {
       showError('This meeting cannot start a linked local segment. Refresh the current calendar and try again.'); return;
     }
     pendingResumeEventID=mode==='resume'?eventID:null;
@@ -283,28 +285,26 @@ function renderMeetings() {
   const busy = joinBusy();
   for (const meeting of meetings) {
     const resume=(snapshot.resumeCandidates??[]).find(item=>item.meetingID===meeting.id);
-    const failure=(snapshot.recoveryFailures??[]).find(item=>item.meetingID===meeting.id
-      && recoveryText[item.failureCategory] && Date.now()-Date.parse(item.failedAt)<=15*60*1000
-      && Date.parse(item.failedAt)<=Date.now()+60_000);
-    const failureKey=failure?`${meeting.id}:${failure.failedAt}`:null;
+    const issue=meeting.recordingIssue;
     const outcome=(snapshot.terminalOutcomes??[]).find(item=>item.meetingID===meeting.id&&stopReasonText[item.stopReason]);
     const row = node('div', 'meeting-row');
-    if(resume?.eventID) row.dataset.recoveryEventId=resume.eventID;
-    else if(failure?.eventID) row.dataset.recoveryEventId=failure.eventID;
+    if(resume?.eventID||issue) {
+      row.dataset.recoveryEventId=resume?.eventID??issue.eventID;
+      row.tabIndex=-1;
+    }
     const details = node('div');
     details.append(node('div', 'meeting-name', meeting.title || 'Untitled meeting'),
       node('div', 'meeting-meta', meeting.platform || 'Meeting'));
-    if(failure && !dismissedRecovery.has(failureKey)) {
-      details.append(node('div','meeting-meta',`${recoveryText[failure.failureCategory]} ${['lobby_denied','lobby_timeout'].includes(failure.failureCategory)
-        ? 'Continue with a locally recorded segment on this PC.' : 'You can record the meeting window locally on this PC.'}`));
-    } else if(outcome) details.append(node('div','meeting-meta',stopReasonText[outcome.stopReason]));
+    if(issue) details.append(node('div','meeting-meta',issue.message));
+    else if(outcome) details.append(node('div','meeting-meta',stopReasonText[outcome.stopReason]));
+    if(resume?.privateLocalOnly) details.append(node('div','meeting-meta','This recording and its notes stay on this PC. No copies are sent to attendees.'));
     if(resume?.recording) {
       const count=(resume.recording.takes?.length??1);
       details.append(node('div','meeting-meta',`Saved local note on this PC · ${count} ${count===1?'take':'takes'}.`));
     }
     const actions = node('div', 'meeting-actions');
     actions.append(node('div', 'meeting-time', formatDate(meeting.start)));
-    if(!failure&&!resume) {
+    if(!issue&&!resume&&!meeting.cloudManaged) {
       const join = button('Join & record', 'joinMeeting', false);
       join.dataset.meetingId = meeting.id;
       join.disabled = busy;
@@ -326,7 +326,7 @@ function renderMeetings() {
       const proceed=button('Resume local note on this PC','resumeLocalNote',false);
       proceed.dataset.meetingId=meeting.id; proceed.dataset.eventId=resume.eventID;
       proceed.disabled=busy; actions.append(consent,proceed);
-    } else if(resume&&['lobby_denied','lobby_timeout'].includes(resume.failureCategory)) {
+    } else if(resume?.failureCategory) {
       {
         const consent=node('label','setting');
         const confirmed=node('input'); confirmed.type='checkbox'; confirmed.dataset.continueConsent=resume.eventID;
@@ -335,15 +335,13 @@ function renderMeetings() {
         includeMic.dataset.continueMicrophone=resume.eventID;
         microphone.append(includeMic,node('span','','Include my microphone'));
         const proceed=button('Continue recording on this PC','continueCloudFailure',false);
+        proceed.disabled=busy;
         proceed.dataset.meetingId=meeting.id; proceed.dataset.eventId=resume.eventID;
         proceed.setAttribute('aria-label',`Continue recording ${meeting.title || 'this meeting'} on this PC`);
         actions.append(consent,microphone,proceed);
       }
-    } else if(failure && failureKey && !dismissedRecovery.has(failureKey)) {
-      const recover=button('Choose window for local recording','openLocalCapture',false);
-      recover.dataset.meetingId=meeting.id; recover.dataset.eventId=failure.eventID ?? '';
-      recover.setAttribute('aria-label',`Choose a window to record ${meeting.title || 'this meeting'} locally`);
-      actions.append(recover);
+    } else if(issue) {
+      actions.append(button('Refresh recording status','refresh',false));
     }
     row.append(details, actions);
     list.append(row);
@@ -353,7 +351,8 @@ function renderMeetings() {
 function focusReminderMeeting(id = pendingReminderMeetingID) {
   if(typeof id==='string' && id) pendingReminderMeetingID=id;
   if(!pendingReminderMeetingID) return;
-  const target=[...document.querySelectorAll('[data-meeting-id]')].find(element=>element.dataset.meetingId===pendingReminderMeetingID);
+  const target=[...document.querySelectorAll('[data-recovery-event-id]')].find(element=>element.dataset.recoveryEventId===pendingReminderMeetingID)
+    ?? [...document.querySelectorAll('[data-meeting-id]')].find(element=>element.dataset.meetingId===pendingReminderMeetingID);
   if(target) { pendingReminderMeetingID=null; target.scrollIntoView({behavior:'smooth',block:'center'}); target.focus(); }
 }
 function renderRecordings() {
@@ -565,7 +564,7 @@ function applySnapshot(next, expectedGeneration = null) {
   if (!next || (expectedGeneration !== null && expectedGeneration !== renderGeneration)) return;
   const owner=next.profile?.userID ?? null;
   if (owner !== currentOwner || (snapshot?.profile?.calendarConnected === true && next.profile?.calendarConnected !== true)) {
-    if(owner!==currentOwner) dismissedRecovery.clear();
+    pendingContinuationEventID=null;pendingResumeEventID=null;
     byId('captureWindowConsent').checked=false;
     byId('captureWindowMicrophone').checked=false;
     const transcriptDialog=byId('transcriptDialog');
@@ -589,7 +588,16 @@ function applySnapshot(next, expectedGeneration = null) {
     pendingContinuationEventID=null;pendingResumeEventID=null;
   }
   render();
-  if(pendingLocalCaptureOpen!==undefined) { const request=pendingLocalCaptureOpen;pendingLocalCaptureOpen=undefined;openLocalCapturePanel(request.eventID,request.mode); }
+  if(pendingLocalCaptureOpen!==undefined) { const request=pendingLocalCaptureOpen;pendingLocalCaptureOpen=undefined;void openCaptureRequest(request); }
+}
+async function openCaptureRequest(request) {
+  if(!snapshot) { pendingLocalCaptureOpen=request; return; }
+  const owner=snapshot.profile?.userID;
+  if(request.eventID && owner) {
+    await perform('refresh');
+    if(actionError || owner!==snapshot.profile?.userID) return;
+  }
+  openLocalCapturePanel(request.eventID,request.mode);
 }
 async function perform(name,payload) {
   if (snapshot?.configured === false && ['signIn','connectCalendar','cancelSignIn','signOut','disconnectCalendar','saveSettings'].includes(name)) return;
@@ -757,16 +765,6 @@ document.addEventListener('click', event=>{
   }
   if(['stopWindowRecording','pauseWindowRecording','resumeWindowRecording'].includes(action)) { perform(action,{expectedOwnerUserID:snapshot?.profile?.userID}); return; }
   if(action==='setWindowDrawing') { perform(action,{expectedOwnerUserID:snapshot?.profile?.userID,enabled:snapshot?.manualCapture?.drawing!==true}); return; }
-  if(action==='openLocalCapture') {
-    const failure=(snapshot?.recoveryFailures??[]).find(item=>item.meetingID===target.dataset.meetingId
-      && recoveryText[item.failureCategory] && Date.now()-Date.parse(item.failedAt)<=15*60*1000
-      && Date.parse(item.failedAt)<=Date.now()+60_000);
-    if(!snapshot?.profile?.userID) return;
-    if(failure) dismissedRecovery.add(`${failure.meetingID}:${failure.failedAt}`);
-    render();
-    openLocalCapturePanel(target.dataset.eventId||null,'record');
-    return;
-  }
   if(action==='resumeLocalNote') {
     const eventID=target.dataset.eventId;
     const candidate=(snapshot?.resumeCandidates??[]).find(item=>item.eventID===eventID&&item.recording?.id);
@@ -781,8 +779,7 @@ document.addEventListener('click', event=>{
     const row=target.closest('.meeting-row');
     const confirmed=row?.querySelector(`[data-continue-consent="${eventID}"]`)?.checked===true;
     if(!confirmed) { showError('Confirm that participants agreed to local recording on this PC.'); return; }
-    const candidate=(snapshot?.resumeCandidates??[]).find(item=>item.eventID===eventID
-      && ['lobby_denied','lobby_timeout'].includes(item.failureCategory));
+    const candidate=(snapshot?.resumeCandidates??[]).find(item=>item.eventID===eventID && item.failureCategory);
     if(!candidate||candidate.recording?.id) { showError('This meeting is no longer available for local continuation. Refresh your meetings.'); return; }
     openLocalCapturePanel(eventID,'record'); return;
   }
@@ -881,5 +878,5 @@ document.addEventListener('submit', event => {
 });
 if (api?.onState) api.onState(next=>applySnapshot(next));
 if (api?.onMeetingReminder) api.onMeetingReminder(focusReminderMeeting);
-if (api?.onOpenLocalCapture) api.onOpenLocalCapture(request=>openLocalCapturePanel(request.eventID,request.mode));
+if (api?.onOpenLocalCapture) api.onOpenLocalCapture(openCaptureRequest);
 if (api?.state) { const initialGeneration=renderGeneration; api.state().then(next=>applySnapshot(next,initialGeneration)).catch(error=>showError(error?.message||'Notetaker AI could not load its current state.')); }

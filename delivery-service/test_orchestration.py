@@ -703,6 +703,64 @@ class SharedNotesTests(OrchestrationTests):
         with self.assertRaises(DeliveryError):
             list_shared_notes(self.store, 'owner@northwind.example')
 
+    def test_large_meeting_list_negotiates_compression_without_caching_content(self):
+        import gzip
+        import json
+        from app import _index_key
+
+        email = self.claims['email']
+        meeting_id = 'reel_' + '3' * 64
+        self.store.items[_index_key(email)] = ({'meetings': {meeting_id: []}}, 1)
+        note = {'id': meeting_id, 'recipients': [email], 'title': 'Team call',
+                'summary': 'Planning ' * 800, 'transcript_text': 'Keep private',
+                'segments': [], 'started_at': '2026-11-09T00:00:00Z'}
+        self.store.items['notes/' + meeting_id] = (note, 1)
+        url = '/delivery/meetings'
+        headers = {'Authorization': 'Bearer x', 'Origin': 'https://library.northwind.example'}
+        plain = self.client.get(url, headers={**headers, 'Accept-Encoding': 'gzip;q=0'})
+        self.assertEqual(plain.status_code, 200)
+        self.assertNotIn('Content-Encoding', plain.headers)
+        self.assertNotIn('transcript_text', plain.json['meetings'][0])
+        compressed = self.client.get(url, headers={**headers, 'Accept-Encoding': 'gzip'})
+        self.assertEqual(compressed.headers['Content-Encoding'], 'gzip')
+        self.assertEqual(compressed.headers['Cache-Control'], 'no-store')
+        self.assertIn('Origin', compressed.vary)
+        self.assertIn('Accept-Encoding', compressed.vary)
+        self.assertLess(len(compressed.data), len(plain.data))
+        self.assertEqual(json.loads(gzip.decompress(compressed.data)), plain.json)
+        note['recipients'] = ['someone-else@northwind.example']
+        self.assertEqual(self.client.get(url, headers=headers).status_code, 503)
+
+    def test_slow_note_does_not_stall_other_list_reads(self):
+        from threading import Event
+        from app import _index_key
+
+        email = self.claims['email']
+        ids = [f'reel_{number:064x}' for number in range(17)]
+        self.store.items[_index_key(email)] = ({'meetings': {meeting_id: [] for meeting_id in ids}}, 1)
+        for number, meeting_id in enumerate(ids):
+            self.store.items['notes/' + meeting_id] = ({
+                'id': meeting_id, 'title': f'Note {number}', 'recipients': [email],
+                'segments': [], 'transcript_text': 'Private transcript',
+                'started_at': f'2026-12-{number + 1:02d}T00:00:00Z',
+            }, 1)
+        later_read = Event()
+        original = self.store.load
+
+        def load(key):
+            if key == 'notes/' + ids[0]:
+                self.assertTrue(later_read.wait(timeout=3), 'A free worker should begin the next note')
+            elif key == 'notes/' + ids[-1]:
+                later_read.set()
+            return original(key)
+
+        self.store.load = load
+        page = self.get('/delivery/meetings?limit=10')
+        self.assertEqual(page.status_code, 200, page.json)
+        self.assertEqual([note['id'] for note in page.json['meetings']], list(reversed(ids))[:10])
+        self.assertEqual(page.json['next_cursor'], '10')
+        self.assertNotIn('transcript_text', page.json['meetings'][0])
+
     def test_note_reads_use_one_storage_request_per_object_and_check_current_access(self):
         from urllib.parse import unquote
         from unittest.mock import PropertyMock
@@ -1105,8 +1163,17 @@ class OrganizationTests(unittest.TestCase):
         self.assertEqual(self.complete().status_code, 200)
 
     def test_google_verifier_uses_configured_audience(self):
-        with patch('google.oauth2.id_token.verify_firebase_token') as verify:
-            verify_firebase('token')
+        claims = dict(self.claims, auth_time=100)
+        account = dict(localId='owner', validSince='100', emailVerified=True, email=claims['email'])
+        with patch('google.oauth2.id_token.verify_firebase_token', return_value=claims) as verify, \
+                patch('reel_organization._team_account', return_value=account) as lookup:
+            self.assertEqual(verify_firebase('token'), claims)
+            lookup.assert_called_once_with('token')
+            client = create_app(store=self.store).test_client()
+            account['validSince'] = '101'
+            response = client.get('/delivery/meetings', headers={'Authorization': 'Bearer token'})
+            self.assertEqual(response.status_code, 401)
+            self.assertNotIn('meetings', response.json)
         self.assertEqual(verify.call_args.kwargs['audience'], 'acme-reel')
 
     def test_cors_only_advertises_configured_origins(self):

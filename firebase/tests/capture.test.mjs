@@ -150,3 +150,19 @@ test("the display picker limits only explicit Window mode and preserves other ca
     else delete globalThis.navigator;
   }
 });
+
+
+test("ended video tracks are rejected before constructing a media processor", async () => {
+  const settings = { quality: "p720", fps: 30, audio: "none" };
+  const ended = { readyState: "ended" };
+  const live = { readyState: "live" };
+  const capture = new CaptureSession({ settings, display: { getVideoTracks: () => [ended] }, camera: live });
+  await assert.rejects(capture.prepare(), /Screen sharing stopped/);
+  capture.display = null;
+  capture.camera = ended;
+  await assert.rejects(capture.prepare(), /The camera stopped/);
+  capture.camera = live;
+  assert.doesNotThrow(() => capture.assertVideoSourcesLive());
+  live.readyState = "ended";
+  assert.throws(() => capture.assertVideoSourcesLive(), /The camera stopped/);
+});

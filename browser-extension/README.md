@@ -39,4 +39,4 @@ With the configured extension loaded, open `chrome://extensions/shortcuts` or `e
 
 Press Start in Recorder to open the browser's capture picker. If several Reel windows are recording at once, use the controls of the recording you want to change.
 
-For a matched ongoing call, a recent verified calendar state suppresses the generic preview prompt. A confirmed denial or lobby timeout can offer local notes once the user is in the call. Choosing local notes opens manual capture. The calendar page must be open and reporting fresh status for in-call recovery notices.
+Keep the calendar page open for in-call notices. Once you join a matching call, the extension warns if recording has not started after a minute, if the recorder stops reporting, or if it detects 90 seconds of silence. **Check recording status** opens the meeting in Notetaker AI. If the host denies entry, the lobby times out, or the service confirms an eligible technical failure, you can open the desktop app to choose the call window and confirm participant permission. No notice starts a recording.

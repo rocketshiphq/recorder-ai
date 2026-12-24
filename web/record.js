@@ -4,7 +4,7 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261215-calendar-privacy";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261223-capture-health";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
 import * as C from "./reel/core.js?v=20261217-shared-transcript";
 import * as store from "./reel/store.js?v=20261204-tab-share";
@@ -14,11 +14,11 @@ import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 import { Library, Publisher, APP } from "./reel/publisher.js?v=20261217-shared-transcript";
-import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261207-audio-holdback";
+import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261223-capture-start";
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
 import { createPreview } from "./reel/preview.js?v=20261029-windows1";
-import { openBubble, pipSupported } from "./reel/pip.js?v=20261210-brand";
+import { openBubble, pipSupported } from "./reel/pip.js?v=20261223-recording-state";
 import { createCameraEffect, effectsSupported, preloadEffects } from "./reel/effects.js";
 
 const $ = (id) => document.getElementById(id);
@@ -218,7 +218,7 @@ function clearPublicAccountDetails() {
   $("list").replaceChildren();
   resetReceipt();
   $("toast").hidden = true;
-  for (const id of ["share-dialog", "trim-dialog", "meeting-notes-dialog"]) {
+  for (const id of ["share-dialog", "trim-dialog", "meeting-notes-dialog", "play-dialog"]) {
     if ($(id).open) $(id).close("account-changed");
   }
   for (const url of thumbURLs.values()) if (url) URL.revokeObjectURL(url);
@@ -608,7 +608,8 @@ async function start({ reuse = false, streamId = null } = {}) {
   if (s.mode === "camera" && !camTrack) return bail("No camera found.");
 
   const screen = R.display?.getVideoTracks()[0];
-  if ((s.mode === "area" || windowOnly) && screen?.readyState !== "live") return bail("Sharing stopped before recording started.");
+  if (s.mode !== "camera" && screen?.readyState !== "live") return bail("Sharing stopped before recording started. Choose your source again.");
+  if (camTrack && camTrack.readyState !== "live") return bail("Camera stopped before recording started. Check your camera and try again.");
   const surface = screen?.getSettings().displaySurface;
   // Whole-screen capture shows the bubble window itself; otherwise draw the camera into the video.
   const composite = !!camTrack && (!!R.region || surface !== "monitor" || !R.bubble);
@@ -683,7 +684,11 @@ async function start({ reuse = false, streamId = null } = {}) {
   });
   R.session = sessionObj;
 
-  const prepare = sessionObj.prepare();
+  // Attach rejection handling immediately while the countdown and live-upload setup run.
+  const prepare = sessionObj.prepare().catch(error => {
+    R.cancelCountdown = true;
+    R.countdownError = error.message;
+  });
   const live = tabOnly && !tabShare ? null : publisher.beginLive(r, tabShare || undefined).catch(error => {
     console.warn("Live upload unavailable:", error.message);
     return null;
@@ -699,17 +704,9 @@ async function start({ reuse = false, streamId = null } = {}) {
   if (R.bubble) R.bubble.countdown(0);
   R.uploader = await live;
   R.liveUpload = !!R.uploader;
-  try { await prepare; }
-  catch (e) {
-    await sessionObj.cancel();
-    await R.uploader?.halt();
-    await discard(r);
-    return bail("Couldn't start recording: " + e.message);
-  }
-  const cur = library.get(r.id);
-  cur.width = sessionObj.size.width; cur.height = sessionObj.size.height; cur.captureState = "recording";
-  if (!sessionObj.info.audio) cur.transcriptStatus = "none";
-  await library.update(cur);
+  await prepare;
+  try { sessionObj.assertVideoSourcesLive(); }
+  catch (e) { R.cancelCountdown = true; R.countdownError ||= e.message; }
   if (R.region && screen.readyState !== "live") {
     R.cancelCountdown = true; R.countdownError = "Sharing stopped before recording started.";
   }
@@ -717,11 +714,18 @@ async function start({ reuse = false, streamId = null } = {}) {
     R.cancelCountdown = true;
     R.countdownError = "Tab capture ended before recording started.";
   }
+  const cur = library.get(r.id);
+  if (!R.cancelCountdown) {
+    cur.width = sessionObj.size.width; cur.height = sessionObj.size.height; cur.captureState = "recording";
+    if (!sessionObj.info.audio) cur.transcriptStatus = "none";
+    await library.update(cur);
+    try { sessionObj.assertVideoSourcesLive(); }
+    catch (e) { R.cancelCountdown = true; R.countdownError ||= e.message; }
+  }
   if (R.cancelCountdown) {
     await sessionObj.cancel();
     await R.uploader?.halt();
     await discard(r);
-    R.session = null;
     return bail(R.countdownError ? "Couldn't start recording: " + R.countdownError : null);
   }
   if (annotations.strokes.length) sessionObj.setAnnotations(annotations.strokes);
@@ -1242,7 +1246,10 @@ async function renderItem(r) {
     if (r.transcriptStatus === "ready") btn("Transcript", () => downloadTranscript(r.id));
     if (!sharedTranscript && !transcriptionJobs.has(r.id)) btn(r.transcriptStatus === "ready" ? "Transcribe again" : "Transcribe", () => processRecording(r));
   }
-  if (!busy) btn("Download", () => download(r));
+  if (!busy) {
+    btn("Play locally", () => openLocalPlayback(r));
+    btn("Download", () => download(r));
+  }
   if (!busy && r.upload !== "uploaded" && !publisher.uploads.has(r.id)) {
     const meeting = C.isMeeting(r);
     const tabSave = tabEntry && !meeting && r.upload === "localOnly";
@@ -1289,15 +1296,26 @@ async function renderItem(r) {
   return li;
 }
 
+async function localVideo(r) {
+  return r.trim ? publisher.trimmedCopy(r) : store.getFile(r.id, C.File.video);
+}
+
 async function download(r) {
-  const b = await store.getFile(r.id, C.File.video);
-  if (!visibleToCurrentAccount(r)) return;
-  if (!b) { toast("video.mp4 isn't in this browser.", true); return; }
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(b);
-  a.download = C.attachmentDisposition(r.title).match(/filename="(.*)"/)[1];
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  const generation = authGeneration;
+  r = library.get(r.id);
+  if (!r || !visibleToCurrentAccount(r)) return;
+  try {
+    const b = await localVideo(r);
+    if (generation !== authGeneration || !library.get(r.id) || !visibleToCurrentAccount(r)) return;
+    if (!b) { toast("video.mp4 isn't in this browser.", true); return; }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(b);
+    a.download = C.attachmentDisposition(r.title).match(/filename="(.*)"/)[1];
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  } catch (e) {
+    if (generation === authGeneration) toast("Couldn't prepare the download: " + e.message, true);
+  }
 }
 
 let importAccount = null;
@@ -1716,26 +1734,69 @@ function openShare(r) {
   d.showModal();
 }
 
+let playbackRequest = 0;
+async function openLocalPlayback(r) {
+  const generation = authGeneration, request = ++playbackRequest;
+  r = library.get(r.id);
+  if (!r || !visibleToCurrentAccount(r)) return;
+  let blob;
+  try { blob = await localVideo(r); }
+  catch (e) {
+    if (generation === authGeneration && request === playbackRequest) toast("Couldn't prepare local playback: " + e.message, true);
+    return;
+  }
+  if (generation !== authGeneration || request !== playbackRequest || !library.get(r.id) || !visibleToCurrentAccount(r)) return;
+  if (!blob) { toast("The local video is missing from this browser.", true); return; }
+  const dialog = $("play-dialog"), video = $("play-video"), status = $("play-status");
+  const url = URL.createObjectURL(blob);
+  $("play-title").textContent = r.title;
+  status.textContent = r.trim ? "Trimmed copy. Playback begins at the keyframe at or before your selected start." : "";
+  video.onerror = () => { status.textContent = "This browser couldn't play the video. Try downloading it."; };
+  dialog.onclose = () => {
+    video.pause(); video.removeAttribute("src"); video.load(); URL.revokeObjectURL(url);
+    video.onerror = null;
+  };
+  video.src = url;
+  dialog.showModal();
+}
+
 async function openTrim(r) {
-  const d = $("trim-dialog"), v = $("trim-video");
+  const generation = authGeneration;
+  const d = $("trim-dialog"), v = $("trim-video"), form = $("trim-form");
   const b = await store.getFile(r.id, C.File.video);
-  if (!visibleToCurrentAccount(r)) return;
+  r = library.get(r.id);
+  if (generation !== authGeneration || !r || !visibleToCurrentAccount(r) || d.open) return;
   if (!b) { toast("video.mp4 isn't in this browser.", true); return; }
   const url = URL.createObjectURL(b);
+  const start = $("trim-start"), end = $("trim-end"), error = $("trim-error");
+  d.returnValue = "";
+  error.textContent = "";
   v.src = url;
-  $("trim-start").value = r.trim ? r.trim.start : 0;
-  $("trim-end").value = r.trim ? r.trim.end : r.durationSeconds;
-  $("trim-set-start").onclick = () => { $("trim-start").value = v.currentTime.toFixed(1); };
-  $("trim-set-end").onclick = () => { $("trim-end").value = v.currentTime.toFixed(1); };
+  start.max = end.max = String(r.durationSeconds);
+  start.value = r.trim ? r.trim.start : 0;
+  end.value = r.trim ? Math.min(r.trim.end, r.durationSeconds) : r.durationSeconds;
+  const currentTime = () => Math.min(Math.round(v.currentTime * 1000) / 1000, r.durationSeconds);
+  $("trim-set-start").onclick = () => { start.value = currentTime(); };
+  $("trim-set-end").onclick = () => { end.value = currentTime(); };
+  form.onsubmit = event => {
+    if (event.submitter?.value !== "save") return;
+    if (!Number.isFinite(start.valueAsNumber) || !Number.isFinite(end.valueAsNumber) ||
+        start.valueAsNumber < 0 || end.valueAsNumber > r.durationSeconds || end.valueAsNumber - start.valueAsNumber < C.TRIM_MINIMUM) {
+      event.preventDefault();
+      error.textContent = "Choose start and end times at least half a second apart, within the recording.";
+    }
+  };
   d.onclose = async () => {
     v.pause(); v.removeAttribute("src"); v.load(); URL.revokeObjectURL(url);
-    if (!visibleToCurrentAccount(r)) return;
-    if (d.returnValue === "save") await publisher.setTrim(r, parseFloat($("trim-start").value), parseFloat($("trim-end").value));
-    else if (d.returnValue === "clear") await publisher.setTrim(r, 0, r.durationSeconds);
-    else return;
-    const saved = library.get(r.id);
-    if (saved?.trim && C.canTranscribeSharedRecording(CLOUD_CONFIG, r) && saved.transcriptStatus === "pending") processRecording(saved);
-    toast(saved?.trim ? "Trim saved" : "Trim removed");
+    if (generation !== authGeneration || !library.get(r.id) || !visibleToCurrentAccount(r)) return;
+    try {
+      if (d.returnValue === "save") await publisher.setTrim(r, start.valueAsNumber, end.valueAsNumber);
+      else if (d.returnValue === "clear") await publisher.setTrim(r, 0, r.durationSeconds);
+      else return;
+      const saved = library.get(r.id);
+      if (saved?.trim && C.canTranscribeSharedRecording(CLOUD_CONFIG, r) && saved.transcriptStatus === "pending") processRecording(saved);
+      toast(saved?.trim ? "Trim saved" : "Trim removed");
+    } catch (e) { toast("Couldn't save trim: " + e.message, true); }
   };
   d.showModal();
 }

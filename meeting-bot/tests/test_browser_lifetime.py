@@ -28,8 +28,22 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_same_host_profile_recovers_before_provider_entry(self):
         await self.execute_with_configured_bot_state(local_profile=True, retry_navigation=True)
 
+    async def test_standby_gets_only_unclaimed_sign_in_failure_before_entry(self):
+        await self.execute_with_configured_bot_state(local_profile=True, defer=True,
+            preflight_url="https://accounts.google.com/v3/signin/identifier")
+
+    async def test_verified_primary_claims_before_join_and_never_hands_off_denial(self):
+        await self.execute_with_configured_bot_state(local_profile=True, defer=True)
+
+    async def test_lost_handoff_response_leaves_marker_unclaimed_for_retry(self):
+        await self.execute_with_configured_bot_state(local_profile=True, defer=True, lost_response=True,
+            preflight_url="https://accounts.google.com/v3/signin/identifier")
+
+    async def test_peer_claim_blocks_navigation_and_status_callbacks(self):
+        await self.execute_with_configured_bot_state(local_profile=True, defer=True, peer=True)
+
     async def execute_with_configured_bot_state(self, *, preflight_url=None, local_profile=False,
-                                                retry_navigation=False):
+                                                retry_navigation=False, defer=False, peer=False, lost_response=False):
         state = {'cookies': [{'name': 'SID', 'value': 'synthetic-test-only', 'domain': '.google.com',
                              'path': '/', 'expires': 2_000_000_000, 'httpOnly': True,
                              'secure': True, 'sameSite': 'None'}], 'origins': []}
@@ -65,6 +79,20 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
         run = types.SimpleNamespace(p={'execution_id': 'test-execution', 'provider': 'meet',
                                       'meeting_url': 'https://meet.google.com/abc-defg-hij'},
             client=client, artifacts={}, diagnostic=AsyncMock(), callback=AsyncMock())
+        if defer:
+            run.p['gce_pilot'] = True
+            run.defer_claim = True
+            run.claimed = False
+            run.authorize_entry = AsyncMock(side_effect=[True, RuntimeError('entry_authorization_failed')]
+                                             if lost_response else None, return_value=True)
+
+            def claim():
+                self.assertEqual(page.goto.await_count, 1)
+                self.assertEqual(join.await_count, 0)
+                run.claimed = not peer
+                return run.claimed
+
+            run.claim = MagicMock(side_effect=claim)
         config = {'BOT_GOOGLE_AUTH_STATE_URI': 'gs://private-bucket/reel-bot-auth/google/state.json',
                   'BOT_GOOGLE_ACCOUNT_EMAIL': 'reel-notetaker@northwind.example'}
         if local_profile:
@@ -86,6 +114,22 @@ class BrowserLifetimeTests(unittest.IsolatedAsyncioTestCase):
              patch('worker.stop_process'), patch('builtins.print') as printed, \
              patch('providers.prepare_and_join', AsyncMock(side_effect=RuntimeError('denied'))) as join:
             result = await worker.execute(run, Path('/unused'))
+        if defer and (preflight_url or peer):
+            run.callback.assert_not_awaited()
+            join.assert_not_awaited()
+            context.close.assert_awaited_once()
+            if peer:
+                self.assertEqual(result, 0)
+                run.authorize_entry.assert_awaited_once_with()
+            else:
+                self.assertEqual(result, 1 if lost_response else worker.AUTH_HANDOFF)
+                run.claim.assert_not_called()
+                run.authorize_entry.assert_awaited_with(handoff=True)
+            return
+        if defer:
+            run.claim.assert_called_once()
+            run.authorize_entry.assert_awaited_once_with()
+            run.callback.assert_awaited_once_with('failed', detail='denied', artifacts={})
         self.assertEqual(result, 1)
         if local_profile:
             launch = playwright.chromium.launch_persistent_context

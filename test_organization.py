@@ -57,5 +57,42 @@ class OrganizationConfigurationTests(unittest.TestCase):
                 self.assertEqual(notes_base_url(), "")
 
 
+class TeamSessionTests(unittest.TestCase):
+    @patch.dict(os.environ, {"REEL_FIREBASE_WEB_API_KEY": "demo-key"}, clear=True)
+    @patch("requests.post")
+    def test_account_lookup_is_bound_to_project_and_identity(self, post):
+        from reel_organization import require_current_team_session
+        claims = dict(iss="https://securetoken.google.com/demo-reel", aud="demo-reel", sub="uid",
+                      auth_time=100, email="member@example.com", email_verified=True)
+        account = dict(localId="uid", validSince="100", emailVerified=True, email=claims["email"])
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"users": [account]}
+        require_current_team_session("demo-reel", claims, "demo-token")
+        post.assert_called_once_with(
+            "https://identitytoolkit.googleapis.com/v1/accounts:lookup",
+            headers={"X-Goog-Api-Key": "demo-key"}, json={"idToken": "demo-token"}, timeout=5, allow_redirects=False)
+        for changes in (dict(disabled=True), dict(localId="different"), dict(emailVerified=False),
+                        dict(validSince=None), dict(validSince="101"), dict(email="changed@example.com")):
+            post.return_value.json.return_value = {"users": [dict(account, **changes)]}
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                require_current_team_session("demo-reel", claims, "demo-token")
+        for users in ([], [account, account]):
+            post.return_value.json.return_value = {"users": users}
+            with self.assertRaises(ValueError):
+                require_current_team_session("demo-reel", claims, "demo-token")
+        post.return_value.status_code = 403
+        with self.assertRaises(ValueError):
+            require_current_team_session("demo-reel", claims, "demo-token")
+        post.reset_mock()
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(ValueError):
+            require_current_team_session("demo-reel", claims, "demo-token")
+        for changes in (dict(auth_time=None), dict(auth_time=True), dict(firebase={"tenant": "other"})):
+            with self.assertRaises(ValueError):
+                require_current_team_session("demo-reel", dict(claims, **changes), "demo-token")
+        with patch.dict(os.environ, {"REEL_ACCOUNT_ACCESS": "public"}):
+            require_current_team_session("demo-reel", claims, "demo-token")
+        post.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,8 +6,8 @@ import {createAttendedRouting} from '../src/attended-routing.mjs';
 const url = 'https://meet.google.com/abc-defg-hij';
 const start = '2026-01-02T03:04:05Z', end = '2026-01-02T04:04:05Z';
 const id = 'a'.repeat(64);
-const event = {id, start, end, calendar_id:'primary', join_url:url, status:'scheduled', capture_provider:'desktop',
-  desktop_entry_required:true, desktop_local_first:true,
+const event = {id, start, end, calendar_id:'primary', join_url:url, status:'awaiting_consent', capture_provider:'desktop',
+  desktop_entry_required:true, manual_desktop:true,
   room_key:createHash('sha256').update(id+'\0meet.google.com/abc-defg-hij').digest('hex')};
 const meeting = {id:'local', start, end, calendar:{calendar_id:'primary'}, joinURL:url};
 
@@ -27,22 +27,24 @@ function fixture(onWrite = () => {}) {
         onWrite(body,profile);
       }
       const status = {reserve:'reserved',begin:'begun',release:'released'}[body?.action] ?? body?.state;
-      const result = endpoint.includes('?') ? feed : endpoint.endsWith('/ready') ? {ready:true} : {status};
+      if (!body) assert.equal(endpoint,'https://calendar.example.com/calendar/desktop?local_entry=1&bot_first=1');
+      const result = endpoint.includes('?') ? feed : {status};
       return {ok:true,url:endpoint,json:async()=>result};
     }
   });
   return {resolve:()=>service.resolve({url}),profile,feed,snapshot,writes};
 }
 
-test('authorized attended occurrence reuses one claim for reserve, begin and saved states',async()=>{
+test('a manual desktop override waits for confirmation and uses one entry claim without advertising readiness',async()=>{
   const {resolve,writes} = fixture();
   const route=await resolve();
   assert.equal(route.meeting,meeting);
+  assert.equal(route.requiresConfirmation,true);
   await route.begin(); await route.started(); await route.end({recording:true,stopReason:'call_ended'});
-  assert.deepEqual(writes.map(({body})=>body.action??body.state??'ready'),['ready','reserve','begin','recording','completed']);
-  const claimID = writes[1].body.claim_id;
+  assert.deepEqual(writes.map(({body})=>body.action??body.state),['reserve','begin','recording','completed']);
+  const claimID = writes[0].body.claim_id;
   assert.ok(claimID);
-  assert.ok(writes.slice(1).every(({body})=>(body.claim_id??body.entry_id)===claimID));
+  assert.ok(writes.every(({body})=>(body.claim_id??body.entry_id)===claimID && !('local_first' in body)));
 });
 
 test('room claimed during countdown is not recorded on the device',async()=>{
@@ -50,7 +52,7 @@ test('room claimed during countdown is not recorded on the device',async()=>{
   const route=await resolve();
   feed.cloud_events.push({...feed.events.pop(),capture_provider:'cloud'});
   await assert.rejects(route.begin());
-  assert.equal(writes.length,1);
+  assert.equal(writes.length,0);
 });
 
 test('standalone route rechecks room assignment before capture',async()=>{
@@ -76,17 +78,22 @@ test('desktop-only state uses the ordinary state endpoint without a cloud entry 
   const {resolve,feed,writes}=fixture();
   feed.desktop_claims=true;
   delete feed.events[0].desktop_entry_required;
-  delete feed.events[0].desktop_local_first;
+  delete feed.events[0].manual_desktop;
+  feed.events[0].status='scheduled';
   const route=await resolve();
   await route.begin(); await route.started(); await route.end({recording:true,stopReason:'call_ended'});
   assert.equal(writes[0].endpoint.endsWith('/claim'),true);
   assert.deepEqual(writes.slice(-2).map(({body})=>[body.state,'entry_id' in body]),[['recording',false],['completed',false]]);
 });
 
-test('a calendar set to ask for each cloud meeting never gets a timed automatic takeover',async()=>{
-  const {resolve,feed}=fixture();
-  delete feed.events[0].desktop_local_first;
-  assert.equal(await resolve(),null);
+test('a legacy desktop-first response cannot trigger automatic takeover or readiness',async()=>{
+  const {resolve,feed,writes}=fixture();
+  delete feed.events[0].manual_desktop;
+  for (const legacy of [true,false]) {
+    Object.assign(feed.events[0],{status:'scheduled',desktop_local_first:legacy});
+    assert.equal(await resolve(),null);
+  }
+  assert.deepEqual(writes,[]);
 });
 
 test('a late reserve or begin retires its exact claim with the original account token',async()=>{
@@ -111,5 +118,5 @@ test('revoking consent while reserving skips begin and releases the reservation'
   const route=await resolve();
   await assert.rejects(route.begin(()=>permitted));
   await route.release();
-  assert.deepEqual(writes.map(({body})=>body.action??'ready'),['ready','reserve','release']);
+  assert.deepEqual(writes.map(({body})=>body.action),['reserve','release']);
 });

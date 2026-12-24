@@ -33,19 +33,21 @@ export function createMeetingReminders({ Notification, activate = () => {}, now 
   let lastError = typeof persistentError === 'string' ? persistentError : null;
   let needsSync = Boolean(persistence);
   const scheduled = new Map((persistence?.load() ?? []).filter(validStoredReminder).map(item => [recordKey(item), { ...item, timer: null }]));
+  const issues = new Map();
   const cancel = key => {
     const item = scheduled.get(key);
     if (item?.timer) clearTimer(item.timer);
     scheduled.delete(key);
   };
-  function show(item) {
+  function show(item, title = 'Meeting starts now') {
     try {
-      const title = 'Meeting starts now', body = item.title || 'Your calendar meeting is starting.';
+      const body = item.title || 'Your calendar meeting is starting.';
       const launch = `meetingId=${encodeURIComponent(item.meetingID)}`;
       const toastXml = `<toast launch="${xml(launch)}"><visual><binding template="ToastGeneric"><text>${xml(title)}</text><text>${xml(body)}</text></binding></visual></toast>`;
       const notification = new Notification({ title, body, toastXml });
-      notification.on?.('click', () => activate(item.meetingID));
+      notification.on?.('click', () => { if (!item.issueKey || issues.get(item.issueKey) === notification) activate(item.meetingID); });
       notification.show();
+      return notification;
     } catch { /* Windows notification settings may block local delivery. */ }
   }
   function saveAndSync() {
@@ -67,7 +69,7 @@ export function createMeetingReminders({ Notification, activate = () => {}, now 
       return false;
     }
   }
-  function update({ owner, reminders, meetings, at = now() } = {}) {
+  function update({ owner, reminders, meetings, recordingIssues = [], at = now() } = {}) {
     const currentOwner = typeof owner === 'string' && owner ? owner : null;
     const currentEnabled = reminders === true;
     const scopeChanged = currentOwner !== ownerUserID || currentEnabled !== enabled;
@@ -75,6 +77,17 @@ export function createMeetingReminders({ Notification, activate = () => {}, now 
     ownerUserID = currentOwner; enabled = currentEnabled;
     const time = at instanceof Date ? at.getTime() : Date.parse(at);
     if (!Number.isFinite(time)) return;
+    // Cloud recording warnings come from the live calendar feed and are never persisted.
+    const currentIssues = new Map((ownerUserID ? recordingIssues : []).map(issue => [
+      `${ownerUserID}:${issue.eventID}:${issue.kind}`, issue,
+    ]));
+    for (const [key, notification] of issues) if (!currentIssues.has(key)) {
+      notification?.close?.();
+      issues.delete(key);
+    }
+    for (const [key, issue] of currentIssues) if (!issues.has(key)) {
+      issues.set(key, show({issueKey:key, meetingID:issue.eventID, title:issue.message}, 'Check your meeting recording'));
+    }
     if (persistence && scopeChanged) for (const item of scheduled.values()) if (item.timer) clearTimer(item.timer);
     const valid = (Array.isArray(meetings) ? meetings : []).map(meeting => {
       const start = Date.parse(meeting?.start), end = Date.parse(meeting?.end);
@@ -138,6 +151,8 @@ export function createMeetingReminders({ Notification, activate = () => {}, now 
   }
   function dispose() {
     for (const key of scheduled.keys()) cancel(key);
+    for (const notification of issues.values()) notification?.close?.();
+    issues.clear();
     ownerUserID = null; enabled = false;
   }
   return { update, fire, dispose, get error() { return lastError; } };

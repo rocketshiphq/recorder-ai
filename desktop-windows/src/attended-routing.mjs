@@ -47,7 +47,7 @@ export function createAttendedRouting({auth, org, discover, settings, fetch: fet
     async function inspect() {
       const config = settings();
       const time = now();
-      const feed = await request(owner, '?local_entry=1&local_first=1');
+      const feed = await request(owner, '?local_entry=1&bot_first=1');
       if (!Array.isArray(feed.events) || !Array.isArray(feed.cloud_events)) throw changed();
       function relevant(event, link) {
         if (roomOf(link) !== room) return false;
@@ -66,26 +66,25 @@ export function createAttendedRouting({auth, org, discover, settings, fetch: fet
       const matches = snapshot.meetings.filter(meeting => relevant(meeting, meeting.joinURL));
       if (!events.length) return matches.length ? null : {meeting:null, event:null};
       const event = events[0];
-      if (matches.length !== 1 || !/^[a-f0-9]{64}$/.test(event.id) || event.capture_provider !== 'desktop' || event.status !== 'scheduled'
-          || event.cloud_owns_entry || event.desktop_entry_claimed || event.continuation_status === 'begun'
-          || (event.desktop_entry_required && !event.desktop_local_first)
+      // Only an explicit manual override can take a cloud-capable room locally.
+      const manual = event.manual_desktop === true && event.desktop_entry_required === true;
+      if (matches.length !== 1 || !/^[a-f0-9]{64}$/.test(event.id) || event.capture_provider !== 'desktop'
+          || (event.status !== 'scheduled' && !(manual && event.status === 'awaiting_consent'))
+          || event.cloud_owns_entry || event.entry_blocked || event.desktop_entry_claimed || event.continuation_status === 'begun'
+          || event.desktop_local_first || ((event.desktop_entry_required || event.manual_desktop) && !manual)
           || (!event.desktop_entry_required && feed.desktop_claims !== true)
           || !exactFeedMeeting(event, {meetings:matches})) return null;
-      return {event, meeting:matches[0], scope:feed.scope_revision};
+      return {event, meeting:matches[0], manual};
     }
     const route = await inspect();
     if (!route) return null;
     const {event, meeting} = route;
-    if (event?.desktop_local_first) {
-      if (!(await request(owner, '/ready', {recording_enabled_by_user:true, scope_revision:route.scope})).ready) return null;
-    }
     const claimID = randomUUID();
     let claimToken = null;
     async function claim(action, expected) {
       if (action !== 'release') checkOwner(owner);
       const endpoint = event.desktop_entry_required ? 'entry' : 'claim';
-      const result = await send(claimToken, '/' + event.id + '/' + endpoint, {action, claim_id:claimID, recording_enabled_by_user:true,
-        ...(event.desktop_local_first && {local_first:true})});
+      const result = await send(claimToken, '/' + event.id + '/' + endpoint, {action, claim_id:claimID, recording_enabled_by_user:true});
       if (action !== 'release') checkOwner(owner);
       if (result.status !== expected) throw changed();
     }
@@ -98,9 +97,10 @@ export function createAttendedRouting({auth, org, discover, settings, fetch: fet
     }
     return {
       meeting,
+      requiresConfirmation: route.manual === true,
       async begin(permitted = () => true) {
         const fresh = await inspect();
-        if (!permitted() || !fresh || fresh.event?.id !== event?.id || fresh.event?.desktop_local_first !== event?.desktop_local_first
+        if (!permitted() || !fresh || fresh.event?.id !== event?.id || fresh.manual !== route.manual
             || fresh.event?.desktop_entry_required !== event?.desktop_entry_required) throw changed();
         if (!event) return;
         const token = await ownerToken(owner);
@@ -124,12 +124,5 @@ export function createAttendedRouting({auth, org, discover, settings, fetch: fet
       }
     };
   }
-  async function ready() {
-    const owner = auth.getProfile(), config = settings();
-    if (!base || !owner?.calendarConnected || config.ownerUserID !== owner.userID ||
-        config.calendarSource === 'outlook' || config.attendedCountdown === false ||
-        !config.systemAudioConsent || !config.participantConsent) return false;
-    return (await request(owner, '/ready', {recording_enabled_by_user:true})).ready === true;
-  }
-  return {resolve, ready};
+  return {resolve};
 }

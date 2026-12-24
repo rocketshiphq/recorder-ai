@@ -464,6 +464,7 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
               if (attendeeCopy) original.attendeeCopies = [...(original.attendeeCopies ?? []), {...attendeeCopy, id}];
               original.timelineDurationSeconds=timelineDurationSeconds;
               original.processing={...processing,phase:'pending',transcriptComplete:false,
+                ...(meeting.privateLocalOnly===true?{meeting,transcriptionMode:'local'}:{}),
                 nextFrame:oldProcessing.nextFrame??oldProcessing.transcribedFrames??0,
                 audioFrames:startFrame+audioFrames,
                 audioTakes:[...oldAudioTakes,{id,startFrame,frameCount:audioFrames}],noSpeech:false,error:null};
@@ -478,7 +479,7 @@ export function createLocalRecordingStore({ root, io: overrides } = {}) {
             ...(attendeeCopy ? { attendeeCopies: [{...attendeeCopy, id}] } : {}),
             ...(meeting ? { processing: { title, createdAt, meeting, phase: audioFailure ? 'failed' : 'pending', ...(audioFailure ? { error: 'Meeting audio could not be saved.' } : {}), audioFrames } } : {}) };
           await mutate(value, state => {
-            if (meeting?.manual === true && !audioFailure && state.settings?.localTranscription === true) {
+            if (meeting?.privateLocalOnly === true || (meeting?.manual === true && !audioFailure && state.settings?.localTranscription === true)) {
               recording.processing.transcriptionMode = 'local';
             }
             state.recordings.push(recording);

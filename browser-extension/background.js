@@ -19,7 +19,27 @@
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end <= now) return null;
     const title = typeof raw.title === 'string' ? raw.title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, MAX_TITLE) : '';
     const failure = !raw.continuation_status && ['lobby_denied', 'lobby_timeout', 'auth', 'capture_interrupted', 'startup'].includes(raw.failure_category) ? raw.failure_category : null;
-    return { id: raw.id, title, start, end, status: raw.status, alerted: false, roomKey, failure, failedAt: Date.parse(raw.failed_at) || 0 };
+    return { id: raw.id, title, start, end, status: raw.status, alerted: false, roomKey, failure, failedAt: Date.parse(raw.failed_at) || 0,
+      continuing: Boolean(raw.continuation_status), cloud: raw.capture_provider === 'cloud',
+      desktop: raw.capture_provider === 'desktop', localAllowed: raw.local_fallback_allowed === true,
+      silent: raw.audio_warning === 'prolonged_silence', stale: raw.capture_stale === true };
+  }
+
+  function roomNotice(event, time, consentMode) {
+    if (event.continuing || event.desktop || time < event.start) return null;
+    if (event.status === 'failed' && event.failedAt > 0 && event.failedAt <= time && time - event.failedAt <= 180000) {
+      if (!event.failure) return { warning: 'failed' };
+      if (['lobby_timeout', 'lobby_denied'].includes(event.failure) || event.localAllowed) return { failure: event.failure };
+      return { warning: event.failure };
+    }
+    if (event.status === 'recording') {
+      if (event.stale) return { warning: 'capture_stale' };
+      if (event.silent) return { warning: 'prolonged_silence' };
+    }
+    const scheduled = event.cloud && consentMode === 'approved' && event.status === 'scheduled';
+    if (time - event.start >= 60000 && (scheduled || ['dispatching', 'requesting_entry', 'awaiting_admission', 'joined'].includes(event.status)))
+      return { warning: 'pending' };
+    return null;
   }
 
   function sanitizeSchedule(raw, now) {
@@ -118,7 +138,7 @@
       const previous = new Map((old.events || []).map(event => [event.id, event]));
       parsed.events = parsed.events.map(event => {
         const prior = previous.get(event.id);
-        return prior ? { ...event, alerted: Boolean(prior.alerted), dismissedFailure: Boolean(prior.dismissedFailure), noticeTab: prior.noticeTab, noticeUntil: prior.noticeUntil } : event;
+        return prior ? { ...event, alerted: Boolean(prior.alerted), dismissedNotice: prior.dismissedNotice, noticeTab: prior.noticeTab, noticeUntil: prior.noticeUntil } : event;
       });
       parsed.updatedAt = now();
       await write(parsed);
@@ -151,7 +171,7 @@
       await chromeApi.notifications.clear(notificationId);
     }
     // No calendar title, attendees, or raw meeting link is returned to the content script.
-    async function roomState(senderURL, tabId, dismissedId, attending = false) {
+    async function roomState(senderURL, tabId, dismissedId, attending = false, dismissedKind) {
       const parser = globalThis.MeetingParser ?? require('./parser.js');
       const meeting = parser.parseMeetingURL(senderURL);
       if (!meeting || !Number.isInteger(tabId)) return null;
@@ -174,14 +194,18 @@
       }
       if (matches.length !== 1) return { managed: true };
       const event = matches[0];
-      if (attending && event.status === 'failed' && ['lobby_timeout','lobby_denied'].includes(event.failure)
-          && event.failedAt <= time && time - event.failedAt <= 180000) {
-        if (dismissedId === event.id) { event.dismissedFailure = true; await write(state); }
-        if (!event.dismissedFailure && (!event.noticeUntil || time >= event.noticeUntil || event.noticeTab === tabId)) {
+      const notice = attending && roomNotice(event, time, state.consent_mode);
+      if (notice) {
+        const kind = notice.failure || notice.warning;
+        if (dismissedId === event.id && (!dismissedKind || dismissedKind === kind)) {
+          event.dismissedNotice = kind;
+          await write(state);
+        }
+        if (event.dismissedNotice !== kind && (!event.noticeUntil || time >= event.noticeUntil || event.noticeTab === tabId)) {
           event.noticeTab = tabId;
           event.noticeUntil = time + 12000;
           await write(state);
-          return { id: event.id, failure: event.failure };
+          return { id: event.id, ...notice };
         }
       }
       return { managed: true };
@@ -240,7 +264,7 @@
     const manager = createMeetingAlertManager(chrome);
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message?.type === 'REEL_ROOM_STATE' && sender.id === chrome.runtime.id && sender.frameId === 0) {
-        manager.roomState(sender.url, sender.tab?.id, message.dismissedId, message.attending === true).then(sendResponse, () => sendResponse(null));
+        manager.roomState(sender.url, sender.tab?.id, message.dismissedId, message.attending === true, message.dismissedKind).then(sendResponse, () => sendResponse(null));
         return true;
       }
       if (message?.type !== 'REEL_MEETING_SCHEDULE' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !extension.isSchedulePage(sender.url, extension.recordURL)) return false;

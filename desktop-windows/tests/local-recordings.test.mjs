@@ -359,6 +359,16 @@ test('meeting reminders default off when reading settings written by older deskt
   assert.equal(store.getSettings(ownerUserID).localTranscription, false);
 });
 
+test('a private recovery stays local across a restart even when the default is cloud processing',async t=>{
+  const {root,store}=await fixture(t);
+  const meeting={privateLocalOnly:true,attendees:[],calendar:{calendar_id:'primary',event_id:'event-1'}};
+  const recording=await (await recorded(store,'owner',meeting)).finish({durationSeconds:9});
+  const restored=createLocalRecordingStore({root});
+  assert.equal(restored.list('owner')[0].processing.transcriptionMode,'local');
+  assert.equal(restored.getProcessing({ownerUserID:'owner',id:recording.id}).meeting.privateLocalOnly,true);
+  assert.equal(restored.list('owner')[0].attendeeCopies,undefined);
+});
+
 test('new meeting audio and processing checkpoints survive restart with owner isolation', async t => {
   const { root, store } = await fixture(t);
   const writer = await store.begin({ ownerUserID: 'owner', title: 'Meeting', createdAt: '2026-11-06T12:00:00Z',

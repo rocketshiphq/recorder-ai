@@ -35,6 +35,8 @@ Recording and admission limits are 1–10,800 and 1–900 seconds, respectively.
 
 Guest restrictions, provider UI changes, lobby policies and CAPTCHA can prevent entry. The supported cloud pilot scopes in the calendar API are Google Meet and Microsoft Teams. `BOT_DIAGNOSTICS=1` saves viewport snapshots and body text under the private execution's `debug/` prefix for authorized tests. Those files can contain visible meeting information.
 
+Set `BOT_FAILURE_LOCATION=1` to log the exception type and worker source location separately. This flag alone captures no page content, URLs, exception messages or screenshots.
+
 The worker attempts to enable native live captions after admission and saves bounded speaker/text observations to `captions.json` under the same private execution prefix. Captions follow the platform's availability and meeting policy. Missing controls, missing names, provider changes or capture limits produce an explicit unavailable or partial result while audio recording continues. Caption names are kept as displayed, including presentation labels; participant tiles and calendar order are never used to guess a speaker. Only ordinary media notices with known text can be dismissed automatically. Admission, security and consent gates remain in force.
 
 ## Dedicated Google Meet account
@@ -95,6 +97,7 @@ Use the persistent Chrome profile above and install the worker and its dependenc
 
 - `BOT_GCE_PILOT_BUCKET` is the dedicated queue bucket. `BOT_BUCKET` is the API's private payload and artifact bucket.
 - For a scoped pilot, set `BOT_GCE_PILOT_OWNER_HASHES` to a comma-separated list of SHA-256 hashes of the authorized Firebase UIDs. For the organization deployment, set `BOT_GCE_TEAM_ENABLED=1` on both the API and worker. Restrict queue writes to the meeting API. The worker accepts valid owner hashes from that queue, and the API confirms each execution's eligibility and consent before entry.
+- With a verified, independently signed-in overflow VM and `BOT_GCE_TEAM_OVERFLOW_INSTANCE` configured on the API, set `BOT_GCE_AUTH_FAILOVER=1` **only on the primary worker**. It verifies Google sign-in before claiming the execution. An expired session can then wake the overflow VM for the same queued meeting. Both workers must obtain the create-only claim before opening the room. A provider denial or removal never triggers this handoff.
 - `BOT_GCE_PILOT_HOST_LOCK` is an absolute path in a private, worker-owned directory. Acquire that file with `flock` when opening Chrome interactively, for the entire browser process lifetime.
 - `BOT_CALLBACK_ORIGIN`, `BOT_GOOGLE_CHROME_PROFILE_DIR`, and `BOT_GOOGLE_ACCOUNT_EMAIL` use the worker settings above. Leave `BOT_GOOGLE_AUTH_STATE_URI` unset.
 

@@ -367,6 +367,10 @@ public struct CalendarEventCandidate: Sendable {
     }
 }
 
+public enum CloudCaptureNotice: String, Equatable {
+    case preparing, awaitingAdmission, waitingForAudio, silence, stale, failure
+}
+
 /// Display information from the signed-in account's cloud calendar feed.
 public struct CloudCalendarMeeting: Identifiable {
     public let id: String
@@ -381,28 +385,51 @@ public struct CloudCalendarMeeting: Identifiable {
     public let failedAt: Date?
 
     public var continuationStatus: String? = nil
+    public var localFallbackAllowed: Bool? = nil
+    public var audioWarning: String? = nil
+    public var captureStale = false
 
     public var admissionMessage: String? {
         guard status == "failed" else { return nil }
         switch failureCategory {
         case "denied", "lobby_denied": return "Notetaker AI was denied entry"
         case "timeout", "lobby_timeout": return "No response from host"
-        case "auth": return "Notetaker needs to reconnect"
+        case "auth": return "Cloud bot couldn’t sign in or verify access"
         case "capture_interrupted": return "Recording interrupted"
         case "startup": return "Recording could not start"
         default: return nil
         }
     }
 
+    public var isTechnicalFailure: Bool {
+        ["auth", "startup", "capture_interrupted"].contains(failureCategory ?? "")
+    }
+
     public func permitsLocalFallback(at now: Date) -> Bool {
         guard status == "failed", continuationStatus != "begun", start <= now, now < end,
-              let failedAt, failedAt <= now else { return false }
+              let failedAt, failedAt <= now, localFallbackAllowed != false else { return false }
+        if isTechnicalFailure { return localFallbackAllowed == true }
         return ["denied", "timeout", "lobby_denied", "lobby_timeout"].contains(failureCategory ?? "")
     }
 
+    public func captureNotice(at now: Date) -> CloudCaptureNotice? {
+        guard continuationStatus == nil, start <= now, now < end else { return nil }
+        switch status {
+        case "failed":
+            guard let failedAt, failedAt <= now, now.timeIntervalSince(failedAt) <= 180 else { return nil }
+            return .failure
+        case "scheduled", "dispatching", "requesting_entry": return captureStale ? .stale : .preparing
+        case "awaiting_admission": return captureStale ? .stale : .awaitingAdmission
+        case "joined": return captureStale ? .stale : .waitingForAudio
+        case "recording":
+            if captureStale { return .stale }
+            return audioWarning == "prolonged_silence" ? .silence : nil
+        default: return nil
+        }
+    }
+
     public func shouldNotifyOfFailure(at now: Date) -> Bool {
-        guard let failedAt, continuationStatus == nil, permitsLocalFallback(at: now) else { return false }
-        return now.timeIntervalSince(failedAt) <= 180
+        captureNotice(at: now) == .failure
     }
 
     public var calendarInvitation: CalendarMeeting {
@@ -461,12 +488,16 @@ public struct DesktopCalendarRouting {
             }
             if let title = event["title"] as? String, !title.isEmpty,
                let status = event["status"] as? String {
-                cloudMeetings.append(CloudCalendarMeeting(id: id, title: title, start: start, end: end,
+                let occurrenceEnd = Self.date(event["occurrence_end"]) ?? end
+                guard occurrenceEnd > now, occurrenceEnd > start else { continue }
+                cloudMeetings.append(CloudCalendarMeeting(id: id, title: title, start: start, end: occurrenceEnd,
                     platform: link.platform,
                     status: status == "scheduled" && payload["consent_mode"] as? String == "ask" ? "awaiting_consent" : status,
                     attendeeEmails: event["attendees"] as? [String] ?? [],
                     joinURL: link.url, failureCategory: event["failure_category"] as? String,
-                    failedAt: Self.date(event["failed_at"]), continuationStatus: event["continuation_status"] as? String))
+                    failedAt: Self.date(event["failed_at"]), continuationStatus: event["continuation_status"] as? String,
+                    localFallbackAllowed: event["local_fallback_allowed"] as? Bool,
+                    audioWarning: event["audio_warning"] as? String, captureStale: event["capture_stale"] as? Bool == true))
             }
         }
     }

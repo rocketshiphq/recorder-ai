@@ -20,7 +20,7 @@ from requests.exceptions import ConnectionError, Timeout
 from calendar_meetings import (same_account, org_placeholder_uid, _kept_uid, DISPATCH_LEAD_SECONDS, ENTRY_LEAD_SECONDS, LOCAL_FIRST_GRACE_SECONDS, CalendarMeetingError, CalendarMeetings,
                                CalendarProviderError, CalendarSelectionChanged, DesktopEntryDenied, DesktopEntryInProgress, GoogleCalendarFactory,
                                canonical_join_url, cloud_capture_enabled, cloud_requires_calendar,
-                               effective_cloud_providers)
+                               effective_cloud_providers, automatic_entry_allowed)
 from reel_organization import is_internal_email, meeting_domain_enabled, organization_domain, public_account_access, trusted_origins
 
 
@@ -41,7 +41,8 @@ GCE_INSTANCE_PATH = r"projects/[a-z][a-z0-9-]+/zones/[a-z0-9-]+/instances/[a-z][
 PROVIDER_ACTION_CODES = {"provider_sign_in_required", "provider_verification_required",
                          "provider_automation_blocked", "provider_notes_consent_required"}
 CLOUD_FAILURE_CODES = {
-    "startup": {"entry_authorization_failed", "media_start_failed", "media_start_timeout", "display_unavailable", "browser_launch_failed",
+    "startup": {"entry_authorization_failed", "guest_join_failed", "guest_join_timeout", "join_page_unavailable", "join_not_available",
+                "media_start_failed", "media_start_timeout", "display_unavailable", "browser_launch_failed",
                 "browser_launch_timeout", "context_create_failed", "context_create_timeout",
                 "driver_start_failed", "driver_start_timeout", "capture_deadline_expired", CLOUD_QUEUE_EXPIRED},
     "lobby_timeout": {"admission_timeout", "admission_unconfirmed"},
@@ -54,6 +55,34 @@ CLOUD_FAILURE_CODES = {
                             "recorder_start_failed", "recording_start_failed", "recording_start_timeout",
                             "recording_monitor_failed", "recording_monitor_timeout", "execution_stopped"},
 }
+
+# A recorder crash or local sign-in failure is distinct from the host refusing
+# entry, a consent gate or revoked access. Never infer eligibility from a broad
+# failure category alone. The continuation route also requires fresh consent.
+INTERRUPTED_CAPTURE = CLOUD_FAILURE_CODES["capture_interrupted"] - {"meeting_access_lost", "execution_stopped"}
+LOCAL_BACKUP_CODES = (
+    (CLOUD_FAILURE_CODES["startup"] - {"entry_authorization_failed", "capture_deadline_expired"})
+    | {code for code in CLOUD_FAILURE_CODES["auth"] if code.startswith("google_auth_")}
+    | INTERRUPTED_CAPTURE
+)
+HEARTBEAT_GRACE_SECONDS = 90
+
+
+def permits_local_fallback(record):
+    category = record.get("failure_category")
+    return record.get("status") == "failed" and (
+        category in {"lobby_denied", "lobby_timeout"} or (
+            category in {"auth", "startup", "capture_interrupted"} and record.get("local_fallback_allowed") is True))
+
+
+def capture_health(item, record, now):
+    if not record or record.get("status") != "recording":
+        return
+    if record.get("audio_warning") == "prolonged_silence":
+        item["audio_warning"] = "prolonged_silence"
+    seen = record.get("heartbeat_at")
+    if type(seen) in (float, int) and now.timestamp() - seen >= HEARTBEAT_GRACE_SECONDS:
+        item["capture_stale"] = True
 
 # How long a cloud recording may follow a meeting past its scheduled end.
 OVERRUN_ALLOWANCE = timedelta(hours=2)
@@ -331,6 +360,7 @@ def reconcile_gce_team_queue(store):
     busy_rooms = gce_busy_rooms(store) if overflow and markers else []
     wake = None
     wake_overflow = None
+    handoff = None
     next_after = ""
     sweep_deadline = time.monotonic() + 6
     for index, marker in enumerate(markers):
@@ -356,7 +386,7 @@ def reconcile_gce_team_queue(store):
         delayed = not expired and wait >= GCE_QUEUE_WAIT_WARNING
         can_overflow = (len(busy_rooms) == 1 and not wake_overflow and record.get("gce_room")
                         and record["gce_room"] != busy_rooms[0] and wait >= GCE_OVERFLOW_GRACE)
-        if wake and not expired and not can_overflow and not delayed:
+        if wake and not expired and not can_overflow and not delayed and not record.get("auth_handoff"):
             continue
         lock = storage_client.bucket(record["output_bucket"]).blob(record["output_prefix"] + "execution.lock")
         if lock.exists(timeout=1, retry=None):
@@ -377,19 +407,27 @@ def reconcile_gce_team_queue(store):
         if expired:
             record.update(status="failed", failure=CLOUD_QUEUE_EXPIRED_DETAIL,
                           failure_category="startup", failure_code=CLOUD_QUEUE_EXPIRED,
-                          stop_reason="startup", failed_at=now.isoformat())
+                          local_fallback_allowed=True, stop_reason="startup", failed_at=now.isoformat())
             store.cas(key, record, generation, timeout=1)
             logging.getLogger(__name__).warning(
                 "Meet queue entry expired execution=%s entry_deadline=%s overflow_configured=%s",
                 execution, record["entry_deadline"], bool(overflow),
             )
             sync_bot_event_status(store, record, execution, "failed", timeout=1)
+        elif record.get("auth_handoff") and overflow:
+            handoff = handoff or execution
         else:
             wake = wake or execution
             if can_overflow:
                 wake_overflow = execution
     else:
         next_after = ""
+    if handoff:
+        pending, _ = store.load_fresh("executions/" + handoff, timeout=1)
+        if (pending and pending.get("status") == "requesting_entry" and pending.get("auth_handoff")
+                and datetime.now(UTC) < datetime.fromisoformat(pending["entry_deadline"])
+                and current_gce_entry_target(store, pending, handoff, timeout=1)):
+            gce_start(cloud_session(), overflow, str(uuid.uuid4()), allow_stopping=True)
     if wake:
         pending, _ = store.load_fresh("executions/" + wake, timeout=1)
         if (pending and pending.get("status") == "requesting_entry"
@@ -871,7 +909,7 @@ class BotDispatcher:
         if not leader:
             return {"status": "requesting_entry"}
         payload = {"execution_id": execution, "owner_id": owner_uid, "provider": provider,
-                   "meeting_url": url, "display_name": "Reel Notetaker - recording",
+                   "meeting_url": url, "display_name": "Notetaker AI - recording",
                    "consent": {"confirmed": True}, "callback_url": os.environ["MEETING_SERVICE_URL"] + "/internal/bot/status",
                    "callback_token": token, "output_bucket": output_bucket, "output_prefix": prefix,
                    "max_duration_seconds": max_duration, "admission_timeout_seconds": 900,
@@ -997,6 +1035,68 @@ def org_auto_enroll_domain():
     domain = organization_domain()
     wanted = os.getenv("MEETING_ORG_AUTO_ENROLL", "").strip().lower()
     return domain if domain and wanted == domain and not public_account_access() else ""
+
+
+def directory_attendee_names(record, event, attendee_names):
+    """Best-effort display names for missing, internal, calendar-backed invitees."""
+    admin = os.getenv("MEETING_DIRECTORY_ADMIN", "").strip().lower()
+    if (public_account_access() or record.get("provider") != "meet"
+            or not is_internal_email(admin) or not is_internal_email(record.get("owner_email"))
+            or not event.get("provider_event_id") or event.get("calendar_id") in (None, "browser")
+            or not isinstance(record.get("attendees"), list)
+            or (attendee_names is not None and not isinstance(attendee_names, dict))):
+        return None
+    roster = event.get("participant_roster", event.get("attendees"))
+    if not isinstance(roster, list):
+        return None
+    invited = {email.lower() for email in roster if is_internal_email(email)}
+    known = {email.lower() for email in (attendee_names or {}) if isinstance(email, str)}
+    execution_invitees = {email.lower() for email in record["attendees"] if is_internal_email(email)}
+    missing = sorted((execution_invitees & invited) - known)
+    if not missing or len(missing) > 100:
+        return None
+
+    matches = {}
+    try:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp, Request
+        from googleapiclient.discovery import build
+        from speaker_alignment import _valid_display_field
+
+        credentials = GoogleCalendarFactory._credentials(
+            ["https://www.googleapis.com/auth/admin.directory.user.readonly"]).with_subject(admin)
+        transport = httplib2.Http(timeout=6)
+        # Refresh through the same timeout-bounded transport before the batch.
+        credentials.refresh(Request(transport))
+        with_auth = AuthorizedHttp(credentials, http=transport, max_refresh_attempts=0)
+        directory = build("admin", "directory_v1", http=with_auth, static_discovery=True, cache_discovery=False)
+
+        def collect(email, user, error):
+            if error or not isinstance(user, dict) or user.get("suspended") or user.get("archived"):
+                return
+            primary = user.get("primaryEmail")
+            aliases = user.get("aliases", [])
+            extra_aliases = user.get("nonEditableAliases", [])
+            if not is_internal_email(primary) or not isinstance(aliases, list) or not isinstance(extra_aliases, list):
+                return
+            if email not in {address.lower() for address in [primary, *aliases, *extra_aliases] if is_internal_email(address)}:
+                return
+            name_fields = user.get("name")
+            if not isinstance(name_fields, dict):
+                return
+            for name in (name_fields.get("displayName"), name_fields.get("fullName")):
+                if isinstance(name, str) and _valid_display_field(name.strip(), 80):
+                    matches[email] = name.strip()
+                    break
+
+        batch = directory.new_batch_http_request(callback=collect)
+        for email in missing:
+            batch.add(directory.users().get(userKey=email,
+                fields="primaryEmail,aliases,nonEditableAliases,name(displayName,fullName),suspended,archived"), request_id=email)
+        batch.execute()
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Directory name lookup unavailable (%s, HTTP %s)", *cloud_error_status(exc))
+    return matches
 
 
 def enroll_organization(store, calendar_factory=None, now=None, budget_seconds=20):
@@ -1212,6 +1312,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     if record.get("status") == "failed" and record.get("failure_category") in CLOUD_FAILURE_CODES:
                         public["status"] = "failed"
                         public["failure_category"] = record["failure_category"]
+                        public["local_fallback_allowed"] = permits_local_fallback(record)
                         if record.get("failed_at"):
                             public["failed_at"] = record["failed_at"]
                     if record.get("status") == "failed":
@@ -1235,6 +1336,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 if record:
                     public["status"] = record.get("status", public["status"])
                     public["notion_status"] = record.get("notion_status", "pending")
+                    if record.get("status") == "failed" and record.get("failed_at"):
+                        public["failed_at"] = record["failed_at"]
                 if claim and claim.get("event_id") and (not record or record.get("status") == "requesting_entry"):
                     # Pre-launch errors can leave the execution absent or pending.
                     # Only a known leader failure changes the shared projection;
@@ -1263,8 +1366,10 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                         "delivered": f"Meeting notes for this invitation are available in {notes_location()}.",
                     }.get((record or {}).get("processing_status"),
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
-            if record and record.get("status") == "recording" and record.get("audio_warning") == "prolonged_silence":
-                public["audio_warning"] = "prolonged_silence"
+            capture_health(public, record, datetime.now(UTC))
+            if public.get("capture_stale"):
+                public["detail"] = "No recorder update for 90 seconds. Check whether recording is still active."
+            elif public.get("audio_warning"):
                 public["detail"] = "No sound detected for at least 90 seconds. Check the meeting audio."
             elif record and record.get("processing_status") == "no_speech":
                 public["detail"] = "No meeting speech was captured for this invitation."
@@ -1465,6 +1570,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             if start > latest:
                 break
             if (start < earliest or _parse_join_end(event) <= now
+                    or not automatic_entry_allowed(event)
                     or event.get("calendar_id") not in config.get("calendar_ids", [])
                     or not desktop_takeover_allowed(config, event, local_first=True)
                     or not cloud_capture_enabled(owner, event.get("join_url"))):
@@ -1493,24 +1599,37 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         events, cloud_events = [], []
         now = datetime.now(UTC)
         visible = [event for event in (state or {}).get("events", {}).values()
-                   if event.get("status") != "cancelled" and event.get("join_url")]
+                   if event.get("status") != "cancelled" and event.get("join_url")
+                   and automatic_entry_allowed(event)]
         active_keys = {event["id"]: desktop_entry_key(owner, event) for event in visible
                        if (local_first or event.get("manual_desktop")) and cloud_capture_enabled(owner, event["join_url"])
                        and datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now + timedelta(seconds=DISPATCH_LEAD_SECONDS + 30)
                        and _parse_join_end(event) + timedelta(minutes=5) > now}
         active_claims = prefetch(active_keys.values())
         # Only the owning account receives a reason for a cloud failure. Keep shared followers generic.
-        failed_records = prefetch("executions/" + e["execution_id"] for e in visible if e.get("status") == "failed"
-                                  and e.get("execution_id") and e.get("calendar_id") in selected and _parse_join_end(e) > now)
+        active = [e for e in visible if e.get("attempted") and e.get("calendar_id") in selected
+                  and _parse_join_end(e) > now]
+        shared = prefetch(e["shared_claim"] for e in active if not public_account_access()
+                          and not e.get("execution_id") and e.get("shared_claim"))
+        def execution_for(e):
+            return e.get("execution_id") or (shared.get(e.get("shared_claim")) or {}).get("execution_id")
+        live_records = prefetch("executions/" + execution_for(e) for e in active if execution_for(e))
         for event in visible:
             end = _parse_join_end(event)
             item = CalendarMeetings._public(event, owner)
-            failed = failed_records.get("executions/" + event.get("execution_id", "")) if event.get("execution_id") else None
-            if (failed and failed.get("status") == "failed" and same_account(failed.get("owner_id"), claims)
-                    and failed.get("failure_category") in CLOUD_FAILURE_CODES):
-                item["failure_category"] = failed["failure_category"]
-                if failed.get("failed_at"):
-                    item["failed_at"] = failed["failed_at"]
+            record = live_records.get("executions/" + (execution_for(event) or ""))
+            owns_record = bool(record and event.get("execution_id") and same_account(record.get("owner_id"), claims)
+                               and record.get("event_id") == event["id"])
+            if record and (owns_record or (event.get("shared_claim") and not event.get("execution_id"))):
+                if record.get("status") in {"awaiting_admission", "joined", "recording", "completed", "failed"}:
+                    item["status"] = record["status"]
+                capture_health(item, record, now)
+                if record.get("status") == "failed":
+                    if record.get("failed_at"):
+                        item["failed_at"] = record["failed_at"]
+                    if owns_record and record.get("failure_category") in CLOUD_FAILURE_CODES:
+                        item["failure_category"] = record["failure_category"]
+                        item["local_fallback_allowed"] = permits_local_fallback(record)
             # Calendar settings stop new joins, but cannot revoke an accepted
             # or uncertain attempt. Preserve its ownership through the worker's
             # bounded end + five-minute deadline, including retained failed URLs.
@@ -1531,6 +1650,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             if owns_cloud:
                 # The desktop routing consumer expires ownership using this
                 # projection. Keep the authoritative occurrence end unchanged.
+                item["occurrence_end"] = item["end"]
                 item["end"] = (end + timedelta(minutes=5)).isoformat()
             item["cloud_owns_entry"] = owns_cloud
             # Older clients still treat configured providers as cloud-owned.
@@ -1610,6 +1730,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 raise DesktopClaimConflict("This meeting has already started recording")
         else:
             def verify_available(event, config):
+                if not automatic_entry_allowed(event):
+                    raise DesktopClaimConflict("Declined calendar invitations require explicit manual entry")
                 if hybrid_entry and (not cloud_capture_enabled(owner, event.get("join_url"))
                         or (local_first and not desktop_local_first_enabled(owner))
                         or not desktop_takeover_allowed(config, event, local_first=local_first)):
@@ -1631,7 +1753,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 raise CalendarProviderError("Could not verify the meeting on its selected calendar")
             latest, selection = selected_occurrence(fresh=True)
             verify_available(latest, selection)
-            if (not current or selection.get("scope_revision") != config.get("scope_revision")
+            if (not current or not automatic_entry_allowed(latest)
+                    or selection.get("scope_revision") != config.get("scope_revision")
                     or any(latest.get(k) != event.get(k) for k in
                            ("join_url", "ical_uid", "organizer_email", "desktop_occurrence_start"))):
                 raise CalendarSelectionChanged("Calendar occurrence changed before recording")
@@ -1727,7 +1850,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             if event.get("execution_id") and event.get("status") == "failed":
                 record, _ = store_for_request().load("executions/" + event["execution_id"])
                 eligible = bool(record and same_account(record.get("owner_id"), claims) and record.get("event_id") == event_id
-                                and record.get("status") == "failed" and record.get("failure_category") in {"lobby_denied", "lobby_timeout"})
+                                and permits_local_fallback(record))
             if (not eligible or event.get("calendar_excluded") or not event.get("attempted")
                     or not (datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now < _parse_join_end(event))
                     or not core._event_current(owner, config, event, now)):
@@ -2135,6 +2258,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             return jsonify(error="Calendar sync progress is unavailable; retry pending"), 503
         return jsonify(synced=count, failed=failures, processing_queued=queued, processing_failed=queue_failures)
 
+    @app.post("/internal/bot/auth-handoff")
     @app.post("/internal/bot/authorize-entry")
     def authorize_bot_entry():
         data = payload()
@@ -2145,7 +2269,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         except (ValueError, AttributeError, TypeError):
             return "", 403
         store = store_for_request()
-        record, _ = store.load_fresh("executions/" + execution)
+        record, generation = store.load_fresh("executions/" + execution)
         token = request.headers.get("Authorization", "").removeprefix("Bearer ")
         if (not record or record.get("gce_pilot") is not True or not token
                 or not hmac.compare_digest(digest(token), record.get("callback_hash", ""))
@@ -2160,6 +2284,26 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             return "", 403
         if not target:
             return "", 403
+        if request.path == "/internal/bot/auth-handoff":
+            from google.cloud import storage
+            standby = gce_overflow_instance(target[0])
+            if (not standby or record.get("gce_team") is not True or record["status"] != "requesting_entry"
+                    or record.get("sequence", 0) != 0):
+                return "", 409
+            lock = storage.Client().bucket(record["output_bucket"]).blob(record["output_prefix"] + "execution.lock")
+            if lock.exists(timeout=2, retry=None):
+                return "", 409
+            if not record.get("auth_handoff"):
+                record["auth_handoff"] = True
+                store.cas("executions/" + execution, record, generation)
+                print(json.dumps({"severity": "ERROR", "status": "failure_detected", "stage": "google_auth",
+                                  "worker": "gce", "execution_id": execution,
+                                  "detail": "google_auth_sign_in_required", "standby_requested": True}), flush=True)
+                try:
+                    gce_start(cloud_session(), standby, execution, allow_stopping=True)
+                except Exception:
+                    app.logger.warning("Standby start pending calendar reconciliation")
+            return "", 202
         try:
             track_gce_worker(store, record, execution, active=True)
         except Exception:
@@ -2195,6 +2339,9 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         old = record["status"]
         if old == "failed" or (old == "completed" and status != "completed"):
             return jsonify(status=old)
+        if sequence == previous_sequence and status == "recording":
+            # Replays must never make a stopped recorder look alive.
+            return jsonify(status=old)
         if status != "failed" and old in ordered and ordered.index(status) < ordered.index(old):
             return jsonify(status=old)
         if status == "completed":
@@ -2218,26 +2365,42 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                                   attendee_copy_started_at=time.time())
         record["status"] = status
         record["sequence"] = sequence
+        heartbeat = old == status == "recording" and "heartbeat_at" in record
+        if status == "recording" and (heartbeat or data.get("heartbeat_enabled") is True):
+            record["heartbeat_at"] = time.time()
         if status == "recording" and data.get("audio_warning") == "prolonged_silence":
             record["audio_warning"] = "prolonged_silence"
         else:
             record.pop("audio_warning", None)
+        reported = {}
         if isinstance(data.get("artifacts"), dict):
             expected = "gs://" + record.get("output_bucket", "") + "/" + record.get("output_prefix", "")
-            artifacts = record.setdefault("artifacts", {})
-            artifacts.update({name: True for name, item in data["artifacts"].items()
-                if name in {"recording.mp4", "system-audio.wav"}
-                and isinstance(item, dict) and item.get("gcs_uri") == expected + name})
+            reported = {name: True for name, item in data["artifacts"].items()
+                        if name in RECOVERY_ASSETS and isinstance(item, dict) and item.get("gcs_uri") == expected + name}
+            record.setdefault("artifacts", {}).update(reported)
         if status == "failed":
             record["failure"] = "Meeting entry or capture could not be confirmed"
             detail = data.get("detail")
             if isinstance(detail, str):
+                record["local_fallback_allowed"] = detail in LOCAL_BACKUP_CODES
                 for category, codes in CLOUD_FAILURE_CODES.items():
                     if detail in codes:
                         record["failure_category"] = category
                         if category == "auth" or detail == CLOUD_QUEUE_EXPIRED:
                             record["failure_code"] = detail
                         break
+                # Keep the original failure for attended backup. Recover confirmed,
+                # consented team captures through the private partial pipeline.
+                # The processing worker revalidates owner, occurrence and media.
+                if (old == "recording" and detail in INTERRUPTED_CAPTURE
+                        and record.get("gce_team") is True and not public_account_access()
+                        and reported and record.get("output_bucket") == os.environ.get("BOT_BUCKET")
+                        and record.get("output_prefix") == "reel-meetings/bot/" + digest(record["owner_id"]) + "/" + execution + "/"
+                        and not record.get("processing_status")):
+                    sidecar = data["artifacts"].get("captions.json")
+                    record.update(recover_partial=True, processing_status="processing", processing_enqueue_needed=True,
+                                  captions_generation=bind_captions_generation(record)
+                                  if isinstance(sidecar, dict) and sidecar.get("gcs_uri") == expected + "captions.json" else 0)
         if status == "completed":
             reason = data.get("detail")
             record["stop_reason"] = reason if isinstance(reason, str) and reason in CLOUD_STOP_REASONS else record.get("stop_reason", "unknown")
@@ -2245,6 +2408,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             record["stop_reason"] = record.get("failure_category", "unknown")
             record.setdefault("failed_at", datetime.now(UTC).isoformat())
         store.cas(key, record, generation)
+        if heartbeat:
+            return jsonify(status=status)
         code = record.get("failure_code")
         if status == "failed" and record.get("gce_pilot") is True and code in CLOUD_FAILURE_CODES["auth"]:
             stage = "provider_admission" if code in PROVIDER_ACTION_CODES else "google_auth"
@@ -2256,6 +2421,12 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                 track_gce_worker(store, record, execution, active=status not in {"completed", "failed"})
             except Exception:
                 app.logger.warning("Meet overflow occupancy could not be updated")
+        if status == "failed" and record.get("recover_partial"):
+            try:
+                enqueue_processing(store, execution, CloudTasks())
+            except Exception:
+                # The outbox was committed atomically with the terminal status.
+                app.logger.warning("Partial recording recovery pending processing sweep")
         if status == "completed":
             enqueue_processing(store, execution, CloudTasks())
             return jsonify(status=status, notion_status=record.get("notion_status", "pending"))

@@ -11,7 +11,7 @@ export function createAttendedMonitor({ discover, prompt, context, resolve, star
   microphonePreference = () => undefined, now = () => performance.now() }) {
   let offer = null, pending = false, disposed = false, epoch = 0, observedRoom = null;
   const suppressed = new Map();
-  let retry=null;
+  let retry=null, observedAt=0, observedContext=null;
   function dismiss() {
     epoch++;
     offer = null;
@@ -54,6 +54,8 @@ export function createAttendedMonitor({ discover, prompt, context, resolve, star
       if (disposed || generation !== epoch || context() !== current) return;
       const link = call?.state === 'attended_call' && parseMeetingURL(call.room);
       observedRoom = link ? meetingRoomIdentity(link) : null;
+      observedAt = now();
+      observedContext = current;
       if (!link) { if (offer) dismiss(); return; }
       const key = current + '\0' + observedRoom;
       for (const [id,until] of suppressed) if (now() >= until) suppressed.delete(id);
@@ -66,7 +68,8 @@ export function createAttendedMonitor({ discover, prompt, context, resolve, star
         const route = await resolve(call);
         if (!route || disposed || epoch !== version || context() !== current) return;
         retry=null;
-        const preference = microphonePreference();
+        // Manual calendar overrides must wait for the participant's audio choice.
+        const preference = route.requiresConfirmation ? undefined : microphonePreference();
         const card = { call, route, context:current, key, microphone:typeof preference === 'boolean' ? preference : undefined,
           seconds:COUNTDOWN_SECONDS, last:now() };
         offer = card;
@@ -85,7 +88,7 @@ export function createAttendedMonitor({ discover, prompt, context, resolve, star
       else if (elapsed >= 1000) { const spent=Math.floor(elapsed/1000); card.seconds=Math.max(0,card.seconds-spent); card.last+=spent*1000; }
       prompt.update(card.seconds);
       if (card.seconds === 0) await accept(card);
-    } catch { if (offer) dismiss(); }
+    } catch { observedRoom=null; if (offer) dismiss(); }
     finally { pending = false; }
   }
   function blocks(url) {
@@ -94,7 +97,12 @@ export function createAttendedMonitor({ discover, prompt, context, resolve, star
     const room=meetingRoomIdentity(link);
     return observedRoom === room || (suppressed.get(current+'\0'+room) ?? 0)>now();
   }
-  return {poll, blocks, reset:()=>{observedRoom=null;dismiss();},
+  function isAttending(url) {
+    const link = parseMeetingURL(url);
+    return Boolean(link && observedContext && context() === observedContext && observedRoom === meetingRoomIdentity(link)
+      && now() - observedAt <= 3000);
+  }
+  return {poll, blocks, isAttending, reset:()=>{observedRoom=null;dismiss();},
     dispose:()=>{disposed=true;dismiss();prompt.dispose();}};
 }
 

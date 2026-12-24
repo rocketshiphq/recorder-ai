@@ -113,6 +113,19 @@ test('calendar-linked local continuation keeps the original meeting context for 
   await stop;
 });
 
+test('a private technical fallback retains calendar linkage without queuing an attendee copy',async()=>{
+  const meeting={title:'Meeting',platform:'google_meet',end:'2026-11-06T12:30:00Z',privateLocalOnly:true,
+    calendar:{calendar_id:'primary',event_id:'event-1'}};
+  const f=fixture({requestArgs:signal=>({...args(signal),meeting})});
+  const handle=await running(f);
+  const begin=f.calls.find(call=>call[0]==='begin')[1];
+  assert.equal(begin.attendeeCopy,null);
+  assert.equal(begin.meeting.privateLocalOnly,true);
+  assert.deepEqual(begin.meeting.calendar,meeting.calendar);
+  const stop=f.recorder.stop(handle);
+  await f.status({type:'done',duration:4,segments:1}); await stop;
+});
+
 test('the live drawing overlay is bound to the manual window and tears down on pause and stop', async () => {
   const overlays = [];
   const f = fixture({ sources: [{ id: 'window:123:0', name: 'Chrome' }],

@@ -1,8 +1,9 @@
 """Calendar identity and recipient rules for Reel delivery."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from functools import partial
+import gzip
 import hashlib
 import json
 from html import escape
@@ -14,7 +15,8 @@ from threading import local
 from unicodedata import category
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from reel_organization import _safe_url, firebase_project, is_internal_email, notes_base_url, public_account_access, trusted_origins
+from reel_organization import (_safe_url, firebase_project, is_internal_email, notes_base_url, public_account_access,
+                               require_current_team_session, trusted_origins)
 
 if __package__:
     from .slack_recaps import SlackError, SlackRecaps
@@ -525,7 +527,9 @@ def verify_firebase(token):
     project = firebase_project()
     if not project:
         raise DeliveryError('Authentication required')
-    return id_token.verify_firebase_token(token, Request(), audience=project)
+    claims = id_token.verify_firebase_token(token, Request(), audience=project)
+    require_current_team_session(project, claims, token)
+    return claims
 
 
 def configured_slack_recaps():
@@ -548,7 +552,7 @@ def create_app(auth_verifier=verify_firebase, calendar_factory=calendar_service,
         origin = request.headers.get('Origin', '')
         if origin in trusted_origins():
             response.headers['Access-Control-Allow-Origin'] = origin
-            response.headers['Vary'] = 'Origin'
+            response.vary.add('Origin')
             response.headers['Access-Control-Allow-Headers'] = 'Authorization, Content-Type'
             response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
         if request.path.startswith(('/delivery/meetings', '/delivery/calendar')):
@@ -614,7 +618,13 @@ def create_app(auth_verifier=verify_firebase, calendar_factory=calendar_service,
                 return jsonify(error='Invalid pagination'), 400
             entries = list_shared_notes(note_store(), email)
             start, count = int(cursor), int(limit)
-            return jsonify(meetings=entries[start:start + count], next_cursor=str(start + count) if start + count < len(entries) else None)
+            response = jsonify(meetings=entries[start:start + count],
+                               next_cursor=str(start + count) if start + count < len(entries) else None)
+            response.vary.add('Accept-Encoding')
+            if response.content_length >= 4096 and request.accept_encodings['gzip'] > 0:
+                response.set_data(gzip.compress(response.get_data(), compresslevel=3, mtime=0))
+                response.headers['Content-Encoding'] = 'gzip'
+            return response
         except Exception:
             app.logger.error('Meeting index unavailable')
             return jsonify(error='Meeting notes unavailable'), 503
@@ -1291,6 +1301,11 @@ def read_shared_note(store, meeting_id, email):
             'workspace': workspace.view(note, extra, workspace.load_user(store, email), level, email)}
 
 
+# Each GCS session belongs to a single worker thread. Keep the workers around so
+# the next listing can reuse the authorized connections, never the note contents.
+_note_readers = ThreadPoolExecutor(max_workers=16, thread_name_prefix='meeting-index')
+
+
 def list_shared_notes(store, email):
     index = workspace.read_state(store, _index_key(email))
     if index is None:
@@ -1320,10 +1335,28 @@ def list_shared_notes(store, email):
                 'task_state': {text: state.get('done') is True for text, state in extra['tasks'].items()},
                 'added_tasks': [{'id': task['id'], 'text': task['text'], 'done': task.get('done') is True} for task in extra['added']],
                 **({'summary': extra['summary']['text'], 'summary_edited': True} if extra['summary'] else {})}
-    # Each note still gets its own authoritative recipient check. Bound concurrency
-    # so a large index doesn't turn one request into unbounded storage traffic.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        result = [entry for entry in pool.map(read_entry, index['meetings']) if entry]
+    # Keep the shared concurrency limit, while replacing each finished read
+    # immediately. A slow object no longer stalls an entire batch of 16.
+    keys = iter(index['meetings'])
+    exhausted = object()
+    pending = set()
+    result = []
+    try:
+        for _ in range(16):
+            meeting_id = next(keys, exhausted)
+            if meeting_id is exhausted:
+                break
+            pending.add(_note_readers.submit(read_entry, meeting_id))
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                result.append(future.result())
+                meeting_id = next(keys, exhausted)
+                if meeting_id is not exhausted:
+                    pending.add(_note_readers.submit(read_entry, meeting_id))
+    finally:
+        for future in pending:
+            future.cancel()
     return sorted(result, key=lambda item:(item['started_at'], item['id']), reverse=True)
 
 

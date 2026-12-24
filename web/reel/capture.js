@@ -86,8 +86,18 @@ export class CaptureSession {
     return C.outputSize(s.width || 1280, s.height || 720, this.settings.quality);
   }
 
+  assertVideoSourcesLive() {
+    if (this.display && this.display.getVideoTracks()[0]?.readyState !== "live") {
+      throw new Error("Screen sharing stopped. Choose your screen, window or tab again.");
+    }
+    if (this.camera && this.camera.readyState !== "live") {
+      throw new Error("The camera stopped. Check your camera connection and try again.");
+    }
+  }
+
   /** Builds the audio mix and starts the worker's encoders (before the countdown ends). */
   async prepare() {
+    this.assertVideoSourcesLive();
     this.size = this.outputSize();
     const { width, height } = this.size;
     const fps = this.settings.fps;
@@ -111,6 +121,7 @@ export class CaptureSession {
       }
       audioTrack = dest.stream.getAudioTracks()[0];
     }
+    this.assertVideoSourcesLive();
     const transfer = [];
     const readable = (track) => { const r = new MediaStreamTrackProcessor({ track }).readable; transfer.push(r); return r; };
     const msg = {
@@ -129,6 +140,7 @@ export class CaptureSession {
     const ready = new Promise((resolve, reject) => { this.readyWaiter = { resolve, reject }; });
     this.worker.postMessage(msg, transfer);
     this.info = await ready;
+    this.assertVideoSourcesLive();
     if (audioTrack) {
       this.audioReader = new MediaStreamTrackProcessor({ track: audioTrack, maxBufferSize: 128 }).readable.getReader();
       this.audioPump = this.pumpAudio(this.audioReader);

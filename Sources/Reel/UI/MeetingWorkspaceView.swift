@@ -588,13 +588,11 @@ struct MeetingWorkspaceView: View {
                         Toggle("Record sound from my microphone", isOn: $model.meetingMicrophoneEnabled)
                     }.padding(.top, 8)
                 }
-                if !joining.hasStandingConsent(for: meeting) {
-                    Toggle("Participants have agreed to recording", isOn: $manualConsent)
-                }
+                Toggle("Participants have agreed to recording", isOn: $manualConsent)
                 Button("Join & Record", systemImage: "video.badge.waveform") {
-                    joining.join(meeting, confirmed: true, includeMicrophone: model.meetingMicrophoneEnabled)
+                    joining.join(meeting, confirmed: manualConsent, includeMicrophone: model.meetingMicrophoneEnabled)
                 }
-                    .disabled(model.isBusy || joining.busy || !(joining.hasStandingConsent(for: meeting) || manualConsent))
+                    .disabled(model.isBusy || joining.busy || !manualConsent)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(24)
         }
     }
@@ -660,13 +658,15 @@ struct MeetingWorkspaceView: View {
         if meeting.continuationStatus == "begun" { return "Local recorder in use" }
         if meeting.continuationStatus == "released" { return "Local session ended" }
         if let message = meeting.admissionMessage { return message }
+        if meeting.captureStale { return "Recording status is unconfirmed" }
+        if meeting.status == "recording", meeting.audioWarning == "prolonged_silence" { return "No meeting audio detected" }
         return switch meeting.status {
         case "scheduled": meeting.start <= Date() ? "Waiting to ask to join" : "Notetaker will ask to join"
         case "recording": "Notetaker is recording audio"
         case "joined": "Notetaker joined"
         case "awaiting_admission": "Waiting for the host"
         case "awaiting_consent": "Recording approval needed"
-        case "dispatching", "requesting_entry": "Asking to join"
+        case "dispatching", "requesting_entry": "Preparing to join"
         case "completed": "Preparing notes…"
         case "failed": "Notetaker couldn’t take notes"
         default: "Scheduled meeting"
@@ -674,11 +674,18 @@ struct MeetingWorkspaceView: View {
     }
 
     private func cloudJoiningDescription(_ meeting: CloudCalendarMeeting) -> String {
-        switch meeting.status {
+        if meeting.permitsLocalFallback(at: Date()), meeting.isTechnicalFailure {
+            return "With the participants’ permission, record the rest of the call privately on this Mac."
+        }
+        if meeting.captureStale { return "Check whether Notetaker is still in the call and recording." }
+        if meeting.status == "recording", meeting.audioWarning == "prolonged_silence" {
+            return "No audio has been detected for 90 seconds. Check the meeting audio."
+        }
+        return switch meeting.status {
         case "scheduled": "At the scheduled time, Notetaker asks to join as a visible participant. Your Mac can be asleep. The host may need to let it in."
         case "awaiting_consent": "Joining the call won’t start recording. Approve the bot in Calendar, or choose to record without it."
         case "awaiting_admission": "The host needs to let Notetaker in before it can record."
-        case "dispatching", "requesting_entry": "Notetaker is asking the host to join."
+        case "dispatching", "requesting_entry": "Notetaker is preparing to join. Wait for confirmation before relying on it for notes."
         case "joined": "Notetaker is in the call. Recording hasn’t started yet."
         case "recording": "Notes will appear in Recent notes after the call."
         case "completed": "Notes will appear in Recent notes once processing finishes."

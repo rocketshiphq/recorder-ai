@@ -50,42 +50,17 @@ def owner_display_name(email, names):
     return ' '.join(part.capitalize() for part in re.split(r'[._+\-]+', email.split('@', 1)[0]) if part)
 
 
-def speaker_name_hints(attendees, attendee_names, segments):
-    """Add the names people showed on the call to invited emails they unambiguously belong to.
-
-    A display label is linked only when its first name equals the first name in
-    exactly one invited email and no other label claims that email.
-    """
-    names = dict(attendee_names) if isinstance(attendee_names, dict) else {}
-    emails = [email for email in attendees if isinstance(email, str) and '@' in email]
-    first = lambda value: re.split(r'[\s._+\-]+', value.strip().casefold())[0] if value and value.strip() else ''
-    labels = {part.get('speaker_name') for part in segments if isinstance(part.get('speaker_name'), str)}
-    claims = {}
-    for label in labels:
-        if not label.strip() or len(label) > 80 or re.search(r'[\x00-\x1f\x7f-\x9f<>\u2028\u2029]', label):
-            continue
-        owners = [email for email in emails if first(email.split('@', 1)[0]) == first(label)]
-        if len(owners) == 1:
-            claims.setdefault(owners[0], []).append(label.strip())
-    for email, claimed in claims.items():
-        if len(claimed) == 1 and not names.get(email):
-            names[email] = claimed[0]
-    return names
-
-
-def caption_led(transcript):
-    """True when every transcript part is a named caption turn rather than split ASR text."""
-    parts = transcript.get('segments') or []
-    return (transcript.get('speaker_coverage') == 1.0 and bool(parts)
-            and transcript.get('text') == '\n'.join(part.get('text', '') for part in parts)
-            and all(part.get('speaker_match') == 'caption_text_match' for part in parts))
-
-
-def attributed_transcript(segments, captions):
-    from speaker_alignment import align_speakers
+def attributed_transcript(segments, captions, attendees=None, attendee_names=None):
+    from speaker_alignment import align_speakers, reconcile_roster_display_names
+    from speech import attendee_context, SpeechError
     transcript = align_speakers(segments, captions)
     if transcript['segments']:
-        transcript['segments'] = list(transcript['segments'])
+        try:
+            context = attendee_context(attendees or [], attendee_names)
+        except SpeechError:
+            # Malformed legacy hints do not invalidate independent caption evidence.
+            context = []
+        transcript['segments'] = reconcile_roster_display_names(transcript['segments'], context)
         transcript['segments'][0] = {**transcript['segments'][0],
             'speaker_attribution': transcript['speaker_attribution'], 'speaker_coverage': transcript['speaker_coverage']}
     return transcript
@@ -228,8 +203,9 @@ def process_step(store, execution, scheduler, *, clock=time.time):
     if not isinstance(owner, str) or not owner or not isinstance(owner_id, str) or not owner_id or not event_id:
         raise ValueError('Execution owner is unavailable')
     terminal_notes = record.get('processing_status') in PROCESSING_TERMINAL_STATES
-    copy_pending = record.get('attendee_copy_pending') is True
-    is_slack_retry = record.get('processing_status') == 'delivered' and record.get('slack_retry_pending') is True
+    # A recovered segment stays private even if an old receipt has pending deliveries.
+    copy_pending = not recovery and record.get('attendee_copy_pending') is True
+    is_slack_retry = not recovery and record.get('processing_status') == 'delivered' and record.get('slack_retry_pending') is True
     expected_prefix = 'reel-meetings/bot/' + digest(owner_id) + '/' + execution + '/'
     if (record.get('output_bucket') != os.environ.get('BOT_BUCKET') or record.get('output_prefix') != expected_prefix
             or (not recovery and (type(record.get('audio_generation')) is not int or record['audio_generation'] <= 0))):
@@ -267,7 +243,7 @@ def process_step(store, execution, scheduler, *, clock=time.time):
         return record['processing_status']
     if record.get('processing_lease_until', 0) > clock():
         raise RuntimeError('Processing is already in progress')
-    attendee_names = record.get('attendee_names', event.get('attendee_names'))
+    attendee_names = record.get('processing_attendee_names', record.get('attendee_names', event.get('attendee_names')))
     record['processing_lease_until'] = clock() + LEASE_SECONDS
     store.cas(key, record, generation)
     try:
@@ -328,6 +304,19 @@ def process_step(store, execution, scheduler, *, clock=time.time):
         offset, size = audio_layout(audio, audio_generation)
         count = (size + CHUNK_SECONDS * 32000 - 1) // (CHUNK_SECONDS * 32000)
         index = int(record.get('processing_step', 0))
+        if index == 0 and 'processing_attendee_names' not in record:
+            from calendar_runtime import directory_attendee_names
+            additions = directory_attendee_names(record, event, attendee_names)
+            if additions is not None:
+                if additions:
+                    attendee_names = {**(attendee_names or {}), **additions}
+                # Freeze the optional directory lookup before creating any new
+                # transcript chunks. A failed lookup is also a completed attempt.
+                current, gen = store.load(key)
+                if current.get('processing_lease_until') != record['processing_lease_until']:
+                    raise RuntimeError('Processing claim expired')
+                current['processing_attendee_names'] = attendee_names
+                store.cas(key, current, gen)
         if index < count:
             previous, segments = '', []
             if index:
@@ -362,7 +351,7 @@ def process_step(store, execution, scheduler, *, clock=time.time):
             elif index == count:
                 from speaker_alignment import transcript_text
                 transcript = immutable_json(bucket, prefix + 'transcript.json', lambda: attributed_transcript(
-                    segments, caption_context(bucket, record, size / 32000)))
+                    segments, caption_context(bucket, record, size / 32000), record['attendees'], attendee_names))
                 text = transcript_text(transcript['segments'])
                 if recovery:
                     text = 'Partial meeting transcript\n\n' + text
@@ -378,18 +367,12 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 state_name = 'transcript_too_long' if len(transcript['text']) > 200000 else 'processing'
             elif index == count + 1:
                 transcript = immutable_json(bucket, prefix + 'transcript.json', lambda: (_ for _ in ()).throw(ValueError('Transcript unavailable')))
-                text = '\n'.join(segment['text'] for segment in segments)
+                text = transcript['text']
                 speaker_context = ({'speaker_turns': transcript['segments']}
                     if transcript.get('speaker_attribution') in ('platform_captions', 'partial') else {})
-                summary_names = attendee_names
-                if caption_led(transcript):
-                    # The transcript is the meeting's own named captions: summarise that text,
-                    # so every turn the summariser sees carries its speaker.
-                    text = transcript['text']
-                    summary_names = speaker_name_hints(record['attendees'], attendee_names, transcript['segments'])
                 summary = immutable_json(bucket, prefix + 'processing/summary.json', lambda: summarize_text(
-                    text, record['title'][:200], record['attendees'], attendee_names=summary_names,
-                    default_owner=owner_display_name(owner, summary_names), **speaker_context))
+                    text, record['title'][:200], record['attendees'], attendee_names=attendee_names,
+                    default_owner=owner_display_name(owner, attendee_names), **speaker_context))
                 # Old immutable summaries lack this decision; hold them for review.
                 from speech import acknowledgement_only
                 record['has_meeting_content'] = (False if acknowledgement_only(text) else
@@ -409,8 +392,8 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 transcript = immutable_json(bucket, prefix + 'transcript.json', lambda: (_ for _ in ()).throw(ValueError('Transcript unavailable')))
                 summary = immutable_json(bucket, prefix + 'processing/summary.json', lambda: (_ for _ in ()).throw(ValueError('Summary unavailable')))
                 from speech import acknowledgement_only
-                if summary.get('has_meeting_content') is not True or acknowledgement_only('\n'.join(segment['text'] for segment in segments)):
-                    record['has_meeting_content'] = (False if acknowledgement_only('\n'.join(segment['text'] for segment in segments)) else
+                if summary.get('has_meeting_content') is not True or acknowledgement_only(transcript['text']):
+                    record['has_meeting_content'] = (False if acknowledgement_only(transcript['text']) else
                         summary.get('has_meeting_content') if isinstance(summary.get('has_meeting_content'), bool) else None)
                     state_name = 'review_required'
                 else:

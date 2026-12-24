@@ -183,7 +183,8 @@ def _text_join_links(value):
 
 def normalize_event(calendar_id, event, owner_email, now=None):
     """Return a safe occurrence record; meeting URL/passcode stay private in GCS."""
-    if not isinstance(event, dict) or event.get("status") == "cancelled":
+    if (not isinstance(event, dict)
+            or str(event.get("status", "")).lower() in {"cancelled", "canceled"}):
         return None
     provider_event_id = event.get("id")
     if (not isinstance(calendar_id, str) or not calendar_id or len(calendar_id) > 320
@@ -193,7 +194,9 @@ def normalize_event(calendar_id, event, owner_email, now=None):
     if event.get("visibility") == "private":
         return None
     title = str(event.get("summary", "")).strip()
-    if not title or len(title) > 200 or re.search(r"\[(?:PRIVATE|NO[- ]?REC)\]", title, re.I):
+    if (not title or len(title) > 200
+            or re.match(r"^(?:canceled|cancelled)\s*:", title, re.I)
+            or re.search(r"\[(?:PRIVATE|NO[- ]?REC)\]", title, re.I)):
         return None
     start = _parse_time(event.get("start"))
     end = _parse_time(event.get("end"))
@@ -269,6 +272,11 @@ def normalize_event(calendar_id, event, owner_email, now=None):
     if attendee_names:
         normalized["attendee_names"] = attendee_names
     return normalized
+
+
+def automatic_entry_allowed(event):
+    """Declined calendar invitations require a fresh, explicit user action."""
+    return event.get("response") != "declined" or event.get("manual_desktop") is True
 
 
 class GoogleCalendarFactory:
@@ -598,7 +606,7 @@ class CalendarMeetings:
                 current_event = existing.get(identity)
                 # Occurrences queued before early dispatch existed get one earlier
                 # task; the original is ignored once the occurrence is attempted.
-                if current_event and current_event.get("status") == "scheduled" and (
+                if current_event and current_event.get("status") == "scheduled" and automatic_entry_allowed(current_event) and (
                         not current_event.get("task_name")
                         or current_event.get("task_lead") != DISPATCH_LEAD_SECONDS):
                     scheduled.append((identity, current_event["start"], current_event.get("task_generation")))
@@ -721,6 +729,7 @@ class CalendarMeetings:
         return {"id": event_id, "status": self._current_status(owner, event_id)}
 
     def decline(self, claims, event_id):
+        # This account's choice is independent of other invitees' capture approvals.
         owner = owner_identity(claims)
         def decline_one(state):
             event = state.get("events", {}).get(event_id)
@@ -741,6 +750,10 @@ class CalendarMeetings:
         target = state.get("events", {}).get(event_id)
         if not target or target.get("occurrence_start") != occurrence_start or target.get("task_generation") != task_generation:
             return None
+        if not automatic_entry_allowed(target):
+            self._mutate(owner, lambda current_state: self._cancel_event(current_state, event_id, occurrence_start,
+                         task_generation))
+            return self._current_status(owner, event_id)
         current = self._event_current(owner, config, target, now)
         if not current:
             self._mutate(owner, lambda current_state: self._cancel_event(current_state, event_id, occurrence_start,
@@ -883,6 +896,7 @@ class CalendarMeetings:
             for raw in client.list_events(calendar_id, time_min.isoformat(), horizon.isoformat()):
                 normalized = normalize_event(calendar_id, raw, owner, now)
                 if (normalized and normalized["id"] == target.get("id")
+                        and (automatic_entry_allowed(normalized) or target.get("manual_desktop") is True)
                         and (not verify_desktop_occurrence or normalized.get("desktop_occurrence_start")
                              == target.get("desktop_occurrence_start"))
                         and all(normalized.get(key) == target.get(key) for key in

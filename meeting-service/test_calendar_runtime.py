@@ -716,12 +716,16 @@ def test_desktop_claim_uses_original_start_for_separate_recurring_occurrences(de
 
 
 @pytest.mark.parametrize("action", ["reserve", "begin"])
-def test_desktop_claim_rejects_a_cancelled_calendar_before_capture(desktop_claims_setup, action):
+@pytest.mark.parametrize("change", ["cancelled", "declined"])
+def test_desktop_claim_rechecks_calendar_before_capture(desktop_claims_setup, action, change):
     setup = desktop_claims_setup
     first = str(uuid.uuid4())
     if action == "begin":
         assert setup.action("owner", "reserve", first).status_code == 200
-    setup.events[0]["status"] = "cancelled"
+    if change == "declined":
+        setup.events[0]["attendees"][0]["responseStatus"] = "declined"
+    else:
+        setup.events[0]["status"] = "cancelled"
     assert setup.action("owner", action, first).status_code == 409
     assert setup.action("owner", "release", first).status_code == 200
 
@@ -876,7 +880,7 @@ def test_dispatcher_emits_teams_compatible_display_name(monkeypatch, hybrid, eve
     record, _ = store.load("executions/" + uploaded[0]["execution_id"])
     assert record["attendee_names"] == {owner: "Meeting Owner"}
     display_name = uploaded[0]["display_name"]
-    assert display_name == "Reel Notetaker - recording"
+    assert display_name == "Notetaker AI - recording"
     assert re.fullmatch(r"[A-Za-z0-9 '._@-]+", display_name)
     # A retry after the launch claim was saved but before the owner-event write
     # must recover this receipt, without creating an untracked follower.
@@ -1274,6 +1278,63 @@ def test_shared_invitation_three_owners_launch_once_with_absent_attendee(setup, 
         assert bool(saved.get("execution_id")) == (owner == owners[0])
 
 
+@pytest.mark.parametrize("choice", ["decline", "disconnect", "ask"])
+def test_shared_invitation_personal_choice_preserves_another_owners_approval(setup, monkeypatch, choice):
+    owners, events, select, dispatch, launches = shared_calendar(setup, monkeypatch)
+    client, store, _, _, _ = setup
+    first, second, third = owners
+    select(first)
+    assert post(client, "/calendar/settings", {"consent_mode": "ask"}).status_code == 200
+    assert dispatch(first) == "awaiting_consent"
+    if choice == "decline":
+        assert post(client, f"/calendar/meetings/{events[first]}/decline", {}).json["status"] == "cancelled"
+    elif choice == "disconnect":
+        assert post(client, "/calendar/disconnect", {}).status_code == 200
+
+    select(second)
+    assert post(client, "/calendar/settings", {"consent_mode": "ask"}).status_code == 200
+    assert dispatch(second) == "awaiting_consent"
+    assert not launches
+    path = f"/calendar/meetings/{events[second]}/approve"
+    assert post(client, path, {}).status_code == 400
+    assert post(client, path, {"participant_consent_attested": True}).json["status"] == "requesting_entry"
+    assert dispatch(third) == "requesting_entry"
+    assert len(launches) == 1
+    records = [value[0] for key, value in store.data.items() if key.startswith("executions/")]
+    assert len(records) == 1 and records[0]["owner_email"] == second
+    first_state, _ = store.load("calendar/" + hashlib.sha256(first.encode()).hexdigest())
+    first_event = first_state["events"][events[first]]
+    assert first_event["status"] == ("awaiting_consent" if choice == "ask" else "cancelled")
+    assert not first_event.get("execution_id") and not first_event.get("shared_claim")
+
+
+def test_shared_invitation_provider_denial_blocks_another_owners_later_approval(setup, monkeypatch):
+    owners, events, select, dispatch, launches = shared_calendar(setup, monkeypatch, pilot="google_meet")
+    client, store, _, _, _ = setup
+    assert dispatch(owners[0]) == "requesting_entry"
+    key = next(key for key in store.data if key.startswith("executions/"))
+    record, generation = store.load(key)
+    token = "callback-token"
+    record["callback_hash"] = hashlib.sha256(token.encode()).hexdigest()
+    store.cas(key, record, generation)
+    denied = client.post("/internal/bot/status", json={"execution_id": record["execution_id"],
+        "owner_id": record["owner_id"], "status": "failed", "sequence": 1, "detail": "denied"},
+        headers={"Authorization": "Bearer " + token})
+    assert denied.json["status"] == "failed"
+
+    select(owners[1])
+    assert post(client, "/calendar/settings", {"consent_mode": "ask"}).status_code == 200
+    assert dispatch(owners[1]) == "awaiting_consent"
+    assert post(client, f"/calendar/meetings/{events[owners[1]]}/approve",
+                {"participant_consent_attested": True}).status_code == 200
+    assert dispatch(owners[2]) == "requesting_entry"
+    assert len(launches) == 1
+    select(owners[1])
+    follower = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"}).json["events"][0]
+    assert follower["status"] == "failed"
+    assert "execution_id" not in follower and "failure_category" not in follower
+
+
 @pytest.mark.parametrize("difference", ["uid", "organizer", "roster", "missing_uid"])
 def test_shared_capture_keeps_distinct_or_unidentified_invitations_separate(setup, monkeypatch, difference):
     owners, _, _, dispatch, launches = shared_calendar(setup, monkeypatch, difference=difference)
@@ -1303,6 +1364,7 @@ def test_shared_capture_follower_sees_status_without_leader_private_receipts(set
 
 @pytest.mark.parametrize(("detail", "category"), [
     ("media_start_failed", "startup"),
+    ("join_not_available", "startup"),
     ("admission_timeout", "lobby_timeout"),
     ("denied", "lobby_denied"),
     ("google_auth_profile_unavailable", "auth"),
@@ -1315,6 +1377,10 @@ def test_shared_capture_follower_sees_status_without_leader_private_receipts(set
     ("provider_automation_blocked", "auth"),
     ("provider_notes_consent_required", "auth"),
     ("media_stalled", "capture_interrupted"),
+    ("meeting_connection_lost", "capture_interrupted"),
+    ("meeting_access_lost", "capture_interrupted"),
+    ("execution_stopped", "capture_interrupted"),
+    ("entry_authorization_failed", "startup"),
     ("https://private.example/meeting", None),
     ({"unexpected": "callback value"}, None),
 ])
@@ -1358,18 +1424,25 @@ def test_cloud_failure_category_is_allowlisted_and_visible_only_to_the_owner(set
     desktop = client.get("/calendar/desktop", headers={"Authorization": "Bearer firebase"}).json
     item = next(item for item in desktop["cloud_events"] if item["id"] == leader["id"])
     assert item.get("failure_category") == category
+    technical = detail in ("media_start_failed", "media_stalled", "meeting_connection_lost", "join_not_available") or (
+        isinstance(detail, str) and detail.startswith("google_auth_"))
+    can_continue = technical or category in {"lobby_denied", "lobby_timeout"}
     if category:
         assert item["failed_at"] == failed["failed_at"]
+        assert leader["local_fallback_allowed"] is item["local_fallback_allowed"] is can_continue
     continuation = "/calendar/desktop/" + leader["id"] + "/continue"
     attempt = {"action": "begin", "claim_id": str(uuid.uuid4()), "participant_consent_attested": True}
-    assert post(client, continuation, attempt).status_code == (200 if category in {"lobby_denied", "lobby_timeout"} else 409)
-    if category in {"lobby_denied", "lobby_timeout"}:
+    assert post(client, continuation, {**attempt, "participant_consent_attested": False}).status_code == 400
+    assert post(client, continuation, attempt).status_code == (200 if can_continue else 409)
+    if can_continue:
         assert post(client, continuation, {**attempt, "action":"release", "stop_reason":"user_stopped"}).status_code == 200
     select(owners[1])
     follower = client.get("/calendar/settings", headers={"Authorization": "Bearer firebase"}).json["events"][0]
     assert follower["status"] == "failed"
     assert follower["detail"] == "Meeting capture could not be completed for this invitation."
-    assert "failure_category" not in follower
+    assert "failure_category" not in follower and "local_fallback_allowed" not in follower
+    shared = client.get("/calendar/desktop", headers={"Authorization": "Bearer firebase"}).json["cloud_events"][0]
+    assert shared["status"] == "failed" and "failure_category" not in shared and "local_fallback_allowed" not in shared
     assert len(launches) == 1
 
 
@@ -1983,6 +2056,52 @@ def test_google_pilot_revoked_owner_cannot_reserve_browser_attempt(setup, monkey
     assert store.load(key) == before and calls == []
 
 
+@pytest.mark.parametrize("case", ["saved", "outage", "missing", "other_path", "revoked", "before_recording",
+                                 "not_team", "public"])
+def test_technical_interruption_recovers_only_saved_team_media_once(setup, monkeypatch, case):
+    import calendar_runtime as runtime
+    owners, _, select, dispatch, _ = shared_calendar(setup, monkeypatch)
+    client, store, _, _, _ = setup
+    for owner in owners[:2]:
+        dispatch(owner)
+    key = next(key for key in store.data if key.startswith("executions/"))
+    record, generation = store.load(key)
+    execution = record["execution_id"]
+    prefix = "reel-meetings/bot/" + runtime.digest(record["owner_id"]) + "/" + execution + "/"
+    record.update(gce_team=case != "not_team", callback_hash=runtime.digest("token"),
+                  status="joined" if case == "before_recording" else "recording",
+                  output_bucket="private-test-bucket", output_prefix=prefix)
+    store.cas(key, record, generation)
+    if case == "public":
+        monkeypatch.setattr(runtime, "public_account_access", lambda: True)
+    queued = []
+    def schedule(self, uid):
+        queued.append(uid)
+        if case == "outage":
+            raise TimeoutError
+    monkeypatch.setattr(runtime.CloudTasks, "schedule_processing", schedule, raising=False)
+    monkeypatch.setattr(runtime, "bind_captions_generation", lambda record: 111)
+    uri = "gs://private-test-bucket/" + ("other/" if case == "other_path" else prefix)
+    body = {"execution_id": execution, "owner_id": record["owner_id"], "sequence": 5, "status": "failed",
+            "detail": "meeting_access_lost" if case == "revoked" else "meeting_connection_lost",
+            "artifacts": {} if case == "missing" else {
+                name: {"gcs_uri": uri + name} for name in ("system-audio.wav", "captions.json")}}
+    for _ in range(2):
+        assert client.post("/internal/bot/status", json=body, headers={"Authorization": "Bearer token"}).status_code == 200
+    saved, _ = store.load(key)
+    assert saved["status"] == "failed" and not saved.get("attendee_copy_pending")
+    if case not in {"saved", "outage"}:
+        assert not saved.get("recover_partial") and not queued
+        return
+    assert queued == [execution] and saved["recover_partial"] and saved["captions_generation"] == 111
+    assert saved["processing_enqueue_needed"] is (case == "outage")
+    for owner in owners[:2]:
+        select(owner)
+        item = client.get("/calendar/meetings", headers={"Authorization": "Bearer firebase"}).json["meetings"][0]
+        assert item.get("recovery_status") == ("processing" if owner == owners[0] else None)
+        assert item["status"] == "failed"
+
+
 def test_partial_recovery_is_owner_only_and_repeated_requests_share_the_queue(setup, monkeypatch):
     import calendar_runtime as runtime
     owners, events, select, dispatch, launches = shared_calendar(setup, monkeypatch)
@@ -2133,6 +2252,38 @@ def test_manual_desktop_is_explicit_and_blocks_queued_bot(local_first_calendar, 
     claim = str(uuid.uuid4())
     assert t.entry("owner", "reserve", claim, local_first=False).json == {"status": "reserved"}
     assert t.entry("owner", "begin", claim, local_first=False).json == {"status": "begun"}
+
+def test_heartbeat_expiry_is_visible_to_attendees_and_replays_cannot_clear_it(setup, monkeypatch):
+    import calendar_runtime as runtime
+    owners, _, select, dispatch, _ = shared_calendar(setup, monkeypatch)
+    client, store, _, _, _ = setup
+    for owner in owners[:2]:
+        dispatch(owner)
+    key = next(key for key in store.data if key.startswith("executions/"))
+    record, generation = store.load(key)
+    record.update(callback_hash=runtime.digest("token"))
+    store.cas(key, record, generation)
+    body = {"execution_id": record["execution_id"], "owner_id": record["owner_id"],
+            "status": "recording", "sequence": 1, "heartbeat_enabled": True}
+    def notify():
+        assert client.post("/internal/bot/status", json=body, headers={"Authorization": "Bearer token"}).status_code == 200
+    notify()
+    record, generation = store.load(key)
+    record["heartbeat_at"] -= 91
+    store.cas(key, record, generation)
+    notify()
+    for sequence in (1, 2):
+        for owner in owners[:2]:
+            select(owner)
+            for path, field in (("meetings", "meetings"), ("desktop", "cloud_events")):
+                item = client.get("/calendar/" + path, headers={"Authorization": "Bearer firebase"}).json[field][0]
+                assert item["status"] == "recording" and "heartbeat_at" not in item
+                assert item.get("capture_stale", False) is (sequence == 1)
+                assert item.get("audio_warning") == ("prolonged_silence" if sequence == 2 else None)
+        if sequence == 1:
+            body.update(sequence=2, audio_warning="prolonged_silence")
+            notify()
+
 
 def test_silence_warning_is_visible_and_clears_on_audio(setup):
     client, store, claims, _, _ = setup

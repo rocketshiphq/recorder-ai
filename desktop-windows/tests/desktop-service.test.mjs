@@ -77,7 +77,7 @@ test('local fallback protocol opens only the explicit window capture route', () 
   assert.equal(desktopLocalCaptureRequest(['Reel.exe','reel-notetaker://record-open-call','reel-notetaker://record-open-call']),false);
 });
 
-function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeeting, reminderScheduler, exportTrimmedCopy, manualCapture, processor, localSummarize, fetch:fetcher,native,recorder,now } = {}) {
+function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeeting, reminderScheduler, attended, exportTrimmedCopy, manualCapture, processor, localSummarize, fetch:fetcher,native,recorder,now } = {}) {
   let profile = { userID: 'owner-a', email: 'a@northwind.example', calendarConnected: true };
   let coordinatorOptions, coordinator, status = { phase: 'idle' }, statusNotify;
   const settings = new Map(), recordings = [], calls = [], writes = [], snapshots = [], listeners = new Set(), receipts=[];
@@ -93,7 +93,7 @@ function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeet
   store.rename=async args=>{if(args.ownerUserID!==profile?.userID||!args.isCurrent())throw Error('account changed');const item=recordings.find(recording=>recording.id===args.id);if(!item)throw Error('unavailable');item.title=args.title.trim();};
   store.deleteRecording=async args=>{if(args.ownerUserID!==profile?.userID||!args.isCurrent())throw Error('account changed');if(args.localOnlyConfirmed!==true)throw Error('confirm local only');const index=recordings.findIndex(recording=>recording.id===args.id);if(index<0)throw Error('unavailable');recordings.splice(index,1);};
   const service = createDesktopService({org, auth, store, discoverOutlook, fetch:fetcher ?? (async () => Response.json({events:[]})),
-    reminderScheduler, manualCapture, processor, localSummarize,
+    reminderScheduler, attended, manualCapture, processor, localSummarize,
     discover: discover ?? (async ({auth}) => ({ ownerUserID: auth.getProfile().userID, calendars: [{id:'cal',title:'Work'}], meetings: [
       { id:'one', title:'QA', start:'2026-11-06T15:00:00Z',end:'2026-11-06T16:00:00Z',platform:'google_meet',joinURL:'https://meet.google.com/aaa-bbbb-ccc',attendeeEmails:['private@example.com'] } ] })),
     createCoordinator(options) { coordinatorOptions = options; coordinator = realCoordinator ? createMeetingCoordinator({ ...options,
@@ -101,6 +101,7 @@ function fixture({ realCoordinator = false, discover, discoverOutlook, shareMeet
       recorder: recorder ?? { start: async () => { throw Error('Unexpected test capture'); }, stop: async () => {} },
       now: now ?? (() => new Date('2026-11-06T10:00:00Z')) }) : {
       getState: () => status, onStateChange: fn => { statusNotify = fn; return () => {}; },
+      isAttendedActive:()=>false, isBusy:()=>false,
       refresh: async () => { calls.push('refresh'); }, tick: async () => { calls.push('tick'); },
       cancel: async () => { calls.push('cancel'); }, dispose: async () => { calls.push('dispose'); } }; return coordinator; },
     openExternal: async url => calls.push(url), openProduct: async name => calls.push(name),
@@ -272,6 +273,98 @@ test('denial recovery claims only the current calendar event and records the use
   await duplicate.service.dispose();
 });
 
+test('signed calendar status does not require local permissions or probe calls when detection is disabled',async()=>{
+  const start=new Date(Date.now()-120_000).toISOString(),end=new Date(Date.now()+600_000).toISOString();
+  const eventID='d'.repeat(64),joinURL='https://meet.google.com/abc-defg-hij';
+  const meeting={id:'local-event',title:'Private review',start,end,joinURL,platform:'google_meet',
+    calendar:{calendar_id:'primary',event_id:'google-event'}};
+  const event={id:eventID,calendar_id:'primary',start,end,join_url:joinURL,status:'failed',failure_category:'auth',
+    failed_at:new Date().toISOString(),room_key:createHash('sha256').update(`${eventID}\0meet.google.com/abc-defg-hij`).digest('hex')};
+  for(const consent of [false,true]) {
+    let probes=0,locked=false;
+    const updates=[];
+    const f=fixture({discover:async()=>({ownerUserID:'owner-a',calendars:[],meetings:[meeting]}),
+      fetch:async()=>Response.json({events:[],cloud_providers:['google_meet'],cloud_events:[event]}),
+      reminderScheduler:{update:value=>updates.push(value),dispose(){}},
+      attended:{discover:async()=>{probes++;},suspended:()=>locked,createRouting:()=>({}),
+        prompt:{close(){},dispose(){}}}});
+    f.settings.set('owner-a',{...initial('owner-a'),systemAudioConsent:consent,participantConsent:consent,attendedCountdown:!consent});
+    await f.service.pollAttended();
+    await f.service.pulse();
+    const notices=updates.at(-1).recordingIssues;
+    assert.equal(notices.length,1);
+    assert.equal(notices[0].eventID,eventID);
+    assert.doesNotMatch(notices[0].message,/sign in|Private review|meet\.google/);
+    assert.match(f.service.state().meetings[0].recordingIssue.message,/sign in/);
+    assert.deepEqual(f.service.state().resumeCandidates,[]);
+    assert.equal(probes,0);
+    locked=true;await f.service.pulse();
+    assert.deepEqual(updates.at(-1).recordingIssues,[]);
+    f.changeOwner(null);
+    assert.equal(updates.at(-1).owner,null);
+    assert.deepEqual(f.service.state().meetings,[]);
+    await f.service.dispose();
+  }
+});
+
+test('live warnings never authorize another capture and technical recovery rechecks permission before claiming a private segment',async()=>{
+  const now=Date.now(), start=new Date(now-61_000).toISOString(), end=new Date(now+20*60_000).toISOString();
+  const eventID='e'.repeat(64), joinURL='https://meet.google.com/abc-defg-hij', posts=[], starts=[];
+  const meeting={id:'occurrence',calendarID:'primary',title:'Design review',start,end,platform:'google_meet',joinURL,
+    attendeeEmails:['guest@example.com'],calendar:{calendar_id:'primary',event_id:'google-event',occurrence_start:start}};
+  const event={id:eventID,calendar_id:'primary',join_url:joinURL,start,end,occurrence_end:end,status:'awaiting_admission',
+    room_key:createHash('sha256').update(`${eventID}\0meet.google.com/abc-defg-hij`).digest('hex')};
+  let consentMode='ask';
+  const fetch=async(url,options)=>{
+    if(options.method==='POST') {
+      const payload=JSON.parse(options.body); posts.push(payload);
+      return Response.json({status:payload.action==='begin'?'begun':'released'});
+    }
+    return Response.json({events:[],cloud_providers:['meet'],cloud_events:[event],consent_mode:consentMode,local_first_approved:false});
+  };
+  const manualCapture={state:()=>({phase:'idle'}),isActive:()=>false,start:async args=>starts.push(args),dispose:async()=>{}};
+  const f=fixture({manualCapture,fetch,discover:async()=>({ownerUserID:'owner-a',calendars:[],meetings:[meeting]})});
+  f.settings.set('owner-a',{...initial('owner-a'),participantConsent:true,systemAudioConsent:true});
+  const request={expectedOwnerUserID:'owner-a',sourceID:'opaque',consentConfirmed:true,participantsConfirmed:true,continuationEventID:eventID};
+  event.status='scheduled';
+  await f.service.pulse();
+  assert.deepEqual(f.service.state().meetings,[],'No delayed alert when standing consent was not given.');
+  consentMode='approved';
+  for(const [fields,description] of [[{},/admit/],[{status:'awaiting_admission'},/admit/],[{status:'recording',audio_warning:'prolonged_silence'},/sound/],
+    [{capture_stale:true,local_fallback_allowed:true},/out of date/],
+    [{status:'failed',failed_at:new Date(now).toISOString(),local_fallback_allowed:true},/couldn’t record the full meeting/],
+    [{status:'failed',failure_category:'auth',failed_at:new Date(now).toISOString(),local_fallback_allowed:false},/sign in/]]) {
+    Object.assign(event,fields);
+    await f.service.pulse();
+    const snapshot=f.service.state();
+    assert.match(snapshot.meetings[0].recordingIssue.message,description);
+    assert.deepEqual(snapshot.resumeCandidates,[]);
+    assert.doesNotMatch(JSON.stringify(snapshot),/guest@example|meet\.google/);
+    await assert.rejects(f.service.action('startWindowRecording',request),/no longer available/);
+  }
+  for (const category of ['auth','startup','capture_interrupted']) {
+    Object.assign(event,{failure_category:category,local_fallback_allowed:true});
+    await f.service.pulse();
+    assert.equal(f.service.state().resumeCandidates[0].privateLocalOnly,true);
+  }
+  await assert.rejects(f.service.action('startWindowRecording',{...request,participantsConfirmed:false}),/permission/);
+  await assert.rejects(f.service.action('startWindowRecording',{...request,consentConfirmed:false}),/permission/);
+  for(const change of [{local_fallback_allowed:false},{continuation_status:'begun'},{occurrence_end:start}]) {
+    const previous={...event}; Object.assign(event,change);
+    await assert.rejects(f.service.action('startWindowRecording',request),/no longer available/);
+    delete event.continuation_status; Object.assign(event,previous);
+  }
+  assert.deepEqual(posts,[]); assert.deepEqual(starts,[]);
+  await f.service.action('startWindowRecording',request);
+  assert.equal(posts.length,1);assert.equal(posts[0].participant_consent_attested,true);
+  assert.equal(starts[0].meeting.privateLocalOnly,true);
+  assert.deepEqual(starts[0].meeting.attendeeEmails,[]);
+  assert.equal(starts[0].meeting.calendar.event_id,'google-event');
+  await assert.rejects(f.service.action('startWindowRecording',request),/already active/);
+  assert.equal(starts.length,1);
+  await f.service.dispose();
+});
+
 test('ordinary Windows calendar capture reports completion and exposes its owned local note for same-meeting resume',async()=>{
   const now=Date.now(),start=new Date(now-60_000).toISOString(),end=new Date(now+20*60_000).toISOString();
   const serviceEventID='c'.repeat(64),googleEventID='google-native-id',joinURL='https://meet.google.com/abc-defg-hij',
@@ -326,6 +419,7 @@ test('ordinary Windows calendar capture reports completion and exposes its owned
     resumeEventID:serviceEventID,participantsConfirmed:true});
   assert.equal(starts.length,1);
   assert.equal(starts[0].resumeRecordingID,recording.id);
+  assert.equal(starts[0].recordingID,undefined,'A resumed take must not also request a new recording.');
   assert.equal(starts[0].resumeOccurrenceKey,occurrenceKey);
   assert.deepEqual(posts.map(item=>item.body.state??item.body.action),['recording','completed','begin']);
   await f.service.finishContinuation({ownerUserID:'owner-a',continuation:starts[0].continuation,recording:capture,stopReason:'user_stopped'});
@@ -336,7 +430,7 @@ test('ordinary Windows calendar capture reports completion and exposes its owned
   await f.service.dispose();
 });
 
-test('manual capture cannot overlap auto-join or an explicit meeting join',async()=>{
+test('legacy scheduled auto-join settings never open a meeting as the user',async()=>{
   let active=false,starts=0;
   const manualCapture={state:()=>({phase:active?'capturing':'idle'}),isActive:()=>active,
     list:async()=>{},start:async()=>{starts++;active=true;},stop:async()=>{active=false;},dispose:async()=>{active=false;},clearCatalog(){}};
@@ -348,9 +442,10 @@ test('manual capture cannot overlap auto-join or an explicit meeting join',async
   await assert.rejects(f.service.action('joinMeetingLink',{expectedOwnerUserID:'owner-a',url:'https://meet.google.com/aaa-bbbb-ccc',participantsConfirmed:true}),/stop the manual window recording/i);
   assert.equal(starts,1);
   assert.equal(f.coordinatorOptions().getSettings().autoJoin,false);
-  assert.equal(f.service.state().settings.autoJoin,true);
+  assert.equal(f.service.state().settings.autoJoin,false);
+  assert.equal(f.settings.get('owner-a').autoJoin,false);
   await f.service.action('stopWindowRecording',{expectedOwnerUserID:'owner-a'});
-  assert.equal(f.coordinatorOptions().getSettings().autoJoin,true);
+  assert.equal(f.coordinatorOptions().getSettings().autoJoin,false);
 });
 
 test('shutdown awaits a manual capture save even after its active handle is cleared',async()=>{
@@ -558,7 +653,7 @@ test('a delayed older enable cannot persist after a newer disable that matches t
   const newer = f.service.action('saveSettings', { ...next, autoJoin:false });
   await settle(); assert.equal(f.writes.length, 0);
   cancellation.resolve(); await Promise.all([older, newer]);
-  assert.deepEqual(f.writes.map(value => value.autoJoin), [true, false]);
+  assert.deepEqual(f.writes.map(value => value.autoJoin), [false, false]);
   assert.equal(f.settings.get('owner-a').autoJoin, false);
   assert.equal(f.service.state().settings.autoJoin, false);
   await f.service.dispose();
@@ -606,6 +701,7 @@ test('shutdown skips stale queued enables but persists revocations to their orig
     cancellation.resolve();
     await assert.rejects(saving, /account changed/i); await closing;
     assert.equal(f.writes.length, revoking ? 1 : 0);
+    assert.ok(f.writes.every(value => value.autoJoin === false), 'scheduled desktop entry stays disabled');
     if (revoking) {
       assert.equal(f.settings.get('owner-a').participantConsent, false);
       assert.equal(f.settings.get('owner-a').autoJoin, false);
@@ -674,9 +770,9 @@ test('coordinator refresh rechecks cloud ownership of cached Google discovery be
   await service.pulse();
   assert.equal(discoveries,1);
   assert.deepEqual(joins,[],'a cloud-owned Teams occurrence must never reach native join');
-  assert.equal(requests.length,2,'cached Google discovery still requires a new policy before coordinator tick');
+  assert.equal(requests.length,1,'scheduled desktop entry does not run a native join policy');
   for(const {url,options} of requests) {
-    assert.equal(url,'https://meetings.northwind.example/calendar/desktop');
+    assert.equal(url,'https://meetings.northwind.example/calendar/desktop?bot_first=1');
     assert.equal(options.headers.Authorization,'Bearer firebase-routing-token');
     assert.equal(options.redirect,'error');
   }

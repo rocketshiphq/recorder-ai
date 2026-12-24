@@ -187,9 +187,10 @@ final class RecorderController {
         var resumeRecordingID: String? = nil
         var continuationClaim: MeetingContinuationClaim? = nil
         var attendedInvitation: CalendarMeeting? = nil
+        var privateCloudFallback = false
 
         func usesOnDeviceTranscription(preference: Bool) -> Bool {
-            attendedAuthorization != nil || preference
+            privateCloudFallback || attendedAuthorization != nil || preference
         }
     }
 
@@ -208,8 +209,8 @@ final class RecorderController {
     func startOpenMeeting(_ target: ActiveMeeting?, calendar: CalendarMeeting?, title: String, attendees: String,
                           automaticAttendedStart: Bool = false, attendedAuthorization: (() -> Bool)? = nil,
                           resumeRecordingID: String? = nil, continuationClaim: MeetingContinuationClaim? = nil,
-                          attendedInvitation: CalendarMeeting? = nil) -> Bool {
-        if resumeRecordingID != nil || continuationClaim != nil {
+                          attendedInvitation: CalendarMeeting? = nil, privateCloudFallback: Bool = false) -> Bool {
+        if resumeRecordingID != nil || continuationClaim != nil || privateCloudFallback {
             guard target != nil, calendar != nil, continuationClaim != nil else { return false }
         }
         if let calendar {
@@ -228,6 +229,10 @@ final class RecorderController {
                     Toast.show("Couldn’t claim this meeting. No recording was started.", isError: true)
                     return false
                 }
+                guard let target, await ActiveMeetingDetector.revalidate(target, requireActiveAtEnd: true) else {
+                    Toast.show("Join the original call before taking notes.", isError: true)
+                    return false
+                }
                 return true
             }
         }
@@ -237,12 +242,14 @@ final class RecorderController {
             }
         }
         return start(focusWindowOnStart: attendedAuthorization == nil, authorizeStart: authorizeStart,
-                     captureSetupFinished: setupFinished, attendeeCopy: attendeeCopy(for: attendedInvitation ?? calendar),
+                     captureSetupFinished: setupFinished,
+                     attendeeCopy: privateCloudFallback ? nil : attendeeCopy(for: attendedInvitation ?? calendar),
                      openMeeting: OpenMeetingCapture(target: target, calendar: calendar,
             title: title, attendees: attendees, settings: settings, accountGeneration: model.accountGeneration,
             accountID: model.account?.userID, automaticAttendedStart: automaticAttendedStart,
             attendedAuthorization: attendedAuthorization, resumeRecordingID: resumeRecordingID,
-            continuationClaim: continuationClaim, attendedInvitation: attendedInvitation))
+            continuationClaim: continuationClaim, attendedInvitation: attendedInvitation,
+            privateCloudFallback: privateCloudFallback))
     }
 
     func attendeeCopy(for invitation: CalendarMeeting?) -> MeetingAttendeeCopy? {
@@ -294,7 +301,7 @@ final class RecorderController {
         defer { captureSetupFinished?(captureStarted) }
         let s = openMeeting?.settings ?? model.effectiveSettings()
         let captureOwnerUserID = await CloudAuth.shared.current?.userID
-        let autoUpload = s.autoUpload && captureOwnerUserID != nil
+        let autoUpload = s.autoUpload && captureOwnerUserID != nil && openMeeting?.privateCloudFallback != true
         let changedCall = "Couldn’t verify the selected call. Return to its browser tab and click Record again."
         let authorizationChanged = "Meeting setup cancelled because authorization changed."
         func authorized() -> Bool {
@@ -340,7 +347,8 @@ final class RecorderController {
                 guard let invitation = openMeeting?.calendar,
                       let candidate = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
                                                                    owner: captureOwnerUserID, now: Date()),
-                      candidate.id == resumeID else {
+                      candidate.id == resumeID,
+                      openMeeting?.privateCloudFallback != true || candidate.usesOnDeviceMeetingTranscription else {
                     return bail("No single saved note can be continued for this meeting.")
                 }
                 continuation = candidate

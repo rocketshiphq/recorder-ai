@@ -3,9 +3,26 @@
 Run with Playwright and its Chromium installed; all requests are locally fulfilled.
 """
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from playwright.async_api import async_playwright
 import providers
+
+
+async def active_call_case(browser):
+    room = 'https://meet.google.com/abc-defg-hij'
+    page = await browser.new_page()
+    await page.route('**/*', lambda route: route.fulfill(content_type='text/html', body='<body></body>'))
+    await page.goto(room + '?authuser=0')
+    leave = '<button aria-label="Leave call">Leave</button>'
+    people = '<button aria-label="Show everyone">People</button>'
+    for html, expected in [(leave, False), (people, False), (leave + '<div hidden>' + people + '</div>', False),
+                           (leave + people, True)]:
+        await page.set_content(html)
+        assert await providers.active_meet_controls(page, room) is expected
+        assert not (await providers.observe(page, 'meet', for_entry=True))['in_call']
+    assert not await providers.active_meet_controls(page, 'https://meet.google.com/xyz-aaaa-bbb')
+    await page.close()
+    print('PASS Meet: same-room toolbar confirms ongoing capture only')
 
 
 async def captcha_cases(browser):
@@ -63,6 +80,75 @@ async def admission_gate_cases(browser):
         print(f'PASS provider gate after click: {code}', flush=True)
 
 
+async def admission_race_case(browser):
+    page = await browser.new_page()
+    navigations = []
+    html = """<body data-attempts="0">
+        <button onclick="document.body.dataset.attempts = Number(document.body.dataset.attempts) + 1;
+            document.querySelector('main').textContent = 'Your request to join was denied';
+            setTimeout(() => {
+                document.querySelector('main').textContent = 'In the call';
+                document.querySelector('main').setAttribute('data-participant-id', 'admitted-participant');
+                this.hidden = true;
+            }, 2200)">Ask to join</button><main>Ready to join?</main></body>"""
+
+    async def route_request(route):
+        if route.request.is_navigation_request():
+            navigations.append(route.request.url)
+            await route.fulfill(status=200, content_type='text/html', body=html)
+        else:
+            await route.abort()
+
+    await page.route('**/*', route_request)
+    callback = AsyncMock()
+    authorize_entry = AsyncMock()
+    url = 'https://meet.google.com/abc-defg-hij'
+    await providers.prepare_and_join(page, {
+        'provider': 'meet', 'meeting_url': url,
+        'display_name': 'Synthetic test', 'admission_timeout_seconds': 8,
+    }, callback, lambda: False, authenticated_google=True, authorize_entry=authorize_entry)
+    assert navigations == [url]
+    assert await page.locator('body').get_attribute('data-attempts') == '1'
+    assert await page.locator('[data-participant-id="admitted-participant"]').is_visible()
+    assert authorize_entry.await_count == 3
+    assert [call.args[0] for call in callback.await_args_list] == ['requesting_entry', 'joined']
+    await page.close()
+    print('PASS admission race: one request, passive admission, fresh authorization', flush=True)
+
+
+async def prejoin_frame_case(browser):
+    page = await browser.new_page()
+    html = """<body data-clicks="0"><iframe srcdoc="<body>Preparing</body>"></iframe>
+        <button onclick="document.body.dataset.clicks++;
+            document.body.setAttribute('data-participant-id','synthetic'); this.remove()">Join now</button></body>"""
+    await page.route('**/*', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+    original = providers.observe
+    removed = False
+
+    async def replace_prejoin_frame(page, provider, *args, **options):
+        nonlocal removed
+        if not removed:
+            await page.wait_for_load_state('load')
+            frame = page.frames[1]
+            await page.evaluate('document.querySelector("iframe").remove()')
+            removed = True
+            await frame.locator('button').all()
+        return await original(page, provider, *args, **options)
+
+    authorize = AsyncMock()
+    callback = AsyncMock()
+    with patch.object(providers, 'observe', replace_prejoin_frame):
+        await providers.prepare_and_join(page, {
+            'provider': 'meet', 'meeting_url': 'https://meet.google.com/abc-defg-hij',
+            'display_name': 'Synthetic test', 'admission_timeout_seconds': 10,
+        }, callback, lambda: False, authenticated_google=True, authorize_entry=authorize)
+    assert removed and await page.locator('body').get_attribute('data-clicks') == '1'
+    assert authorize.await_count == 3
+    assert [call.args[0] for call in callback.await_args_list] == ['requesting_entry', 'joined']
+    await page.close()
+    print('PASS detached prejoin frame: one authorized join', flush=True)
+
+
 async def icon_cases(browser):
     for label in ('Join now', 'Ask to join'):
         page = await browser.new_page()
@@ -107,7 +193,10 @@ async def main():
                     await page.close()
                     print(f'PASS {closing}: {label}', flush=True)
             await captcha_cases(browser)
+            await active_call_case(browser)
             await admission_gate_cases(browser)
+            await admission_race_case(browser)
+            await prejoin_frame_case(browser)
             await icon_cases(browser)
         finally:
             await browser.close()

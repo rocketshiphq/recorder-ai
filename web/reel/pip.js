@@ -20,11 +20,13 @@ const CSS = `
   .bar .time { font-family: var(--reel-font-mono); font-variant-numeric: tabular-nums; padding: 0 4px; text-shadow: 0 1px 2px var(--reel-media-black); }
   .count { position: absolute; inset: 0; display: none; place-items: center; font-family: var(--reel-font-mono); font-size: 30vmin; font-weight: 700; text-shadow: 0 2px 12px var(--reel-media-black); }
   body.countdown .count { display: grid; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--reel-media-accent); display: inline-block; }
-  body.paused .dot { background: var(--reel-warning-indicator); }
+  .live-badge { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); padding: 4px 10px; border-radius: 999px; background: var(--reel-media-surface); color: var(--reel-media-text); font-weight: 700; white-space: nowrap; }
+  body.recording .live-badge { background: var(--reel-recording); color: var(--reel-on-recording); }
+  body.countdown .live-badge { display: none; }
+  body.compact .live-badge { position: static; transform: none; padding: 4px; }
   body.compact .wrap > .nocam { display: none; }
   body.compact .wrap > .nocam:only-child { display: grid; width: 100%; height: 100%; border-radius: 0; color: var(--reel-media-text); }
-  body.compact .bar { position: static; opacity: 1; background: none; flex-wrap: nowrap; padding: 4px; }
+  body.compact .bar { position: static; opacity: 1; background: none; flex-wrap: nowrap; gap: 4px; padding: 4px; }
   body.compact.countdown .bar { visibility: hidden; }
 `;
 
@@ -34,7 +36,7 @@ const CSS = `
  */
 export async function openBubble({ stream, size = 220, compactControls = false, handlers }) {
   if (!pipSupported()) return null;
-  const win = await window.documentPictureInPicture.requestWindow({ width: compactControls ? 300 : size, height: compactControls ? 54 : size, disallowReturnToOpener: true });
+  const win = await window.documentPictureInPicture.requestWindow({ width: compactControls ? 350 : size, height: compactControls ? 54 : size, disallowReturnToOpener: true });
   const doc = win.document;
   const theme = doc.createElement("link");
   theme.rel = "stylesheet";
@@ -54,13 +56,16 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
   wrap.appendChild(media);
   const count = doc.createElement("div"); count.className = "count"; wrap.appendChild(count);
   const bar = doc.createElement("div"); bar.className = "bar";
-  const dot = doc.createElement("span"); dot.className = "dot";
+  const badge = doc.createElement("span"); badge.className = "live-badge"; badge.setAttribute("role", "status"); badge.textContent = "Starting…";
   const time = doc.createElement("span"); time.className = "time"; time.textContent = "0:00";
   const pause = doc.createElement("button"); pause.textContent = "Pause"; pause.title = "Pause / resume";
   const draw = doc.createElement("button"); draw.textContent = "Draw"; draw.title = "Open drawing preview"; draw.hidden = true;
   const stop = doc.createElement("button"); stop.textContent = "Stop"; stop.className = "stop"; stop.title = "Stop recording";
   const cancel = doc.createElement("button"); cancel.textContent = "✕"; cancel.title = "Cancel (discard)";
-  bar.append(dot, time, pause, draw, stop, cancel);
+  if (compactControls) bar.appendChild(badge);
+  else wrap.appendChild(badge);
+  pause.disabled = stop.disabled = true;
+  bar.append(time, pause, draw, stop, cancel);
   wrap.appendChild(bar);
   doc.body.appendChild(wrap);
   pause.addEventListener("click", () => handlers.onPause && handlers.onPause());
@@ -93,7 +98,10 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
     setStream(s) { if (media.tagName === "VIDEO") { media.srcObject = s; media.play().catch(() => {}); } },
     countdown(n) { doc.body.classList.toggle("countdown", n > 0); count.textContent = n > 0 ? String(n) : ""; },
     setState({ phase, elapsed, canDraw }) {
-      doc.body.classList.toggle("paused", phase === "paused");
+      for (const state of ["paused", "recording", "preparing"]) doc.body.classList.toggle(state, phase === state);
+      const status = { countdown: "Starting…", preparing: "Starting…", recording: "Recording", paused: "Paused", finishing: "Saving…" }[phase] || "Ready";
+      if (badge.textContent !== status) badge.textContent = status;
+      pause.disabled = stop.disabled = phase !== "recording" && phase !== "paused";
       pause.textContent = phase === "paused" ? "Resume" : "Pause";
       if (canDraw !== undefined) draw.hidden = !canDraw;
       const s = Math.floor(elapsed || 0);

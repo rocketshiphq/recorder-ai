@@ -168,6 +168,6 @@ test('the same Firebase UID cannot reuse another organization’s session, conse
   assert.deepEqual(alpha.lockedPaths, { userData: expected, sessionData: expected });
   assert.equal(alpha.state.profile.userID, ownerUserID);
   assert.equal(alpha.state.recordings[0].processing.phase, 'completed');
-  assert.deepEqual(alpha.state.settings, settings);
+  assert.deepEqual(alpha.state.settings, { ...settings, autoJoin: false });
   assert.deepEqual(alpha.calls, [orgA.speechServiceURL + '/transcription', orgA.speechServiceURL + '/summary', orgA.deliveryServiceURL + '/delivery/complete']);
 });

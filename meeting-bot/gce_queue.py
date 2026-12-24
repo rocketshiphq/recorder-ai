@@ -12,11 +12,13 @@ from pathlib import Path
 
 from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import storage
+from policy import AUTH_HANDOFF
 
 MARKER_NAME = re.compile(r'ready/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.json')
 OWNER_HASH = re.compile(r'[0-9a-f]{64}')
 
 STOPPING = False
+handed_off = {}
 
 
 def stop(_signal, _frame):
@@ -73,7 +75,12 @@ def consume(marker, metadata, output):
     if STOPPING:
         return False
     expired = datetime.now(timezone.utc) >= deadline
+    if not expired and execution in handed_off:
+        return False
     result = run_worker(f'gs://{output.name}/{prefix}payload.json', expired=expired)
+    if result == AUTH_HANDOFF:
+        handed_off[execution] = deadline
+        return False
     # A previous worker may have died after its immutable claim. Its room
     # cannot be requested again. Unclaimed expiry reports stay queued until
     # the service acknowledges them, including after a worker restart.
@@ -105,6 +112,9 @@ def poll_queue(client, queue, output, owner_hashes):
         except Exception:
             print('Meet queue marker could not be read; retaining it for retry', flush=True)
     now = datetime.now(timezone.utc)
+    for execution, deadline in list(handed_off.items()):
+        if deadline <= now:
+            del handed_off[execution]
     # Prioritize the nearest live deadline. Refresh the queue after any job
     # so work arriving during a meeting takes part in the next selection.
     pending.sort(key=lambda item: (item[0][0] <= now, item[0][0], item[0][2]))

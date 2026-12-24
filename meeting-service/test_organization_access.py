@@ -29,6 +29,7 @@ def organization_service(monkeypatch, tmp_path):
     monkeypatch.setenv("GOOGLE_CALENDAR_CREDENTIALS", str(credentials))
     claims = {"sub": "new-member-uid", "email": "new-member@cedar.example", "email_verified": True,
               "iss": "https://securetoken.google.com/demo-cedar", "aud": "demo-cedar"}
+    monkeypatch.setattr("app.require_current_team_session", lambda *_: None)
     monkeypatch.setattr(id_token, "verify_firebase_token", lambda *args, **kwargs: dict(claims))
 
     class Calendar:

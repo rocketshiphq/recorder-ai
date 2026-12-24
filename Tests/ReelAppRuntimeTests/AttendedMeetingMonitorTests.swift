@@ -253,6 +253,29 @@ final class AttendedMeetingMonitorTests: XCTestCase {
     }
 
     @MainActor
+    func testTechnicalFallbackKeepsNotesOnDeviceWithCalendarIdentity() throws {
+        let fixture = MonitorFixture()
+        let call = try fixture.call()
+        let start = Date()
+        let invitation = CalendarMeeting(externalID: "cloud-event", calendarID: "reel-cloud", title: "Client call",
+            start: start, end: start.addingTimeInterval(600), joinURL: call.roomURL, platform: call.platform)
+        var defaults = ReelSettings()
+        defaults.autoUpload = true
+        let capture = RecorderController.OpenMeetingCapture(target: call, calendar: invitation, title: invitation.title,
+            attendees: "", settings: MeetingCapturePolicy.settings(from: defaults), accountGeneration: 0,
+            accountID: "fixture-owner", automaticAttendedStart: false, attendedAuthorization: nil,
+            privateCloudFallback: true)
+        var occurrence = capture.calendar?.id
+        var calendar = capture.calendar?.deliveryCalendar
+        let meeting = try MeetingCapturePolicy.takeMeeting(attendeeText: "", ownerUserID: capture.accountID,
+            occurrenceID: &occurrence, calendar: &calendar, onDeviceTranscription: capture.usesOnDeviceTranscription(preference: false))
+        XCTAssertEqual(meeting.deliveryStatus, .onDeviceOnly)
+        XCTAssertEqual(meeting.calendarOccurrenceID, invitation.id)
+        XCTAssertNil(meeting.attendeeCopy)
+        XCTAssertFalse(meeting.permitsReviewedDelivery)
+    }
+
+    @MainActor
     func testUnlinkedDetectedStartActionsKeepNotesOnDevice() throws {
         let fixture = MonitorFixture()
         let call = try fixture.call()

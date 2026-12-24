@@ -4,14 +4,14 @@
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 // Display state from the service receipt. Admission and confirmed capture are separate events.
 const statuses = {
-  scheduled: "Scheduled", awaiting_consent: "Awaiting your consent", dispatching: "Asking to join",
-  requesting_entry: "Asking to join", awaiting_admission: "Waiting for host", joined: "Joined · waiting for audio",
+  scheduled: "Scheduled", awaiting_consent: "Awaiting your consent", dispatching: "Preparing to join",
+  requesting_entry: "Preparing to join", awaiting_admission: "Waiting for host", joined: "Joined · waiting for audio",
   recording: "Recording audio", completed: "Completed", failed: "Capture unavailable",
   declined: "Not recording", cancelled: "Cancelled",
 };
 const failures = {
   lobby_denied: "Notetaker AI was denied entry", lobby_timeout: "No response from host",
-  auth: "Notetaker needs to reconnect", capture_interrupted: "Recording interrupted",
+  auth: "Cloud bot couldn’t sign in or verify access", capture_interrupted: "Recording interrupted",
   startup: "Recording could not start",
 };
 const reasons = {
@@ -21,13 +21,27 @@ const reasons = {
   permission_revoked: "Recording permission changed", capture_failed: "Capture failed",
 };
 
+export function cloudStartDelayed(event, now = Date.now()) {
+  if (event.capture_provider !== "cloud" || event.manual_desktop || event.continuation_status
+      || !(now - Date.parse(event.start) > 60000 && now < Date.parse(event.end))) return false;
+  return ["dispatching", "requesting_entry", "joined", "awaiting_admission"].includes(event.status)
+    || event.status === "scheduled" && event.consent_mode === "approved";
+}
+
+export function captureAlert(event, now = Date.now()) {
+  return cloudStartDelayed(event, now) || event.capture_stale === true || event.audio_warning === "prolonged_silence"
+    || event.status === "failed" || ["source_lost", "permission_revoked", "capture_failed"].includes(event.stop_reason);
+}
+
 export function meetingStatus(event, now = Date.now()) {
+  if (event.capture_stale === true) return "Recording status unconfirmed";
   if (event.audio_warning === "prolonged_silence") return "No sound detected";
   if (["source_lost", "permission_revoked", "capture_failed"].includes(event.stop_reason)) return "Recording interrupted";
   if (event.manual_desktop && event.status === "awaiting_consent") return "Bot off · start recording manually";
   if (event.continuation_status === "begun") return "Local recorder in use";
   if (event.continuation_status === "released") return "Local session ended";
   if (event.status === "failed") return failures[event.failure_category] || statuses.failed;
+  if (cloudStartDelayed(event, now) && event.status !== "awaiting_admission") return "Recording start delayed";
   if (event.status === "completed" && event.capture_provider === "desktop" && Date.parse(event.end) > now) return "Notes stopped";
   return statuses[event.status] || "Status unavailable";
 }
@@ -52,9 +66,23 @@ export function recordingCopyStatus(copy) {
   return "";
 }
 
-export function stopExplanation(event) {
+export function stopExplanation(event, now = Date.now()) {
+  if (event.capture_stale === true) return "No recorder update for 90 seconds. Check whether recording is still active.";
   if (event.audio_warning === "prolonged_silence") return "No audio for 90 seconds. Check that the bot is still in your meeting.";
+  if (cloudStartDelayed(event, now)) return event.status === "awaiting_admission"
+    ? "Recording hasn’t started within a minute of the meeting start. The bot is waiting for the host to admit it."
+    : "Recording hasn’t started within a minute of the meeting start. Check whether the bot is in the call.";
   if (["lobby_denied", "lobby_timeout"].includes(event.failure_category)) return "The bot isn’t recording. You can start a separate recording with permission.";
+  if (event.status === "failed" && event.failure_category === "auth" && !event.continuation_status) {
+    return event.local_fallback_allowed === false ? "Ask your workspace admin to check access with the meeting provider."
+      : "Ask your workspace admin to check the bot account. With everyone’s permission, you can record separately.";
+  }
+  if (event.status === "failed" && event.failure_category === "capture_interrupted") {
+    const detail = "Recording was interrupted. Only part of the meeting may have been saved.";
+    return event.local_fallback_allowed === true ? detail + " With everyone’s permission, you can record separately." : detail;
+  }
+  if (event.status === "failed" && event.failure_category === "startup" && event.local_fallback_allowed === true)
+    return "The bot couldn’t start recording. With everyone’s permission, you can record separately.";
   const reason = event.continuation_stop_reason || event.stop_reason;
   return ["completed", "failed"].includes(event.status) && Object.hasOwn(reasons, reason) ? reasons[reason] : "";
 }
@@ -62,6 +90,15 @@ export function stopExplanation(event) {
 export function recoveryAction(event, { mac, windows }, now = Date.now()) {
   if (event.continuation_status === "begun") return null;
   if (!(Date.parse(event.start) <= now && now < Date.parse(event.end))) return null;
+  if (event.status === "failed" && event.local_fallback_allowed === true && event.capture_provider === "cloud"
+      && ["auth", "startup", "capture_interrupted"].includes(event.failure_category) && /^[0-9a-f]{64}$/.test(event.id)) {
+    return (mac || windows) ? { label: mac ? "Record privately on this Mac" : "Record privately on this PC",
+      url: "reel-notetaker://record-open-call?id=" + event.id } : null;
+  }
+  if (event.status === "failed" && event.failure_category === "auth" && event.local_fallback_allowed === undefined && !event.continuation_status
+      && event.capture_provider === "cloud" && /^[0-9a-f]{64}$/.test(event.id)) {
+    return { label: "Record without bot", url: org.meetingCaptureURL?.() || WEB_BASE + "/record?mode=meeting" };
+  }
   const canResume = mac || (windows && ["google_meet", "teams"].includes(event.meeting_platform));
   if (canResume && event.capture_provider === "desktop" && event.status === "completed" && /^[0-9a-f]{64}$/.test(event.id)) {
     return { label: windows ? "Resume notes on this PC" : "Resume notes", url: "reel-notetaker://resume-meeting?id=" + event.id };
@@ -80,13 +117,17 @@ const API = organization?.meetingServiceURL;
 const WEB_BASE = organization?.webBase || location.origin;
 const manualCapture = () => esc(org.meetingCaptureURL?.() || WEB_BASE + "/record?mode=meeting");
 const RECOVERY_STATUSES = {
-  processing: "Transcribing the partial recording…",
-  recovered: "Partial transcript ready. You can download the recovered files below.",
+  processing: "Transcribing the partial recording privately. Only you can access the recovered files.",
+  recovered: "Private partial transcript and available notes are ready for download. They haven’t been shared.",
   no_speech: "No speech was found in the partial recording.",
   review_required: "Review the partial transcript before using it.",
   transcript_too_long: "The partial transcript is too long to summarize. Download it below if available.",
   audio_unavailable: "Audio from the partial recording could not be transcribed.",
 };
+export function recoveryExplanation(event) {
+  return event.status === "failed" && Object.hasOwn(RECOVERY_STATUSES, event.recovery_status)
+    ? RECOVERY_STATUSES[event.recovery_status] : "";
+}
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[c]));
@@ -133,8 +174,10 @@ function readFragmentRequest(compact) {
 
 export function relayMeetingSchedule(uid, mode, events) {
   if (publicSignup || !["approved", "ask"].includes(mode)) return;
-  const schedule = events.map(({id, title, start, end, status, room_key, failure_category, failed_at, continuation_status}) =>
-    ({id, title, start, end, status, room_key, failure_category, failed_at, continuation_status}));
+  const schedule = events.map(({id, title, start, end, status, room_key, failure_category, failed_at, continuation_status,
+    capture_provider, local_fallback_allowed, capture_stale, audio_warning}) =>
+    ({id, title, start, end, status, room_key, failure_category, failed_at, continuation_status,
+      capture_provider, local_fallback_allowed, capture_stale, audio_warning}));
   window.postMessage({type: "REEL_MEETING_SCHEDULE", uid, consent_mode: mode, events: schedule}, location.origin);
 }
 
@@ -227,7 +270,8 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
 
   function render() {
     if (state.disposed) return;
-    const targetId = compact ? /^#calendar-meeting=([a-f0-9]{64})$/.exec(location.hash)?.[1] : null;
+    const recoveryTarget = compact ? /^#calendar-recovery=([a-f0-9]{64})$/.exec(location.hash)?.[1] : null;
+    const targetId = recoveryTarget || (compact ? /^#calendar-meeting=([a-f0-9]{64})$/.exec(location.hash)?.[1] : null);
     if (focusedMeeting !== targetId) focusedMeeting = null;
     const activeControl = document.activeElement;
     const activeAction = targetId && activeControl.dataset.id === targetId ? activeControl.dataset.action : null;
@@ -328,37 +372,47 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     // Compact: this screen holds settings; meetings themselves live on the Meetings page.
     // Keep only the last two weeks of real recordings, newest first, behind a fold.
     const now = Date.now();
+    rows = rows.map(event => ({ ...event, consent_mode: event.consent_mode ?? state.config?.consent_mode }));
     if (compact) rows = rows.filter((event) => event.status !== "cancelled" && Date.parse(event.start) > now - 14 * 864e5
       && Date.parse(event.start) <= now).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
     if (!rows.length) {
       const emptyText = state.dueLoading ? "Loading your meetings…" : !hasCapabilities || (publicSignup && !connected) ? "" : "No calendar meetings to show. Sync to refresh.";
       q("[data-events]").innerHTML = emptyText ? `<p class="mc-empty">${emptyText}</p>` : "";
     }
-    else q("[data-events]").innerHTML = `${compact ? `<details class="mc-recent"><summary>Recordings from the last two weeks (${rows.length}): downloads, Notion and recovery</summary>` : "<h3>Meetings</h3>"}<ul class="mc-list">${rows.map((event) => {
-      const failed = event.status === "failed";
-      const recoveryStatus = failed && Object.hasOwn(RECOVERY_STATUSES, event.recovery_status)
-        ? RECOVERY_STATUSES[event.recovery_status] : "";
-      const recovery = failed && event.recovery_available === true && event.recovery_status !== "processing"
-        ? `<button type="button" data-action="recover" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Transcribe partial recording</button>` : "";
-      const downloads = [event.audio_available ? 'audio' : null, event.video_available ? 'video' : null, event.transcript_available ? 'transcript' : null,
-        (failed && event.recovery_summary_available === true || publicSignup && event.summary_available === true) ? 'summary' : null].filter(Boolean)
-        .map(kind => `<button type="button" data-action="download-${kind}" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Download ${failed ? "partial " : ""}${kind === "summary" ? "notes" : kind}</button>`).join('');
-      const notion = failed || publicSignup ? "" : event.notion_url && /^https:\/\/(?:www\.)?notion\.so\//i.test(event.notion_url)
-        ? `<a href="${esc(event.notion_url)}" target="_blank" rel="noopener">Open Notion notes</a>`
-        : event.transcript_available ? `<button type="button" data-action="retry-notion" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Send notes to Notion</button>` : '';
-      const cloudEvent = event.capture_provider === "cloud";
-      const eventDesktop = desktop && !cloudEvent;
-      const actionable = !event.manual_desktop && (!publicSignup || calendarAuthorized) && dueById.has(event.id) && event.status === "awaiting_consent" && (cloudEvent ? (botAvailable || hybridCloud) : (!desktop && botAvailable));
-      const desktopJoin = eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && isMac && /^[a-f0-9]{64}$/i.test(String(event.id || ""))
-        ? `<a class="mc-primary" href="reel-notetaker://join-meeting?id=${encodeURIComponent(event.id)}">Open Notetaker AI for Mac</a>`
-        : eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && !isMac ? `<a href="${manualCapture()}">Record in browser</a>` : "";
-      const action = recoveryAction(event, {mac: isMac, windows: isWindows});
-      const localAction = action ? `<a class="mc-primary" href="${esc(action.url)}">${esc(action.label)}</a>` : "";
-      const copyStatus = recordingCopyStatus(event.attendee_copy);
-      const detailText = stopExplanation(event) || (event.notion_status === "calendar_selection_required" ? event.detail : "");
-      const detail = detailText ? `<span class="mc-status">${esc(detailText)}</span>` : "";
-      return `<li class="mc-event"><div class="mc-event-copy"><strong>${esc(event.title || "Untitled meeting")}</strong><time>${esc(dateText(event.start))}</time><span class="mc-status mc-status-${esc(event.status || "unknown")}">${esc(meetingStatus(event))}</span>${detail}${copyStatus ? `<span class="mc-status">${esc(copyStatus)}</span>` : ""}${recoveryStatus ? `<span class="mc-status">${esc(recoveryStatus)}</span>` : ""}<div class="mc-actions">${downloads}${recovery}${notion}${localAction}${desktopJoin}</div></div>${actionable ? `<div class="mc-event-actions"><label class="mc-check"><input type="checkbox" data-attest="${esc(event.id)}"> I confirm participants agreed to recording</label><button type="button" data-action="approve" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Approve and join</button><button type="button" data-action="decline" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Decline</button></div>` : ""}</li>`;
-    }).join("")}</ul>${compact ? "</details>" : ""}${state.cursor ? `<button type="button" data-action="earlier-recordings" ${state.busy ? "disabled" : ""}>Earlier recordings</button>` : ""}`;
+    else {
+      const renderEvent = (event) => {
+        const failed = event.status === "failed";
+        const recoveryStatus = recoveryExplanation(event);
+        const recovery = failed && event.recovery_available === true && event.recovery_status !== "processing"
+          ? `<button type="button" data-action="recover" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Transcribe partial recording</button>` : "";
+        const downloads = [event.audio_available ? 'audio' : null, event.video_available ? 'video' : null, event.transcript_available ? 'transcript' : null,
+          (failed && event.recovery_summary_available === true || publicSignup && event.summary_available === true) ? 'summary' : null].filter(Boolean)
+          .map(kind => `<button type="button" data-action="download-${kind}" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Download ${failed ? "partial " : ""}${kind === "summary" ? "notes" : kind}</button>`).join('');
+        const notion = failed || publicSignup ? "" : event.notion_url && /^https:\/\/(?:www\.)?notion\.so\//i.test(event.notion_url)
+          ? `<a href="${esc(event.notion_url)}" target="_blank" rel="noopener">Open Notion notes</a>`
+          : event.transcript_available ? `<button type="button" data-action="retry-notion" data-id="${esc(event.id)}" ${state.busy ? 'disabled' : ''}>Send notes to Notion</button>` : '';
+        const cloudEvent = event.capture_provider === "cloud";
+        const eventDesktop = desktop && !cloudEvent;
+        const actionable = !event.manual_desktop && (!publicSignup || calendarAuthorized) && dueById.has(event.id) && event.status === "awaiting_consent" && (cloudEvent ? (botAvailable || hybridCloud) : (!desktop && botAvailable));
+        const desktopJoin = eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && isMac && /^[a-f0-9]{64}$/i.test(String(event.id || ""))
+          ? `<a class="mc-primary" href="reel-notetaker://join-meeting?id=${encodeURIComponent(event.id)}">Open Notetaker AI for Mac</a>`
+          : eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && !isMac ? `<a href="${manualCapture()}">Record in browser</a>` : "";
+        const action = recoveryAction(event, {mac: isMac, windows: isWindows});
+        const localAction = action ? `<a class="mc-primary" href="${esc(action.url)}">${esc(action.label)}</a>` : "";
+        const copyStatus = recordingCopyStatus(event.attendee_copy);
+        const detailText = stopExplanation(event, now) || (event.notion_status === "calendar_selection_required" ? event.detail : "");
+        const alert = captureAlert(event, now);
+        const detail = detailText ? `<span class="mc-status${alert ? " mc-status-failed" : ""}"${alert ? ' role="alert"' : ""}>${esc(detailText)}</span>` : "";
+        return `<li class="mc-event" data-event-id="${esc(event.id)}" tabindex="-1"><div class="mc-event-copy"><strong>${esc(event.title || "Untitled meeting")}</strong><time>${esc(dateText(event.start))}</time><span class="mc-status mc-status-${esc(alert ? "failed" : event.status || "unknown")}">${esc(meetingStatus(event, now))}</span>${detail}${copyStatus ? `<span class="mc-status">${esc(copyStatus)}</span>` : ""}${recoveryStatus ? `<span class="mc-status">${esc(recoveryStatus)}</span>` : ""}<div class="mc-actions">${downloads}${recovery}${notion}${localAction}${desktopJoin}</div></div>${actionable ? `<div class="mc-event-actions"><label class="mc-check"><input type="checkbox" data-attest="${esc(event.id)}"> I confirm participants agreed to recording</label><button type="button" data-action="approve" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Approve and join</button><button type="button" data-action="decline" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Decline</button></div>` : ""}</li>`;
+      };
+      const alerts = compact ? rows.filter(event => captureAlert(event, now) && (Date.parse(event.end) > now || event.status === "recording")) : [];
+      const recent = rows.filter(event => !alerts.includes(event));
+      const list = events => `<ul class="mc-list">${events.map(renderEvent).join("")}</ul>`;
+      const activeAlerts = alerts.length ? `<h3>Meetings needing attention</h3>${list(alerts)}` : "";
+      const foldedRecent = recent.length ? `<details class="mc-recent"><summary>Recordings from the last two weeks (${recent.length}): downloads, Notion and recovery</summary>${list(recent)}</details>` : "";
+      const recentMeetings = compact ? foldedRecent : `<h3>Meetings</h3>${list(recent)}`;
+      q("[data-events]").innerHTML = `${activeAlerts}${recentMeetings}${state.cursor ? `<button type="button" data-action="earlier-recordings" ${state.busy ? "disabled" : ""}>Earlier recordings</button>` : ""}`;
+    }
 
     const browserHost = q("[data-browser]");
     if (state.browserRequest) {
@@ -367,7 +421,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
       const cloudRequestName = cloudRequest === "google_meet" ? "Google Meet" : "Teams";
       browserHost.innerHTML = desktop && !cloudRequest ? `<div class="mc-browser-card"><strong>Meeting requested by the browser</strong><p>${esc(state.browserRequest.title || "A supported meeting")}</p><p>${isMac ? "Continue in Notetaker AI for Mac." : "Open the browser recorder and choose the meeting tab when prompted."}</p><a href="${isMac ? `reel-notetaker://meeting-link?url=${encodeURIComponent(state.browserRequest.url)}` : `${manualCapture()}`}">${isMac ? "Open Notetaker AI for Mac" : "Record in browser"}</a> <button type="button" data-action="browser-dismiss">Dismiss</button></div>` : `<div class="mc-browser-card"><strong>Meeting requested by the browser extension</strong><p>${esc(state.browserRequest.title || "A supported meeting")}</p><p>${cloudRequest ? "This request must match an eligible meeting in your connected Google Calendar. Reel will not open this link." : "Reel will ask the meeting provider to admit its note taker. This page will not open the meeting link."}</p><label class="mc-check"><input type="checkbox" data-field="browser-attest"> I confirm the participants have agreed to recording this meeting.</label><div class="mc-actions"><button type="button" data-action="browser-join" ${!state.uid || state.busy || !(botAvailable || cloudRequest) ? "disabled" : ""}>${cloudRequest ? `Consent and request ${cloudRequestName} entry` : "Consent and request entry"}</button><button type="button" data-action="browser-dismiss" ${state.busy ? "disabled" : ""}>Dismiss</button></div></div>`;
     } else { browserHost.hidden = true; browserHost.innerHTML = ""; }
-    if (compact && wasOpen) { const fold = q("details.mc-recent"); if (fold) fold.open = true; }
+    if (compact && (wasOpen || recoveryTarget)) { const fold = q("details.mc-recent"); if (fold) fold.open = true; }
     for (const input of savedInputs) {
       const element = q(input.selector);
       if (!element) continue;
@@ -377,7 +431,13 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     if (targetId && state.capabilities) {
       const target = rows.find(event => event.id === targetId);
       const checkbox = q(`[data-attest="${targetId}"]`);
-      if (checkbox && target && canRequestLiveNotetaker(target, now) && state.config?.enabled && state.config?.consent_mode === "ask") {
+      if (recoveryTarget && target?.status === "failed") {
+        const row = q(`[data-event-id="${targetId}"]`);
+        if (focusedMeeting !== targetId && row) {
+          row.focus();
+          focusedMeeting = targetId;
+        } else if (activeAction) q(`[data-id="${targetId}"][data-action="${CSS.escape(activeAction)}"]`)?.focus({ preventScroll: true });
+      } else if (checkbox && target && canRequestLiveNotetaker(target, now) && state.config?.enabled && state.config?.consent_mode === "ask") {
         if (focusedMeeting !== targetId) {
           checkbox.closest("details").open = true;
           checkbox.focus();
@@ -385,7 +445,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         } else if (keepAttestationFocus) checkbox.focus({ preventScroll: true });
         else if (activeAction) q(`[data-id="${targetId}"][data-action="${CSS.escape(activeAction)}"]`)?.focus({ preventScroll: true });
       } else if (!focusedMeeting && !state.error && !state.dueLoading) {
-        q("[data-message]").textContent = "This meeting is no longer available to add Notetaker.";
+        q("[data-message]").textContent = recoveryTarget ? "This private recording is unavailable." : "This meeting is no longer available to add Notetaker.";
       }
     }
   }

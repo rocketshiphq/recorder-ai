@@ -3,12 +3,13 @@
 No sign-in, CAPTCHA solving, stealth plugins, or anti-bot evasion.
 A lobby leave button alone is deliberately NOT Meet admission evidence.
 """
+import asyncio
 import json
 import os
 import re
 import time
 from urllib.parse import urlsplit
-from policy import PROVIDER_ACTION_CODES, admission_decision, departure_decision
+from policy import PROVIDER_ACTION_CODES, admission_decision, departure_decision, meeting_url
 try:
     from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 except ImportError:  # Pure unit tests do not install Chromium/Playwright.
@@ -17,7 +18,9 @@ except ImportError:  # Pure unit tests do not install Chromium/Playwright.
 
     PlaywrightTimeoutError = TimeoutError
 
-DENIED = re.compile(r"denied your request|request to join was denied|weren[’']t allowed to join|not allowed to join|you were denied|you can[’']t join this video call|access denied|entry denied|unable to join|meeting not found|invalid meeting|meeting link is invalid|meeting link expired", re.I)
+REQUEST_DENIED = re.compile(r"denied your request|request to join was denied|weren[’']t allowed to join|not allowed to join|you were denied|you can[’']t join this video call", re.I)
+HARD_ENTRY_DENIED = re.compile(r"access denied|entry denied|unable to join|meeting not found|invalid meeting|meeting link is invalid|meeting link expired", re.I)
+DENIED = re.compile(REQUEST_DENIED.pattern + '|' + HARD_ENTRY_DENIED.pattern, re.I)
 BLOCK_PATTERNS = {
     'provider_automation_blocked': re.compile(
         r"automated bots aren[’']t allowed|must use zoom rtms|detected you may be a bot", re.I),
@@ -32,7 +35,15 @@ WAITING = {
     'teams': re.compile(r"someone will let you in|you[’']re in the lobby|waiting for someone to let you|waiting to be admitted|wait for someone to admit", re.I),
     'zoom': re.compile(r"please wait.*host|waiting for the host to start|waiting room|we[’']ve let them know", re.I),
 }
-ENDED = re.compile(r"you[’']ve been removed|you have been removed|removed from (?:the |this )?meeting|meeting (?:has )?ended|call ended|you left the meeting|ended by (?:the )?host", re.I)
+REMOVED = re.compile(r"you(?:[’']ve been| have been| were) removed|removed from (?:the |this )?(?:meeting|call)", re.I)
+ENDED = re.compile(REMOVED.pattern + r"|meeting (?:has )?ended|call (?:has )?ended|"
+                   r"you(?:[’']ve| have)? left (?:the |this )?(?:meeting|call)|"
+                   r"ended by (?:the )?host|host ended (?:the |this )?(?:meeting|call)", re.I)
+END_NOTICE = re.compile(r"^(?:(?:the |this )?(?:meeting|call) (?:has )?ended(?: by (?:the )?host)?|"
+                        r"(?:the |this )?(?:meeting|call) was ended by (?:the )?host|"
+                        r"(?:the )?host ended (?:the |this )?(?:meeting|call)|"
+                        r"you(?:[’']ve| have)? left (?:the |this )?(?:meeting|call))[.!]?$", re.I)
+REMOVAL_NOTICE = re.compile(r"^you(?:[’']ve been| have been| were) removed(?: from (?:the |this )?(?:meeting|call))?[.!]?$", re.I)
 
 CONTROL_TEXT = """(body, captionRoots) => {
     if (body.closest(captionRoots)) return '';
@@ -56,6 +67,17 @@ CONTROL_TEXT = """(body, captionRoots) => {
     }
     return rendered.join(' ');
 }"""
+
+
+def transient_document_error(error, *, allow_timeout=False):
+    return (allow_timeout and isinstance(error, PlaywrightTimeoutError)) or any(message in str(error).lower() for message in (
+        'execution context was destroyed',
+        'cannot find context with specified id',
+        'frame was detached',
+        'frame has been detached',
+        'frame got detached',
+        'execution context is not available in detached frame',
+    ))
 
 
 async def visible(page, selectors):
@@ -116,7 +138,7 @@ def caption_roots():
     return ','.join(config['root'] for config in SELECTORS.values())
 
 
-async def body_text(page, *, ignore_captions=False):
+async def body_text(page, *, ignore_captions=False, retry_transient=False):
     texts = []
     for frame in page.frames:
         try:
@@ -125,6 +147,9 @@ async def body_text(page, *, ignore_captions=False):
                 texts.append(await body.evaluate(CONTROL_TEXT, caption_roots(), timeout=1500))
             else:
                 texts.append(await body.inner_text(timeout=1500))
+        except (PlaywrightError, PlaywrightTimeoutError) as error:
+            if retry_transient and not texts and transient_document_error(error, allow_timeout=True):
+                raise
         except Exception:
             pass
     return '\n'.join(texts)
@@ -140,8 +165,30 @@ async def notes_consent_gate(page):
     return False
 
 
-async def observe(page, provider):
-    text = await body_text(page, ignore_captions=True)
+async def terminal_notice(page, body, pattern):
+    # Whole-screen status text or a visible, dedicated heading/notice is
+    # stronger evidence than a fragment in chat or a stale notification.
+    if pattern.fullmatch(' '.join(body.split())):
+        return True
+    for frame in page.frames:
+        candidates = frame.locator('h1, h2, h3, [role="heading"], [role="alert"], [role="alertdialog"]')
+        try:
+            for element in await candidates.all():
+                if not await element.is_visible():
+                    continue
+                text = await element.evaluate(CONTROL_TEXT, caption_roots(), timeout=1500)
+                if pattern.fullmatch(' '.join(text.split())):
+                    return True
+        except (PlaywrightError, PlaywrightTimeoutError):
+            # A document that disappeared is no evidence of an orderly end.
+            continue
+    return False
+
+
+async def observe(page, provider, for_entry=False):
+    if for_entry and provider == 'meet' and urlsplit(page.url).hostname == 'accounts.google.com':
+        return dict(blocked=True, block_reason='provider_sign_in_required')
+    text = ' '.join((await body_text(page, ignore_captions=True, retry_transient=for_entry and provider == 'meet')).split())
     host = urlsplit(page.url).hostname or ''
     if host in {'accounts.google.com', 'login.microsoftonline.com', 'login.live.com'}:
         block_reason = 'provider_sign_in_required'
@@ -155,19 +202,47 @@ async def observe(page, provider):
     # A visible checkbox or challenge still requires human verification.
     if provider != 'meet':
         captcha_selectors.append('iframe[title*="reCAPTCHA"]')
-    if not block_reason and await visible(page, captcha_selectors):
-        block_reason = 'provider_verification_required'
-    blocked = block_reason is not None
-    gate = await notes_consent_gate(page)
-    if gate and not block_reason:
-        block_reason = 'provider_notes_consent_required'
     selectors = {
         'meet': ['[data-participant-id]', '[data-self-name]', 'button[aria-label*="Present now"]', 'button[aria-label*="Share screen"]'],
         'teams': ['button#hangup-button', 'button[data-tid="hangup-main-btn"]'],
         'zoom': ['.meeting-app button[aria-label="Leave"]', '#wc-container button[aria-label="Leave"]'],
     }
-    return dict(denied=bool(DENIED.search(text)), blocked=blocked, consent_gate=gate, block_reason=block_reason,
-                waiting=bool(WAITING[provider].search(text)), in_call=await visible(page, selectors[provider]))
+    entry_denial_kind = None
+    if provider == 'meet':
+        if ENDED.search(text) or HARD_ENTRY_DENIED.search(text):
+            entry_denial_kind = 'terminal'
+        elif REQUEST_DENIED.search(text):
+            entry_denial_kind = 'request'
+    denied = bool(DENIED.search(text))
+    blocked = block_reason is not None
+    gate = False
+    try:
+        if not block_reason and await visible(page, captcha_selectors):
+            block_reason = 'provider_verification_required'
+        blocked = block_reason is not None
+        gate = await notes_consent_gate(page)
+        if gate and not block_reason:
+            block_reason = 'provider_notes_consent_required'
+        in_call = await visible(page, selectors[provider])
+    except (PlaywrightError, PlaywrightTimeoutError) as error:
+        # A failed read must not erase a refusal or human-action requirement
+        # already seen on this document.
+        if (not for_entry or provider != 'meet' or not transient_document_error(error, allow_timeout=True)
+                or not (denied or entry_denial_kind == 'terminal' or block_reason or gate)):
+            raise
+        if denied:
+            entry_denial_kind = 'terminal'
+        in_call = False
+    waiting = bool(WAITING[provider].search(text))
+    state = dict(denied=denied, blocked=blocked, consent_gate=gate, block_reason=block_reason,
+                 waiting=waiting, in_call=in_call, entry_denial_kind=entry_denial_kind)
+    if not for_entry and not (denied or blocked or gate) and (ended := ENDED.search(text)):
+        state['end_phrase'] = ' '.join(ended.group(0).lower().split())[:40]
+        removed = bool(REMOVED.search(text))
+        state['removal_notice'] = removed and (not in_call or await terminal_notice(page, text, REMOVAL_NOTICE))
+        state['end_notice'] = (not removed and not in_call and not waiting and
+                               await terminal_notice(page, text, END_NOTICE))
+    return state
 
 
 PARTICIPANT_COUNT = """() => {
@@ -202,7 +277,7 @@ async def participant_count(page, provider):
     if (not isinstance(values, list) or not values
             or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in values)):
         return None
-    return max(values)
+    return max(values) or None
 
 
 async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authenticated_google=False,
@@ -228,17 +303,14 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
 
     async def entry_observation():
         while not stopped():
+            if provider == 'meet' and (urlsplit(page.url).hostname or '').lower() == 'workspace.google.com':
+                raise RuntimeError('join_page_unavailable')
             try:
-                return await observe(page, provider)
-            except PlaywrightError as error:
-                # Teams may replace the guest document while we inspect it.
+                return await observe(page, provider, True)
+            except (PlaywrightError, PlaywrightTimeoutError) as error:
+                # Guest pages may replace their document while we inspect it.
                 # Retry only reads on this page, never navigation or join actions.
-                if provider != 'teams' or not any(message in str(error).lower() for message in (
-                    'execution context was destroyed',
-                    'cannot find context with specified id',
-                    'frame was detached',
-                    'execution context is not available in detached frame',
-                )):
+                if provider not in {'teams', 'meet'} or not transient_document_error(error, allow_timeout=provider == 'meet'):
                     raise
                 remaining = started + p['admission_timeout_seconds'] - time.monotonic()
                 if remaining <= 0:
@@ -251,24 +323,75 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
                     return {}
         raise RuntimeError('execution_stopped')
 
+    def entry_verdict(state):
+        if state.get('entry_denial_kind') == 'terminal':
+            return 'denied'
+        return admission_decision(**{key: value for key, value in state.items() if key != 'entry_denial_kind'},
+                                  elapsed=time.monotonic()-started, timeout=p['admission_timeout_seconds'])
+
+    def same_meet_room():
+        try:
+            return meeting_url('meet', page.url) == meeting_url('meet', p['meeting_url'])
+        except (ValueError, TypeError, AttributeError):
+            return False
+
+    async def confirm_after_denial():
+        # Meet can briefly display a rejected request before a concurrent
+        # admission arrives. Only observe the original request; never rejoin.
+        deadline = min(started + p['admission_timeout_seconds'], time.monotonic() + 5)
+        consecutive = 0
+        if not same_meet_room() or deadline <= time.monotonic():
+            raise RuntimeError('denied')
+        try:
+            async with asyncio.timeout(deadline - time.monotonic()):
+                while time.monotonic() < deadline:
+                    await page.wait_for_timeout(min(1000, (deadline - time.monotonic()) * 1000))
+                    if stopped():
+                        raise RuntimeError('execution_stopped')
+                    if time.monotonic() >= deadline or not same_meet_room():
+                        break
+                    state = await entry_observation()
+                    if time.monotonic() >= deadline or not same_meet_room():
+                        break
+                    verdict = entry_verdict(state)
+                    if (state.get('blocked') or state.get('consent_gate')
+                            or state.get('entry_denial_kind') == 'terminal'
+                            or verdict == 'admission_timeout'):
+                        raise RuntimeError(verdict)
+                    consecutive = consecutive + 1 if verdict == 'joined' else 0
+                    if consecutive == 2:
+                        await authorize_entry()
+                        if stopped():
+                            raise RuntimeError('execution_stopped')
+                        if time.monotonic() >= deadline or not same_meet_room():
+                            break
+                        return
+        except TimeoutError:
+            pass
+        raise RuntimeError('denied')
+
     while not stopped():
         if diagnostic and time.monotonic() - last_diagnostic >= 15:
             await diagnostic(page, 'waiting')
             last_diagnostic = time.monotonic()
-        if provider == 'meet' and (urlsplit(page.url).hostname or '').lower() == 'workspace.google.com':
-            raise RuntimeError('join_page_unavailable')
         state = await entry_observation()
-        verdict = admission_decision(**state, elapsed=time.monotonic()-started, timeout=p['admission_timeout_seconds'])
+        verdict = entry_verdict(state)
         if verdict == 'joined':
             # Two successive positive observations reduce transient DOM false admission.
             await page.wait_for_timeout(1000)
-            confirmation = await entry_observation()
-            verdict = admission_decision(**confirmation, elapsed=time.monotonic()-started, timeout=p['admission_timeout_seconds'])
+            state = await entry_observation()
+            verdict = entry_verdict(state)
             if verdict == 'joined':
                 if authorize_entry:
                     await authorize_entry()
                 await callback('joined')
                 return
+        if (verdict == 'denied' and provider == 'meet' and clicked_join and authorize_entry
+                and state.get('entry_denial_kind') == 'request'
+                and not state.get('blocked') and not state.get('consent_gate')):
+            await confirm_after_denial()
+            await callback('joined')
+            return
         if verdict in {'denied', 'human_action_required', 'admission_timeout', *PROVIDER_ACTION_CODES}:
             if verdict == 'admission_timeout' and last_status != 'awaiting_admission':
                 verdict = 'admission_unconfirmed' if clicked_join else 'join_not_available'
@@ -306,8 +429,23 @@ async def prepare_and_join(page, p, callback, stopped, diagnostic=None, *, authe
     raise RuntimeError('execution_stopped')
 
 
+async def active_meet_controls(page, room):
+    """Read the active call toolbar when a layout change hides all participant tiles."""
+    try:
+        if meeting_url('meet', page.url) != room:
+            return False
+        # Main document only. A lobby Leave button or a stale participant
+        # count alone is insufficient, even after admission.
+        async with asyncio.timeout(1.5):
+            leave = page.locator('button[aria-label^="Leave call" i]:visible')
+            people = page.locator('button[aria-label*="show everyone" i]:visible, button[aria-label*="people" i]:visible')
+            return bool(await leave.count() and await people.count() and meeting_url('meet', page.url) == room)
+    except (ValueError, PlaywrightError, TimeoutError):
+        return False
+
+
 async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *,
-                  silent_seconds=None, scheduled_end=None, report_silence=None):
+                  silent_seconds=None, scheduled_end=None, report_silence=None, room=None):
     """Watch a recording until it should stop.
 
     silent_seconds() reports how long the captured audio has been quiet and
@@ -323,42 +461,47 @@ async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *
     ended_notice_logged = False
     silence_reported = False
     retry_after = 0
+    last_heartbeat = started
     while not stopped() and time.monotonic() - started < duration:
         if ffmpeg.poll() is not None:
             raise RuntimeError('recorder_exited')
         if check_media is not None:
             check_media()
-        text = await body_text(page, ignore_captions=True)
         state = await observe(page, provider)
-        ended = ENDED.search(text)
-        if ended and not state['in_call']:
-            return 'meeting_ended'
-        if ended and not ended_notice_logged:
-            # Chat messages, other notetakers and toasts can say "call ended"
-            # while the meeting continues. Only the matched phrase is logged.
-            ended_notice_logged = True
-            print(json.dumps({'status': 'ended_notice_ignored', 'detail': 'still_in_call',
-                              'phrase': ' '.join(ended.group(0).lower().split())[:40]}), flush=True)
-        if state['blocked'] or state['denied'] or state['consent_gate']:
+        if state['blocked'] or state['denied'] or state['consent_gate'] or state.get('removal_notice'):
             raise RuntimeError('meeting_access_lost')
-        if state['in_call'] and not state['waiting']:
+        if state.get('end_notice'):
+            return 'meeting_ended'
+        if state.get('end_phrase') and not ended_notice_logged:
+            ended_notice_logged = True
+            detail = 'still_in_call' if state['in_call'] else 'end_unconfirmed'
+            print(json.dumps({'status': 'ended_notice_ignored', 'detail': detail,
+                              'phrase': state['end_phrase']}), flush=True)
+        connected = state['in_call'] and not state['waiting']
+        if (not connected and provider == 'meet' and room and not state['waiting']
+                and not state.get('end_phrase')):
+            connected = await active_meet_controls(page, room)
+        if connected:
             missing_since = None
         else:
-            missing_since = missing_since or time.monotonic()
+            if missing_since is None:
+                missing_since = time.monotonic()
             if time.monotonic() - missing_since > 30:
                 raise RuntimeError('meeting_connection_lost')
         if silent_seconds is not None:
-            count = await participant_count(page, provider)
+            count = await participant_count(page, provider) if connected else None
             checked = time.monotonic()
-            if count is None:
+            if count is None or count < 1:
                 alone_since = None
             elif count > 1:
                 others_seen, alone_since = True, None
-            else:
-                alone_since = alone_since or checked
+            elif alone_since is None:
+                alone_since = checked
             quiet = silent_seconds()
             warning = quiet >= 90
-            if report_silence and warning != silence_reported and checked >= retry_after:
+            if (report_silence and checked >= retry_after and
+                    (warning != silence_reported or checked - last_heartbeat >= 30)):
+                last_heartbeat = checked
                 try:
                     await report_silence(warning)
                     silence_reported = warning
@@ -371,10 +514,11 @@ async def monitor(page, provider, duration, stopped, ffmpeg, check_media=None, *
                 # Counts only: never names, captions or page text.
                 print(json.dumps({'status': 'presence', 'participants': count, 'others_seen': others_seen,
                                   'silent_seconds': int(quiet), 'past_end': past_end}), flush=True)
-            leave = departure_decision(others_seen=others_seen, silent_seconds=quiet, past_end=past_end,
-                                       alone_seconds=checked - alone_since if alone_since else 0)
-            if leave:
-                return leave
+            if connected:
+                leave = departure_decision(others_seen=others_seen, silent_seconds=quiet, past_end=past_end,
+                                           alone_seconds=checked - alone_since if alone_since is not None else 0)
+                if leave:
+                    return leave
         if provider == 'zoom':
             # Join only the receiving browser audio; microphone stays muted.
             await click_first(page, ['button:has-text("Join Audio by Computer")', 'button:has-text("Join Audio by Computer Audio")'])

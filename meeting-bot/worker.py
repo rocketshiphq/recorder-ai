@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 
 from captions import CAPTIONS_FILENAME, CaptionCapture, write_unavailable
 from captions import MAX_BYTES as MAX_CAPTION_BYTES, SOURCES as CAPTION_SOURCES
-from policy import PROVIDER_ACTION_CODES, meeting_url, validate_payload
+from policy import AUTH_HANDOFF, PROVIDER_ACTION_CODES, meeting_url, validate_payload
 
 STOPPED = False
 GOOGLE_AUTH_PREFLIGHT_FAILURES = {
@@ -62,7 +62,9 @@ def now():
 
 
 def failure_metadata(error):
-    if os.environ.get('BOT_DIAGNOSTICS') != '1':
+    # Operators may opt into code locations without capturing the page, error
+    # message, URL, browser profile or meeting content.
+    if os.environ.get('BOT_DIAGNOSTICS') != '1' and os.environ.get('BOT_FAILURE_LOCATION') != '1':
         return {}
     result = {'exception_type': type(error).__name__}
     for frame in reversed(traceback.extract_tb(error.__traceback__)):
@@ -92,6 +94,7 @@ class Run:
         self.artifacts = {}
         self.sequence = 0
         self.claimed = False
+        self.defer_claim = False
 
     def claim(self):
         # Atomic create survives separate Cloud Run executions; duplicates never join.
@@ -132,25 +135,30 @@ class Run:
             log['detail'] = extra['detail']
         print(json.dumps(log), flush=True)
 
-    async def authorize_entry(self):
+    async def authorize_entry(self, *, handoff=False):
         def check():
             if seconds_until(self.p, 'entry_deadline') <= 0:
                 raise RuntimeError('entry_authorization_failed')
             callback = urlsplit(self.p['callback_url'])
-            conn = HTTPSConnection(callback.hostname, port=callback.port, timeout=4)
+            conn = HTTPSConnection(callback.hostname, port=callback.port, timeout=12 if handoff else 4)
             try:
-                conn.request('POST', '/internal/bot/authorize-entry', json.dumps({
+                path = '/internal/bot/auth-handoff' if handoff else '/internal/bot/authorize-entry'
+                conn.request('POST', path, json.dumps({
                     'execution_id': self.p['execution_id'], 'owner_id': self.p['owner_id'],
                 }), {'Authorization': 'Bearer ' + self.p['callback_token'],
                       'Content-Type': 'application/json'})
-                if conn.getresponse().status != 204 or seconds_until(self.p, 'entry_deadline') <= 0:
+                status = conn.getresponse().status
+                if handoff and status in (403, 409):
+                    return False
+                if status != (202 if handoff else 204) or seconds_until(self.p, 'entry_deadline') <= 0:
                     raise RuntimeError('entry_authorization_failed')
+                return True
             except Exception:
                 raise RuntimeError('entry_authorization_failed') from None
             finally:
                 conn.close()
 
-        await asyncio.to_thread(check)
+        return await asyncio.to_thread(check)
 
     async def diagnostic(self, page, stage):
         """Opt-in private QA snapshots; never include content in callbacks or logs."""
@@ -528,6 +536,11 @@ async def execute(run, root):
                             await verify_account(page, google_email)
                     except TimeoutError:
                         raise RuntimeError('capture_deadline_expired') from None
+                # Claim before any meeting navigation, status callbacks or join controls.
+                if getattr(run, 'defer_claim', False):
+                    stage = 'execution_claim'
+                    if not await asyncio.to_thread(run.claim):
+                        return 0
                 stage = 'guest_join'
                 remaining = capture_remaining(run.p)
                 join_payload = run.p
@@ -559,7 +572,7 @@ async def execute(run, root):
                         await wait_for_recording(recording, progress)
                         recording_ready = True
                         capture_remaining(run.p)
-                        await run.callback('recording')
+                        await run.callback('recording', heartbeat_enabled=True)
                         stage = 'recording_monitor'
                         remaining = capture_remaining(run.p)
                         duration = max(0, run.p['max_duration_seconds'] - (time.monotonic() - recording_started))
@@ -568,6 +581,7 @@ async def execute(run, root):
                         until_end = seconds_until(run.p, 'scheduled_end')
                         reason = await monitor(
                             page, run.p['provider'], duration, lambda: STOPPED, recording, progress.ensure_growing,
+                            room=run.p.get('meeting_url'),
                             silent_seconds=AudioActivity(root).silent_seconds,
                             report_silence=lambda quiet: run.callback('recording',
                                 audio_warning='prolonged_silence' if quiet else None),
@@ -595,7 +609,7 @@ async def execute(run, root):
                 # Stop capture before diagnostic or browser shutdown delays.
                 await finish_recording()
                 # Capture while Playwright, context and browser are still alive.
-                if page is not None and stage != 'google_auth':
+                if page is not None and stage not in {'google_auth', 'execution_claim'}:
                     await run.diagnostic(page, 'failed')
                 raise
             finally:
@@ -629,6 +643,20 @@ async def execute(run, root):
         finally:
             if profile_lock is not None:
                 os.close(profile_lock)
+    if getattr(run, 'defer_claim', False) and not run.claimed:
+        if stage == 'google_auth' and failure == 'google_auth_sign_in_required' and not STOPPED:
+            try:
+                if await run.authorize_entry(handoff=True):
+                    return AUTH_HANDOFF
+            except RuntimeError:
+                # An acknowledgement can be lost after the standby was started.
+                # Keep the unclaimed marker for retry until its original deadline.
+                return 1
+        # Never post a terminal failure against a peer's claim.
+        if stage == 'execution_claim':
+            return 1
+        if not await asyncio.to_thread(run.claim):
+            return 0
     if recording:
         if run.p.get('provider') in CAPTION_SOURCES:
             try:
@@ -680,7 +708,9 @@ def main():
                     print(json.dumps({'execution_id': p['execution_id'], 'status': 'failed',
                                       'detail': 'meet_worker_queue_expired'}), flush=True)
                 return 0
-        if not run.claim():
+        run.defer_claim = (gce_worker and os.environ.get('BOT_GCE_TEAM_ENABLED') == '1'
+                           and os.environ.get('BOT_GCE_AUTH_FAILOVER') == '1')
+        if not run.defer_claim and not run.claim():
             print('{"status":"duplicate_execution_skipped"}', flush=True)
             return 0
         with tempfile.TemporaryDirectory(prefix='reel-bot-') as directory:

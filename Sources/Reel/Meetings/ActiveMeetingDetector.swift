@@ -106,6 +106,16 @@ enum ActiveMeetingDetector {
         return Task.isCancelled ? [] : meetings
     }
 
+    static func currentAttendedTeamsMeetings() async -> [ActiveMeeting] {
+        guard !Task.isCancelled else { return [] }
+        let meetings: [ActiveMeeting] = await withCheckedContinuation { continuation in
+            observationQueue.async {
+                continuation.resume(returning: discover(attendedOnly: false).automaticCandidates.filter { $0.platform == .teams })
+            }
+        }
+        return Task.isCancelled ? [] : meetings
+    }
+
     private nonisolated static func discover(attendedOnly: Bool) -> ScanResult {
         guard AXIsProcessTrusted() else { return ScanResult() }
         let apps = MeetingBrowser.allCases.flatMap { browser in

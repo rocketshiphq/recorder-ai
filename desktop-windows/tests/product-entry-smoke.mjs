@@ -86,7 +86,7 @@ assert.match(signature.signer, /Microsoft Corporation/i, 'The signer is Microsof
 
 const apps = [
   { key: 'recorder', flag: '--open-recorder', path: '/record', title: 'Reel Recorder' },
-  { key: 'notetaker', flag: '--open-notetaker', path: '/notetaker', title: 'Reel Notetaker' },
+  { key: 'notetaker', flag: '--open-notetaker', path: '/notetaker', title: 'Notetaker AI' },
 ];
 const reports = new Map();
 let server;

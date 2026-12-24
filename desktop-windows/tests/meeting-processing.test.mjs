@@ -148,6 +148,19 @@ test('local mode transcribes locally, saves timestamps, and makes no service req
   assert.equal(decoded.length,16000);assert.ok(Math.abs(decoded[1]-f.samples.readInt16LE(2)/32768)<1e-7);
 });
 
+test('a private recovery overrides the cloud default and never sends a calendar recap',async t=>{
+  const f=await fixture(t,{mode:'cloud',localTranscribe:async()=>({
+    text:'Private local audio.',chunks:[],language:'en',engine:'Whisper large-v3-turbo q8'})});
+  const processing=initial();
+  processing.meeting.privateLocalOnly=true;
+  f.set(processing);
+  const result=await f.processor.process({ownerUserID,id});
+  assert.equal(result.localOnly,true);
+  assert.equal(result.receipt,undefined);
+  assert.equal(f.calls.length,0);
+  assert.equal(f.tokenCount(),0);
+});
+
 test('local manual transcription needs the signed-in owner but no recap recipient email',async t=>{
   const f=await fixture(t,{mode:'local',fetcher:async()=>{throw Error('Cloud must not be called.');},
     localTranscribe:async()=>({text:'A saved window walkthrough transcript with a few concrete steps.',chunks:[],language:'en',engine:'Whisper large-v3-turbo q8'})});

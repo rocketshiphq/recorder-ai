@@ -1,5 +1,6 @@
 """The recorder arrives at the start and leaves with the people, not the calendar."""
 import array
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ IN_CALL = dict(IDLE, in_call=True)
 
 
 class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
-    async def watch(self, timeline, *, end=None, duration=7200, provider='meet', report_silence=None):
+    async def watch(self, timeline, *, end=None, duration=7200, provider='meet', report_silence=None, state_at=None, room=None):
         """timeline(now) -> (participants, silent_seconds); returns (reason, seconds watched)."""
         self.now = 0
         page = MagicMock()
@@ -26,19 +27,35 @@ class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
         ffmpeg.poll.return_value = None
         with patch('providers.time.monotonic', side_effect=lambda: self.now), \
              patch('providers.body_text', AsyncMock(return_value='')), \
-             patch('providers.observe', AsyncMock(return_value=IN_CALL)), \
+             patch('providers.observe', AsyncMock(side_effect=lambda *_: state_at(self.now) if state_at else IN_CALL)), \
              patch('providers.participant_count', AsyncMock(side_effect=lambda *_: timeline(self.now)[0])), \
              patch('builtins.print'):
             reason = await providers.monitor(page, provider, duration, lambda: False, ffmpeg,
+                                             room=room,
                                              silent_seconds=lambda: timeline(self.now)[1], scheduled_end=end, report_silence=report_silence)
         return reason, self.now
 
     async def test_prolonged_silence_warns_once_and_clears_without_stopping(self):
-        report = AsyncMock(side_effect=[RuntimeError('callback_unavailable'), None, None])
+        reports = []
+
+        async def report(quiet):
+            reports.append((self.now, quiet))
+            if self.now == 90:
+                raise RuntimeError('callback_unavailable')
+
         reason, _ = await self.watch(lambda now: (2, now if now < 150 else 0),
                                      duration=200, report_silence=report)
         self.assertEqual(reason, 'duration_limit')
-        self.assertEqual([call.args for call in report.await_args_list], [(True,), (True,), (False,)])
+        self.assertEqual(reports, [(30, False), (60, False), (90, True), (120, True), (150, False), (180, False)])
+
+    async def test_warning_transitions_are_reported_between_heartbeats(self):
+        reports = []
+
+        async def report(quiet):
+            reports.append((self.now, quiet))
+
+        await self.watch(lambda now: (2, 95 if 12 <= now < 20 else 0), duration=60, report_silence=report)
+        self.assertEqual(reports, [(12, True), (20, False), (50, False)])
 
     async def ended_text(self, state):
         page = MagicMock()
@@ -46,14 +63,13 @@ class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
         ffmpeg = MagicMock()
         ffmpeg.poll.return_value = None
         stopped = MagicMock(side_effect=[False, False, False, True, True])
-        with patch('providers.body_text', AsyncMock(return_value='Notetaker: the call ended early last week')), \
-             patch('providers.observe', AsyncMock(return_value=state)), \
+        with patch('providers.observe', AsyncMock(return_value=state)), \
              patch('builtins.print') as printed:
             reason = await providers.monitor(page, 'meet', 7200, stopped, ffmpeg)
         return reason, [call.args[0] for call in printed.call_args_list]
 
     async def test_ended_wording_while_still_in_the_call_does_not_stop_the_recording(self):
-        reason, printed = await self.ended_text(IN_CALL)
+        reason, printed = await self.ended_text(dict(IN_CALL, end_phrase='call ended', end_notice=False))
         self.assertEqual(reason, 'execution_stopped')
         self.assertEqual(len(printed), 1)
         self.assertIn('"ended_notice_ignored"', printed[0])
@@ -61,8 +77,37 @@ class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Notetaker', printed[0])
 
     async def test_ended_wording_after_leaving_the_call_stops_the_recording(self):
-        reason, _ = await self.ended_text(IDLE)
+        reason, _ = await self.ended_text(dict(IDLE, end_phrase='meeting ended', end_notice=True))
         self.assertEqual(reason, 'meeting_ended')
+
+    async def test_access_revocation_wins_over_any_end_notice(self):
+        for key in ('blocked', 'denied', 'consent_gate', 'removal_notice'):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, '^meeting_access_lost$'):
+                await self.ended_text(dict(IDLE, end_phrase='meeting ended', end_notice=True, **{key: True}))
+
+    async def test_unconfirmed_end_after_control_loss_stays_a_connection_failure(self):
+        def state_at(now):
+            return IN_CALL if now < 10 else dict(IDLE, end_phrase='call ended', end_notice=False)
+
+        # The missing controls and zero count cannot establish a healthy,
+        # silent room even if the calendar end has passed.
+        with self.assertRaisesRegex(RuntimeError, '^meeting_connection_lost$'):
+            await self.watch(lambda now: (3 if now < 10 else 0, 290 + now), end=0, state_at=state_at)
+        self.assertEqual(self.now, 42)
+
+    async def test_hidden_tiles_require_active_room_controls_and_never_override_a_lobby(self):
+        with patch('providers.active_meet_controls', AsyncMock(return_value=True)) as verify:
+            reason, _ = await self.watch(lambda _: (2, 0), state_at=lambda _: IDLE, room='same', duration=50)
+            self.assertEqual(reason, 'duration_limit')
+            verify.assert_awaited()
+            verify.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, '^meeting_connection_lost$'):
+                await self.watch(lambda _: (2, 0), state_at=lambda _: dict(IDLE, waiting=True), room='same')
+            verify.assert_not_awaited()
+
+    async def test_zero_count_never_confirms_alone_in_the_room(self):
+        reason, watched = await self.watch(lambda now: (2, 0) if now < 10 else (0, now - 10), end=0, duration=180)
+        self.assertEqual((reason, watched), ('duration_limit', 180))
 
     async def test_overrunning_conversation_is_recorded_until_the_room_empties(self):
         # Scheduled end at 600s; people talk until 1500s, then leave.
@@ -120,7 +165,7 @@ class MonitorDepartureTests(unittest.IsolatedAsyncioTestCase):
 class ParticipantCountTests(unittest.IsolatedAsyncioTestCase):
     async def test_larger_of_the_two_readings_wins_and_bad_readings_are_unknown(self):
         page = MagicMock()
-        for reading, expected in [([1, 0], 1), ([1, 4], 4), ([3, 2], 3), ([0, 0], 0),
+        for reading, expected in [([1, 0], 1), ([1, 4], 4), ([3, 2], 3), ([0, 0], None),
                                   (2, None), ([], None), ([True, 1], None), ([-1, 2], None), (None, None)]:
             page.evaluate = AsyncMock(return_value=reading)
             with self.subTest(reading=reading):
@@ -198,6 +243,30 @@ class AudioActivityTests(unittest.TestCase):
                     file.write(array.array('h', [5] * 12000).tobytes() + b'\x01')  # odd trailing byte
                 now[0] = 200
                 self.assertEqual(activity.silent_seconds(), 60)
+
+
+class RecordingHeartbeatTests(unittest.TestCase):
+    def test_heartbeat_is_authenticated_sequenced_and_single_attempt(self):
+        payload = dict(output_bucket='private', execution_id='synthetic-execution', owner_id='owner-id',
+                       callback_url='https://service.example/internal/bot/status', callback_token='synthetic-token')
+        run = worker.Run(payload, MagicMock())
+        with patch('worker.urlopen', side_effect=TimeoutError()) as request:
+            with self.assertRaisesRegex(RuntimeError, '^callback_unavailable$'):
+                run.callback_sync('recording', audio_warning='prolonged_silence')
+            request.assert_called_once()
+            self.assertEqual(request.call_args.kwargs, {'timeout': 3})
+            envelope = request.call_args.args[0]
+            self.assertEqual(envelope.get_header('Authorization'), 'Bearer synthetic-token')
+            body = json.loads(envelope.data)
+            self.assertEqual((body['execution_id'], body['owner_id'], body['sequence'], body['status'], body['audio_warning']),
+                             ('synthetic-execution', 'owner-id', 1, 'recording', 'prolonged_silence'))
+        response = MagicMock()
+        response.__enter__.return_value.status = 204
+        with patch('worker.urlopen', return_value=response) as request:
+            run.callback_sync('recording', audio_warning=None)
+            body = json.loads(request.call_args.args[0].data)
+            self.assertEqual(body['sequence'], 2)
+            self.assertIsNone(body['audio_warning'])
 
 
 if __name__ == '__main__':

@@ -202,6 +202,7 @@ def test_default_firebase_verifier_applies_domain_only_for_speech(monkeypatch):
     monkeypatch.setenv('REEL_ALLOWED_EMAILS', 'beta@northwind.example')
     claims = {'sub': 'new-user', 'email': 'newmember@northwind.example', 'email_verified': True,
               'iss': 'https://securetoken.google.com/demo-reel', 'aud': 'demo-reel'}
+    monkeypatch.setattr('app.require_current_team_session', lambda *_: None)
     monkeypatch.setattr('google.oauth2.id_token.verify_firebase_token', lambda *a, **k: claims)
     assert verify_firebase('token', speech=True) == claims
     with pytest.raises(BridgeError):
@@ -406,7 +407,7 @@ def test_matched_speaker_dialogue_is_sent_to_provider(speaker_notes):
     assert context['speaker_attribution'] == 'caption_text_match'
     assert context['dialogue'] == [
         {'text': 'Agreed. ', 'speaker_name': 'Bo Novak', 'speaker_source': 'teams_caption', 'speaker_match': 'caption_text_match'},
-        {'text': commitment, 'speaker_name': 'Avery Stone', 'speaker_source': 'google_meet_caption', 'speaker_match': 'caption_text_match'},
+        {'text': commitment, 'speaker_name': 'Avery Stone', 'speaker_source': 'google_meet_caption', 'speaker_match': 'caption_text_match', 'speaker_roster_name': 'Avery Stone'},
         {'text': 'Thanks.', 'speaker_name': None},
     ]
     assert 'caption_text_match' in instructions and 'roster order' in instructions
@@ -460,6 +461,9 @@ def test_first_person_ownership_requires_a_whole_unconditional_commitment(speake
 
 @pytest.mark.parametrize(('turns', 'evidence', 'names'), [
     ([speaker_turn('I will send the build.', 'Bo Novak')], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery')], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery Jones')], 'I will send the build.', None),
+    ([speaker_turn('I will send the build.', 'Avery Stone')], 'I will send the build.', {'avery.stone@example.com': 'Avery'}),
     ([speaker_turn('I will send the build.', 'Avery Stone')], 'I will send the build.',
      {'avery@example.com': 'Avery Stone', 'another@example.com': 'Avery Stone'}),
     ([speaker_turn('I will send the build.', 'Avery Stone'), speaker_turn('Thanks.', 'Avery', 10)], 'I will send the build.',
@@ -475,6 +479,14 @@ def test_first_person_ownership_requires_a_whole_unconditional_commitment(speake
 def test_first_person_ownership_requires_a_unique_speaker_and_roster_match(speaker_notes, turns, evidence, names):
     owner, context, _ = speaker_notes(' '.join(turn['text'] for turn in turns), turns, evidence=evidence, names=names)
     assert context['speaker_attribution'] == 'caption_text_match' and owner == ''
+
+
+def test_first_person_owner_uses_explicit_calendar_name_without_inferring_email():
+    context = attendee_context(['a@example.com', 'avery.stone@example.com'], {'a@example.com': 'Avery Stone'})
+    text = 'I will send the build.'
+    dialogue = _dialogue(text, [speaker_turn(text, 'Avery Stone')])
+    assert _grounded_owner('a@example.com', text, text, context, 'Send the build', dialogue) == 'Avery Stone'
+    assert _grounded_owner('avery.stone@example.com', text, text, context, 'Send the build', dialogue) == ''
 
 
 def test_public_summary_endpoint_rejects_supplied_speaker_context(setup):
@@ -508,3 +520,27 @@ def test_every_action_item_gets_an_owner_when_asked(monkeypatch):
     assert _likely_owner('The client', '', text, context, [], 'Jordan') == 'The client'
     assert _likely_owner('', '', text, context, [], 'Jordan') == 'Jordan'
     assert _likely_owner('<b>x</b>', '', text, context, [], '') == 'Meeting owner'
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('Test Attendee, can you send the deck?', 'Test Attendee'),
+    ('Test Attendee is going to send the deck.', 'Test Attendee'),
+    ('Test Attendee will send the deck.', 'Test Attendee'),
+    ('Test Attendee will not send the deck.', ''),
+    ('Maybe Test Attendee will send the deck.', ''),
+    ('Test Attendee is going to send the deck if approved.', ''),
+    ('Thanks Test Attendee. I will send the deck.', ''),
+    ('Test Attendee will send the deck. Bo will send the deck.', ''),
+])
+def test_missing_model_owner_recovers_only_a_unique_explicit_assignment(text, expected):
+    from speech import _grounded_owner, attendee_context
+    context = attendee_context(['test-attendee@example.com', 'bo@example.com'])
+    assert _grounded_owner('', text, text, context, 'Send the deck') == expected
+
+
+def test_missing_model_owner_does_not_ignore_clipped_qualification():
+    context = attendee_context(['test-attendee@example.com'])
+    quote = 'Test Attendee will send the deck'
+    assert _grounded_owner('', quote, 'Maybe ' + quote + '.', context, 'Send the deck') == ''
+    for qualifier in ('when ready', 'once approved', 'subject to approval', 'as long as it clears review'):
+        assert _grounded_owner('', quote, f'{quote} {qualifier}.', context, 'Send the deck') == ''

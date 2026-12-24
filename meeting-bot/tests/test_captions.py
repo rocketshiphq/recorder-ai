@@ -215,6 +215,31 @@ class CaptionUploadTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('REEL_BROWSER_CAPTION_FIXTURES') == '1', 'requires Chromium')
 class BrowserCaptionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_notice_requires_clear_provider_end_and_preserves_removal(self):
+        from playwright.async_api import async_playwright
+
+        ffmpeg = MagicMock()
+        ffmpeg.poll.return_value = None
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                await page.set_content('<h1>You left the meeting</h1><button>Return to home screen</button>')
+                self.assertTrue((await providers.observe(page, 'meet'))['end_notice'])
+                self.assertEqual(await providers.monitor(page, 'meet', 60, lambda: False, ffmpeg), 'meeting_ended')
+
+                await page.set_content('<h1>Meeting has ended</h1><div role="alert">You were removed from this meeting.</div>')
+                self.assertTrue((await providers.observe(page, 'meet'))['removal_notice'])
+                with self.assertRaisesRegex(RuntimeError, '^meeting_access_lost$'):
+                    await providers.monitor(page, 'meet', 60, lambda: False, ffmpeg)
+
+                await page.set_content('<div>Notetaker: the call ended early last week.</div><button>Join now</button>')
+                state = await providers.observe(page, 'meet')
+                self.assertEqual(state['end_phrase'], 'call ended')
+                self.assertFalse(state['end_notice'])
+            finally:
+                await browser.close()
+
     async def test_real_consent_notices_preserve_whitespace_normalization(self):
         from playwright.async_api import async_playwright
         notices = [('<div style="white-space: pre-line">Taking\nnotes</div>'),

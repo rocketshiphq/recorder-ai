@@ -33,23 +33,57 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     @MainActor
-    func offerLocalNotes(for meeting: CloudCalendarMeeting, owner: String) {
-        guard Self.enabled, Bundle.main.bundleIdentifier != nil, let title = meeting.admissionMessage,
-              let failedAt = meeting.failedAt else { return }
+    func offerCloudStatus(for meeting: CloudCalendarMeeting, owner: String) async {
         let now = Date()
-        let key = "meetingFailureNotices." + owner
+        guard Self.enabled, Bundle.main.bundleIdentifier != nil,
+              let notice = meeting.captureNotice(at: now) else { return }
+        let key = "meetingCaptureNotices." + owner
         let defaults = OrganizationState.defaults
         let previous = defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
-        guard previous[meeting.id] == nil else { return }
-        var shown = previous.filter { $0.value > now.timeIntervalSince1970 }
-        shown[meeting.id] = meeting.end.timeIntervalSince1970
-        defaults.set(shown, forKey: key)
+        let fallback = notice == .failure && meeting.permitsLocalFallback(at: now)
+        let id = meeting.id + "-" + notice.rawValue + (fallback ? "-fallback" : "")
+        guard previous[id] == nil else { return }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+        } else if settings.authorizationStatus == .denied { return }
+        guard AppModel.shared.account?.userID == owner, meeting.captureNotice(at: Date()) == notice else { return }
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = "Take notes on this Mac while you’re in the call."
-        content.categoryIdentifier = "notetakerAdmission"
-        content.userInfo = ["event": meeting.id, "owner": owner, "expires": min(meeting.end, failedAt.addingTimeInterval(180)).timeIntervalSince1970]
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "admission-" + meeting.id, content: content, trigger: nil))
+        switch notice {
+        case .preparing:
+            content.title = "Notetaker is preparing to join"
+            content.body = "Check the meeting status before relying on the bot for notes."
+        case .awaitingAdmission:
+            content.title = "Notetaker is waiting for the host"
+            content.body = "If everyone agrees to recording, ask the host to admit the bot."
+        case .waitingForAudio:
+            content.title = "Notetaker joined the call"
+            content.body = "Check that audio recording starts."
+        case .silence:
+            content.title = "No meeting audio detected"
+            content.body = "Check whether Notetaker is receiving audio from the call."
+        case .stale:
+            content.title = "Meeting recording status is unconfirmed"
+            content.body = "Check whether Notetaker is still in the call and recording."
+        case .failure:
+            content.title = meeting.admissionMessage ?? "Notetaker could not finish this call"
+            content.body = "Check the meeting status. Only part of the call may have been recorded."
+        }
+        if fallback, let failedAt = meeting.failedAt {
+            content.body = "Take notes on this Mac while you’re in the call."
+            content.categoryIdentifier = "notetakerAdmission"
+            content.userInfo = ["event": meeting.id, "owner": owner, "expires": min(meeting.end, failedAt.addingTimeInterval(180)).timeIntervalSince1970]
+        } else if let url = CloudConfig.default.notetakerCalendarURL {
+            content.userInfo = ["url": url.absoluteString]
+        }
+        content.sound = .default
+        do {
+            try await center.add(UNNotificationRequest(identifier: "capture-" + id, content: content, trigger: nil))
+            var shown = (defaults.dictionary(forKey: key) as? [String: Double] ?? [:]).filter { $0.value > now.timeIntervalSince1970 }
+            shown[id] = meeting.end.timeIntervalSince1970
+            defaults.set(shown, forKey: key)
+        } catch { /* Notifications can be disabled by the operating system. */ }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {

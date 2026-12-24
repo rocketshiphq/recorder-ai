@@ -8,6 +8,8 @@ To capture one app window locally, open **Notetaker AI Companion** and find **Re
 
 While recording, select **Draw** and switch to the recorded window. Choose a pen, highlighter, or arrow and a color. **Undo** removes the last mark and **Clear** removes all current marks. Select **Done** or press **Esc** to use the recorded window normally again. Pausing also closes the drawing controls. After resuming, select **Draw** again to edit the active marks.
 
+If cloud recording is delayed, goes silent, or stops reporting, a Windows alert opens the status for that meeting on your connected calendar. You can check the status with local recording and attended-call detection turned off. The alert never starts another recording. After a confirmed technical failure, eligible meeting owners can choose **Continue recording on this PC**, confirm participant permission and select the joined call window. This recovery runs transcription locally and sends no attendee copies.
+
 ## Build for Windows
 
 Render your [organization configuration](../docs/organization-configuration.md) from the repository root. Configure a Google Desktop OAuth client for the same organization and enable the Google Calendar API. Build on Windows using the official Electron distribution, the .NET Framework compiler and the parameters in [Packaging](PACKAGING.md). Keep the downloaded Google installed-app credential file outside the repository.

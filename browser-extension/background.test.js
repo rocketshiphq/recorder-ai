@@ -204,6 +204,46 @@ test('only a fresh, unique, matching room gets a denial fallback and dismissal s
   assert.deepEqual(await h.manager.roomState(url, 4, undefined, true), { managed: true });
 });
 
+test('attended calls warn after one minute, distinguish silent or stale capture and gate technical recovery on server permission', async () => {
+  const h = harness();
+  const now = Date.parse('2026-10-30T12:00:00Z');
+  const url = 'https://meet.google.com/abc-defg-hij';
+  const id = 'a'.repeat(64);
+  const room_key = require('node:crypto').createHash('sha256').update(id + '\0meet.google.com/abc-defg-hij').digest('hex');
+  async function read(status, fields = {}, attending = true) {
+    await h.manager.publish(schedule('owner', [event(id, now, {room_key, status, ...fields})], 'approved'));
+    return h.manager.roomState(url, 1, undefined, attending);
+  }
+  h.setNow(now + 59999);
+  assert.deepEqual(await read('awaiting_admission'), {managed:true});
+  h.setNow(now + 60000);
+  assert.deepEqual(await read('scheduled', {capture_provider:'cloud'}), {id, warning:'pending'});
+  assert.deepEqual(await read('scheduled', {capture_provider:'desktop'}), {managed:true});
+  for (const status of ['dispatching','requesting_entry','awaiting_admission','joined']) {
+    assert.deepEqual(await read(status), {id, warning:'pending'});
+  }
+  assert.deepEqual(await read('awaiting_admission', {}, false), {managed:true});
+  await h.manager.roomState(url, 1, id, true, 'pending');
+  assert.deepEqual(await read('joined'), {managed:true});
+  assert.deepEqual(await read('recording'), {managed:true});
+  assert.deepEqual(await read('recording', {audio_warning:'prolonged_silence'}), {id, warning:'prolonged_silence'});
+  assert.deepEqual(await read('recording', {capture_stale:true,local_fallback_allowed:true}), {id, warning:'capture_stale'});
+  const sharedFailure = {failed_at:new Date(now).toISOString(), local_fallback_allowed:true};
+  assert.deepEqual(await read('failed', sharedFailure), {id, warning:'failed'});
+  assert.deepEqual(await read('failed', sharedFailure, false), {managed:true});
+  assert.deepEqual(await read('failed', {...sharedFailure,failed_at:new Date(now-180000).toISOString()}), {managed:true});
+  assert.deepEqual(await read('failed'), {managed:true});
+  for (const failure of ['auth','startup','capture_interrupted']) {
+    const fields = {failure_category:failure, failed_at:new Date(now+60000).toISOString()};
+    assert.deepEqual(await read('failed', fields), {id, warning:failure});
+    fields.local_fallback_allowed = true;
+    assert.deepEqual(await read('failed', fields, false), {managed:true});
+    assert.deepEqual(await read('failed', fields), {id, failure});
+    assert.deepEqual(await read('failed', {...fields,continuation_status:'begun'}), {managed:true});
+  }
+  assert.deepEqual(h.openedTabs, []);
+});
+
 test('closing the workspace never reoffers a handled occurrence and expires at its end', async () => {
   const { createHash } = require('node:crypto');
   const h = harness();

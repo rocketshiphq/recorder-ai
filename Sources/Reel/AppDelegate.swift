@@ -117,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                           id.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
                     Task {
                         await model.waitForInitialAccount()
-                        await MeetingJoinCoordinator.shared.refresh(allowAutomaticJoin: false)
+                        await MeetingJoinCoordinator.shared.refresh()
                         if route == "resume-meeting" {
                             guard let invitation = MeetingJoinCoordinator.shared.invitationForRecovery(cloudID: id),
                                   let note = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
@@ -551,23 +551,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     private func recordAfterCloudFailure(_ cloudID: String) {
         let joining = MeetingJoinCoordinator.shared
-        guard let cloud = joining.visibleCloudMeetings.first(where: { $0.id == cloudID }),
-              cloud.permitsLocalFallback(at: Date()) else {
-            Toast.show("Local fallback is unavailable for this meeting.", isError: true)
-            return
+        let generation = model.accountGeneration
+        Task {
+            await joining.refresh()
+            guard generation == model.accountGeneration,
+                  let cloud = joining.visibleCloudMeetings.first(where: { $0.id == cloudID }),
+                  cloud.permitsLocalFallback(at: Date()) else {
+                Toast.show("Local fallback is unavailable for this meeting.", isError: true)
+                return
+            }
+            let invitation = cloud.calendarInvitation
+            let candidate = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
+                                                           owner: model.account?.userID, now: Date())
+            if cloud.isTechnicalFailure, let candidate, !candidate.usesOnDeviceMeetingTranscription {
+                Toast.show("A separate note already exists. No automatic recap will be sent.", isError: true)
+                return
+            }
+            if candidate == nil, model.existingMeeting(forOccurrence: invitation.id) != nil {
+                Toast.show("This meeting already has a note on this Mac.", isError: true)
+                return
+            }
+            beginApprovedLocalCapture(invitation, cloudID: cloud.id, resumeID: candidate?.id,
+                                      cloudFallback: true, privateCloudFallback: cloud.isTechnicalFailure)
         }
-        let invitation = cloud.calendarInvitation
-        let candidate = MeetingResumePolicy.candidate(in: model.library.load(), for: invitation,
-                                                       owner: model.account?.userID, now: Date())
-        if candidate == nil, model.existingMeeting(forOccurrence: invitation.id) != nil {
-            Toast.show("This meeting already has a note on this Mac.", isError: true)
-            return
-        }
-        beginApprovedLocalCapture(invitation, cloudID: cloud.id, resumeID: candidate?.id, cloudFallback: true)
     }
 
     private func beginApprovedLocalCapture(_ invitation: CalendarMeeting, cloudID: String, resumeID: String?,
-                                           cloudFallback: Bool = false) {
+                                           cloudFallback: Bool = false, privateCloudFallback: Bool = false) {
         let joining = MeetingJoinCoordinator.shared
         let now = Date()
         let expiresAt = invitation.end
@@ -598,7 +608,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
         let consent = NSAlert()
         consent.messageText = resumeID == nil ? "Take notes on this Mac?" : "Continue the same meeting note?"
-        consent.informativeText = "Confirm everyone on the call has given permission to record."
+        consent.informativeText = privateCloudFallback
+            ? "Confirm everyone on the call has given permission to record. This backup will be saved and transcribed privately on this Mac."
+            : "Confirm everyone on the call has given permission to record."
         consent.addButton(withTitle: resumeID == nil ? "Take notes" : "Continue recording")
         consent.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         let generation = model.accountGeneration
@@ -612,15 +624,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         }
         Task {
             await joining.releaseAbandonedContinuations()
+            if cloudFallback { await joining.refresh() }
             guard generation == model.accountGeneration, Date() < invitation.end else { return }
-            if cloudFallback,
-               joining.visibleCloudMeetings.first(where: { $0.id == cloudID })?.permitsLocalFallback(at: Date()) != true {
-                Toast.show("Local fallback is no longer available for this meeting.", isError: true)
+            if cloudFallback {
+                guard let current = joining.visibleCloudMeetings.first(where: { $0.id == cloudID }),
+                      current.start == invitation.start, current.joinURL == invitation.joinURL,
+                      current.isTechnicalFailure == privateCloudFallback,
+                      current.permitsLocalFallback(at: Date()) else {
+                    Toast.show("Local fallback is no longer available for this meeting.", isError: true)
+                    return
+                }
+            }
+            guard await ActiveMeetingDetector.revalidate(target, requireActiveAtEnd: true),
+                  generation == model.accountGeneration, !model.isBusy, !joining.busy else {
+                Toast.show("Join the original call before taking notes.", isError: true)
                 return
             }
             attendedMeetings?.skipIfOffered(target)
             if !RecorderController.shared.startOpenMeeting(target, calendar: invitation, title: invitation.title, attendees: "",
-                                                          resumeRecordingID: resumeID, continuationClaim: claim) {
+                                                          resumeRecordingID: resumeID, continuationClaim: claim,
+                                                          privateCloudFallback: privateCloudFallback) {
                 Toast.show("Couldn’t start recording on this Mac.", isError: true)
             }
         }
@@ -860,7 +883,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let entry = NSMenuItem(title: "Desktop Meeting Helper", action: nil, keyEquivalent: "")
         let submenu = NSMenu(title: entry.title)
         submenu.addItem(item("Calendar Settings…", #selector(showMeetings)))
-        submenu.addItem(item("Set Up Auto-Join…", #selector(showMeetingSetup)))
+
         submenu.addItem(item("Meetings on This Mac…", #selector(showMeetingWorkspace)))
         entry.submenu = submenu
         return entry
@@ -988,49 +1011,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if isNotetaker {
             showMeetings()
         } else {
-            showMacJoiningSetup()
+            showMeetingWorkspace()
         }
     }
 
     func dismissMacJoiningSetup() {
         meetingSetupModel?.cancelPendingActions()
         meetingSetupWindow?.close()
-    }
-
-    func showMacJoiningSetup() {
-        if ProductOwnership.localOnlyNotetaker { showMeetingWorkspace(); return }
-        guard model.phase == .idle else { return }
-        popover?.performClose(nil)
-        meetingSetupModel?.cancelPendingActions()
-        let setup = MeetingSetupModel()
-        meetingSetupModel = setup
-        if meetingSetupWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 390),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Set Up Auto-Join"
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-            window.center()
-            meetingSetupWindow = window
-        }
-        let finishSetup: () -> Void = { [weak self] in
-            self?.meetingSetupWindow?.close()
-            if self?.isNotetaker == true {
-                self?.showMeetings()
-            } else {
-                self?.showMeetingWorkspace()
-            }
-        }
-        meetingSetupWindow?.contentView = NSHostingView(rootView: MeetingSetupView(
-            setup: setup,
-            onFinish: finishSetup,
-            onLater: finishSetup,
-            onManageCalendars: { [weak self] in self?.showMeetings() }).reelBrandedSurface())
-        NSApp.activate(ignoringOtherApps: true)
-        meetingSetupWindow?.makeKeyAndOrderFront(nil)
-        // Presentation is separate from permission/recording consent. Closing or Later
-        // never enables joining, and the guide stays available from the recorder/menu.
-        OrganizationState.defaults.set(MeetingSetupIntroduction.currentVersion, forKey: MeetingSetupIntroduction.defaultsKey)
     }
 
     func windowWillClose(_ notification: Notification) {

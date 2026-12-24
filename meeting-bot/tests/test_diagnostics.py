@@ -11,7 +11,7 @@ MEET_URL = 'https://meet.google.com/abc-defg-hij'
 
 class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     def test_failure_metadata_is_disabled_by_default(self):
-        with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '0'}):
+        with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '0', 'BOT_FAILURE_LOCATION': '0'}):
             self.assertEqual(worker.failure_metadata(ValueError('private token')), {})
 
     def test_failure_metadata_reports_only_owned_location(self):
@@ -23,6 +23,8 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         except ValueError as error:
             with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '1'}):
                 result = worker.failure_metadata(error)
+            with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '0', 'BOT_FAILURE_LOCATION': '1'}):
+                self.assertEqual(worker.failure_metadata(error), result)
         self.assertEqual(result, {'exception_type': 'ValueError', 'failure_module': 'providers.py',
                                   'failure_function': 'fail', 'failure_line': 2})
         self.assertNotIn('DO_NOT_LOG', str(result))
@@ -44,8 +46,9 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_never_reads_page_or_uploads(self):
         run, bucket = self.make_run()
         page = MagicMock()
-        with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '0'}):
+        with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '0', 'BOT_FAILURE_LOCATION': '1'}):
             await run.diagnostic(page, 'navigation')
+        page.evaluate.assert_not_called()
         page.screenshot.assert_not_called()
         bucket.blob.assert_not_called()
 

@@ -238,7 +238,7 @@ def test_approved_mode_requires_attestation_and_dispatches_at_due_time(setup):
     assert len(joined) == 1
 
 
-@pytest.mark.parametrize("rsvp", ["needsAction", "tentative", "declined", None])
+@pytest.mark.parametrize("rsvp", ["needsAction", "tentative", None])
 def test_invitation_schedules_and_joins_without_acceptance(setup, rsvp):
     service, _, calendar, scheduler, joined, clock = setup
     invitee = {"email": OWNER}
@@ -257,7 +257,7 @@ def test_invitation_schedules_and_joins_without_acceptance(setup, rsvp):
     assert len(joined) == 1
 
 
-def test_declining_unanswered_invitation_after_scheduling_preserves_join(setup):
+def test_declining_unanswered_invitation_after_scheduling_cancels_automatic_join(setup):
     service, _, calendar, scheduler, joined, clock = setup
     raw = event(organizer={"email": "organizer@example.com"},
         attendees=[{"email": OWNER, "responseStatus": "needsAction"}])
@@ -269,8 +269,29 @@ def test_declining_unanswered_invitation_after_scheduling_preserves_join(setup):
 
     raw["attendees"][0]["responseStatus"] = "declined"
     clock["now"] += timedelta(minutes=10)
-    assert service.dispatch_callback(CLAIMS, task["event"], task["start"]) == "requesting_entry"
-    assert len(joined) == 1
+    assert service.dispatch_callback(CLAIMS, task["event"], task["start"]) == "cancelled"
+    assert joined == []
+
+
+def test_declined_invitation_never_schedules_on_repeated_sync(setup):
+    service, _, calendar, scheduler, joined, _ = setup
+    calendar.items["primary"] = [event(organizer={"email": "organizer@example.com"},
+        attendees=[{"email": OWNER, "responseStatus": "declined"}])]
+    connect(service)
+    service.sync(CLAIMS)
+    service.sync(CLAIMS)
+    assert scheduler.tasks == []
+    assert joined == []
+
+
+@pytest.mark.parametrize("title", ["Canceled: planning", "cancelled: client call", "Cancelled: weekly review"])
+def test_whole_title_cancellation_marker_excludes_event(setup, title):
+    service, _, calendar, scheduler, joined, clock = setup
+    calendar.items["primary"] = [event(summary=title)]
+    connect(service)
+    assert service.sync(CLAIMS) == 0
+    assert scheduler.tasks == []
+    assert joined == []
 
 
 def test_desktop_provider_keeps_approved_occurrence_for_desktop_capture(setup, monkeypatch):

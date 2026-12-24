@@ -25,11 +25,11 @@
   <link rel="modulepreload" href="./reel/core.js?v=20261217-shared-transcript">
   <link rel="modulepreload" href="./reel/firebase.js?v=20261121-public-signup">
   <link rel="modulepreload" href="./reel/publisher.js?v=20261217-shared-transcript">
-  <link rel="modulepreload" href="./reel/capture.js?v=20261207-audio-holdback">
+  <link rel="modulepreload" href="./reel/capture.js?v=20261223-capture-start">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
   <link rel="stylesheet" href="./viewer.css?v=20261210-brand">
   <link rel="stylesheet" href="./meeting-calendar.css?v=20261210-brand">
-  <link rel="stylesheet" href="./record.css?v=20261217-share-feedback">
+  <link rel="stylesheet" href="./record.css?v=20261223-local-playback">
 </head>
 <body>
   <header class="bar">
@@ -316,17 +316,25 @@
     </form>
   </dialog>
 
+  <dialog id="play-dialog" aria-labelledby="play-title">
+    <h3 id="play-title">Local recording</h3>
+    <video id="play-video" controls playsinline></video>
+    <p id="play-status" role="status" class="small"></p>
+    <form method="dialog" class="dialog-actions"><button>Close</button></form>
+  </dialog>
+
   <dialog id="trim-dialog">
     <form method="dialog" id="trim-form">
       <h3>Trim</h3>
-      <p class="muted small">Viewers only see the part between start and end. The original stays intact; downloads get a trimmed copy.</p>
+      <p class="muted small">Viewers see the selected range. The original stays intact. Local playback and downloads start at the keyframe at or before the selected start.</p>
       <video id="trim-video" controls playsinline></video>
       <div class="trim-row">
-        <label>Start (s) <input type="number" id="trim-start" step="0.1" min="0"></label>
+        <label>Start (s) <input type="number" id="trim-start" step="any" min="0" required></label>
         <button type="button" id="trim-set-start">Use current time</button>
-        <label>End (s) <input type="number" id="trim-end" step="0.1" min="0"></label>
+        <label>End (s) <input type="number" id="trim-end" step="any" min="0" required></label>
         <button type="button" id="trim-set-end">Use current time</button>
       </div>
+      <p id="trim-error" class="error small" role="status"></p>
       <div class="dialog-actions"><button value="cancel" formnovalidate>Cancel</button><button value="clear" formnovalidate>Remove trim</button><button value="save" class="primary">Save</button></div>
     </form>
   </dialog>
@@ -334,6 +342,6 @@
   <div id="toast" class="toast" role="status" hidden></div>
   <footer class="foot muted small"><a href="/notetaker" class="muted">Notetaker AI meetings</a></footer>
   <script type="module" src="./reel/install.js?v=20261207-windows-recovery"></script>
-  <script type="module" src="./record.js?v=20261221-toolbar"></script>
+  <script type="module" src="./record.js?v=20261223-capture-health"></script>
 </body>
 </html>

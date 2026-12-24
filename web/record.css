@@ -52,7 +52,7 @@ dialog label.inline { flex-direction: row; align-items: center; gap: 6px; }
 .draw-tools { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 #draw-preview { display: block; width: min(100%, calc(var(--draw-aspect, 1) * 53vh)); aspect-ratio: var(--draw-aspect, 1); margin: 12px auto 0; border-radius: 8px; background: var(--reel-media-black); cursor: crosshair; touch-action: none; }
 @media (max-width: 480px) { #region-edges { grid-template-columns: 1fr 1fr; } }
-#trim-video { width: 100%; max-height: 280px; background: var(--reel-media-black); border-radius: 8px; margin: 8px 0; }
+#trim-video, #play-video { width: 100%; max-height: 280px; background: var(--reel-media-black); border-radius: 8px; margin: 8px 0; }
 .trim-row { display: grid; grid-template-columns: 1fr auto 1fr auto; gap: 8px; align-items: end; }
 
 .toast { pointer-events: none; position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--reel-media-surface); color: var(--reel-media-text); padding: 10px 16px; border-radius: 10px; box-shadow: 0 6px 24px color-mix(in srgb, var(--reel-shadow-color) 25%, transparent); max-width: 90vw; z-index: 10; }

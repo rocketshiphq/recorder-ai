@@ -1,4 +1,5 @@
 """Entry recovery retries read-only observations, never entry actions."""
+import itertools
 import json
 import os
 import unittest
@@ -12,10 +13,11 @@ JOINED = dict(IDLE, in_call=True)
 
 
 class EntryObservationRecoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def run_entry(self, observations, *, timeout=10, provider='teams'):
+    async def run_entry(self, observations, *, timeout=10, provider='teams', join_not_before=None):
         self.now = 0
         self.page = MagicMock()
-        self.page.url = 'https://teams.microsoft.com/meet/123'
+        self.page.url = ('https://meet.google.com/abc-defg-hij' if provider == 'meet'
+                         else 'https://teams.microsoft.com/meet/123')
         self.page.goto = AsyncMock()
 
         async def wait(milliseconds):
@@ -25,14 +27,16 @@ class EntryObservationRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.callback = AsyncMock()
         self.observer = AsyncMock(side_effect=observations)
         self.click = AsyncMock(side_effect=[False, False, True])
+        self.named_click = AsyncMock(return_value=True)
         with patch('providers.time.monotonic', side_effect=lambda: self.now), \
              patch('providers.observe', self.observer), \
              patch('providers.click_first', self.click), \
+             patch('providers.click_named_button', self.named_click), \
              patch('providers.fill_first', AsyncMock()):
             await providers.prepare_and_join(self.page, {
                 'provider': provider, 'meeting_url': self.page.url,
                 'display_name': 'Test Bot', 'admission_timeout_seconds': timeout,
-            }, self.callback, lambda: False)
+            }, self.callback, lambda: False, join_not_before=join_not_before)
 
     def transient(self, message='Execution context was destroyed, most likely because of a navigation'):
         # Also exercises pure-unit fallback when Playwright is not installed.
@@ -62,6 +66,65 @@ class EntryObservationRecoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(message=message):
                 await self.run_entry([self.transient(message), JOINED, JOINED])
             self.click.assert_not_awaited()
+
+    async def test_meet_prejoin_read_errors_recover_while_holding_for_start(self):
+        for error in [self.transient('Frame has been detached'), self.transient('Frame got detached'),
+                      providers.PlaywrightTimeoutError('read timed out')]:
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(RuntimeError, '^human_action_required$'):
+                    await self.run_entry([error, IDLE, dict(IDLE, consent_gate=True)],
+                                         provider='meet', join_not_before=60)
+                self.assertEqual(self.now, 2)
+                self.page.goto.assert_awaited_once()
+                self.click.assert_not_awaited()
+                self.named_click.assert_not_awaited()
+                self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_meet_persistent_read_timeout_respects_original_admission_window(self):
+        with self.assertRaisesRegex(RuntimeError, '^join_not_available$'):
+            await self.run_entry(providers.PlaywrightTimeoutError('read timed out'), timeout=2.5,
+                                 provider='meet', join_not_before=60)
+        self.assertEqual(self.now, 2.5)
+        self.page.goto.assert_awaited_once()
+        self.click.assert_not_awaited()
+        self.named_click.assert_not_awaited()
+
+    async def test_meet_observation_retains_known_denial_or_gate_when_later_read_fails(self):
+        page = MagicMock(url='https://meet.google.com/abc-defg-hij', frames=[])
+        error = self.transient('Frame has been detached')
+        for text, gate, expected in [('Your request to join was denied', False, 'denied'),
+                                      ('Sign in to join', False, 'blocked'),
+                                      ('Ready to join?', True, 'consent_gate')]:
+            with self.subTest(text=text, gate=gate), \
+                 patch('providers.body_text', AsyncMock(return_value=text)), \
+                 patch('providers.notes_consent_gate', AsyncMock(return_value=gate)), \
+                 patch('providers.visible', AsyncMock(side_effect=([False, error] if gate else error))):
+                state = await providers.observe(page, 'meet', True)
+                self.assertTrue(state[expected])
+                self.assertFalse(state['in_call'])
+                if expected == 'denied':
+                    self.assertEqual(state['entry_denial_kind'], 'terminal')
+
+    async def test_meet_observation_propagates_recoverable_read_errors_only_during_entry(self):
+        page = MagicMock(url='https://meet.google.com/abc-defg-hij')
+        frame = MagicMock()
+        page.frames = [frame]
+        body = frame.locator.return_value
+        body.evaluate = AsyncMock(side_effect=self.transient())
+        with self.assertRaises(providers.PlaywrightError):
+            await providers.observe(page, 'meet', True)
+        with patch('providers.visible', AsyncMock(return_value=True)), \
+             patch('providers.notes_consent_gate', AsyncMock(return_value=False)):
+            self.assertTrue((await providers.observe(page, 'meet'))['in_call'])
+        for failing_helper in ['visible', 'notes_consent_gate']:
+            visible = AsyncMock(return_value=False)
+            consent = AsyncMock(return_value=False)
+            (visible if failing_helper == 'visible' else consent).side_effect = self.transient('Frame has been detached')
+            with self.subTest(helper=failing_helper), \
+                 patch('providers.body_text', AsyncMock(return_value='Ready to join?')), \
+                 patch('providers.visible', visible), patch('providers.notes_consent_gate', consent):
+                with self.assertRaises(providers.PlaywrightError):
+                    await providers.observe(page, 'meet', True)
 
     async def test_qa_retry_log_contains_only_fixed_metadata(self):
         with patch.dict(os.environ, {'BOT_DIAGNOSTICS': '1'}), patch('builtins.print') as printed:
@@ -143,6 +206,145 @@ class EntryObservationRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.click.await_count, 3)
         self.assertEqual([call.args for call in self.callback.await_args_list],
                          [('requesting_entry',), ('awaiting_admission',)])
+
+
+class MeetAdmissionRaceTests(unittest.IsolatedAsyncioTestCase):
+    request_denied = dict(IDLE, denied=True, entry_denial_kind='request')
+    terminal_denial = dict(IDLE, denied=True, entry_denial_kind='terminal')
+
+    async def run_meet(self, observations, *, timeout=20, authorization_error=None, authorized=True,
+                       redirect=False):
+        self.now = 0
+        self.page = MagicMock(url='https://meet.google.com/abc-defg-hij')
+        self.page.goto = AsyncMock()
+        self.callback = AsyncMock()
+        self.authorize = AsyncMock(side_effect=[None, None, authorization_error] if authorization_error else None)
+
+        async def wait(milliseconds):
+            self.now += milliseconds / 1000
+            if redirect and self.now >= 2:
+                self.page.url = 'https://meet.google.com/xyz-abcd-efg'
+
+        self.page.wait_for_timeout = AsyncMock(side_effect=wait)
+
+        async def click(*args, before_click=None):
+            if before_click:
+                await before_click()
+            return True
+
+        self.click = AsyncMock(side_effect=click)
+        self.observer = AsyncMock(side_effect=observations)
+        with patch('providers.time.monotonic', side_effect=lambda: self.now), \
+             patch('providers.observe', self.observer), \
+             patch('providers.click_named_button', self.click), \
+             patch('providers.click_first', AsyncMock(return_value=False)), \
+             patch('providers.fill_first', AsyncMock(return_value=False)):
+            await providers.prepare_and_join(self.page, {
+                'provider': 'meet', 'meeting_url': self.page.url,
+                'display_name': 'Test Bot', 'admission_timeout_seconds': timeout,
+            }, self.callback, lambda: False, authenticated_google=True,
+                authorize_entry=self.authorize if authorized else None)
+
+    def assert_single_request(self):
+        self.page.goto.assert_awaited_once()
+        self.click.assert_awaited_once()
+
+    async def test_denied_request_can_be_admitted_without_clicking_again(self):
+        await self.run_meet([IDLE, self.request_denied, self.request_denied, JOINED, JOINED])
+        self.assert_single_request()
+        self.assertEqual(self.authorize.await_count, 3)
+        self.assertEqual([call.args for call in self.callback.await_args_list], [('requesting_entry',), ('joined',)])
+
+    async def test_lobby_denial_then_admission_keeps_original_lobby_request(self):
+        await self.run_meet([IDLE, dict(IDLE, waiting=True), self.request_denied, JOINED, JOINED])
+        self.assert_single_request()
+        self.assertEqual(self.authorize.await_count, 4)
+        self.assertEqual([call.args for call in self.callback.await_args_list],
+                         [('requesting_entry',), ('awaiting_admission',), ('joined',)])
+
+    async def test_denial_during_first_admission_confirmation_is_observed_passively(self):
+        await self.run_meet([IDLE, JOINED, self.request_denied, JOINED, JOINED])
+        self.assert_single_request()
+        self.assertEqual(self.authorize.await_count, 3)
+        self.assertEqual(self.callback.await_args_list[-1].args, ('joined',))
+
+    async def test_only_consecutive_clean_admission_readings_count(self):
+        ambiguous = dict(JOINED, waiting=True)
+        await self.run_meet([IDLE, self.request_denied, JOINED, ambiguous, JOINED, JOINED])
+        self.assert_single_request()
+        self.assertEqual(self.observer.await_count, 6)
+        self.assertEqual(self.authorize.await_count, 3)
+
+    async def test_stable_denial_cannot_restart_the_grace_period(self):
+        with self.assertRaisesRegex(RuntimeError, '^denied$'):
+            await self.run_meet(itertools.chain([IDLE], itertools.repeat(self.request_denied)))
+        self.assert_single_request()
+        self.assertEqual(self.now, 6)
+        self.assertEqual(self.authorize.await_count, 2)
+        self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_grace_preserves_the_original_deadline(self):
+        with self.assertRaisesRegex(RuntimeError, '^denied$'):
+            await self.run_meet([IDLE, self.request_denied, JOINED], timeout=2.5)
+        self.assert_single_request()
+        self.assertEqual(self.now, 2.5)
+        self.assertEqual(self.authorize.await_count, 2)
+        self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_denial_before_click_and_without_authorizer_remains_terminal(self):
+        with self.assertRaisesRegex(RuntimeError, '^denied$'):
+            await self.run_meet([self.request_denied, JOINED, JOINED])
+        self.click.assert_not_awaited()
+        self.assertEqual(self.authorize.await_count, 1)
+        with self.assertRaisesRegex(RuntimeError, '^denied$'):
+            await self.run_meet([IDLE, self.request_denied, JOINED, JOINED], authorized=False)
+        self.assert_single_request()
+        self.authorize.assert_not_awaited()
+        self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_removal_hard_denial_and_consent_gates_stop_grace_immediately(self):
+        for terminal, result in [
+            (dict(JOINED, entry_denial_kind='terminal'), 'denied'),
+            (self.terminal_denial, 'denied'),
+            (dict(JOINED, consent_gate=True), 'human_action_required'),
+            (dict(JOINED, blocked=True, block_reason='provider_automation_blocked'), 'provider_automation_blocked'),
+        ]:
+            with self.subTest(terminal=terminal), self.assertRaisesRegex(RuntimeError, '^' + result + '$'):
+                await self.run_meet([IDLE, self.request_denied, terminal, JOINED, JOINED])
+            self.assert_single_request()
+            self.assertEqual(self.now, 2)
+            self.assertEqual(self.authorize.await_count, 2)
+            self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_revocation_after_admission_prevents_recording(self):
+        with self.assertRaisesRegex(RuntimeError, '^entry_authorization_failed$'):
+            await self.run_meet([IDLE, self.request_denied, JOINED, JOINED],
+                                authorization_error=RuntimeError('entry_authorization_failed'))
+        self.assert_single_request()
+        self.assertEqual(self.authorize.await_count, 3)
+        self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_redirect_cannot_admit_a_different_room(self):
+        with self.assertRaisesRegex(RuntimeError, '^denied$'):
+            await self.run_meet([IDLE, self.request_denied, JOINED, JOINED], redirect=True)
+        self.assert_single_request()
+        self.assertEqual(self.authorize.await_count, 2)
+        self.callback.assert_awaited_once_with('requesting_entry')
+
+    async def test_meet_refusal_classification_preserves_hard_denials_and_removal(self):
+        page = MagicMock(url='https://meet.google.com/abc-defg-hij', frames=[])
+        for text, expected in [
+            ('Your request to join was denied', 'request'),
+            ('You can’t join this video call', 'request'),
+            ('Meeting link expired', 'terminal'),
+            ("You've been removed from the meeting", 'terminal'),
+            ('Meeting has ended', 'terminal'),
+            ('Your request to join was denied. You were removed from this meeting.', 'terminal'),
+        ]:
+            with self.subTest(text=text), patch('providers.body_text', AsyncMock(return_value=text)), \
+                 patch('providers.visible', AsyncMock(return_value=False)):
+                state = await providers.observe(page, 'meet')
+                self.assertEqual(state['entry_denial_kind'], expected)
 
 
 if __name__ == '__main__':

@@ -64,10 +64,9 @@ public enum MeetingSetupJoining {
              !manuallyPaused(owner: owner, defaults: defaults))
     }
 
-    /// Standing consent remains essential when inheriting an existing approved cloud setup.
-    public static func allowsAutomaticJoining(localOptIn: Bool, localFirstApproved: Bool,
-                                              standingConsent: Bool, manuallyPaused: Bool) -> Bool {
-        standingConsent && !manuallyPaused && (localOptIn || localFirstApproved)
+    /// Calendar sync and standing recording consent never authorize browser entry.
+    public static func allowsLocalEntry(confirmed: Bool, automatic: Bool) -> Bool {
+        confirmed && !automatic
     }
 }
 

@@ -98,6 +98,7 @@ final class AttendedMeetingMonitor {
     }
 
     convenience init(model: AppModel, canOffer: @escaping () -> Bool) {
+        var lastTeamsCheck = Date.distantPast
         self.init(environment: Environment(
             preferences: { (model.detectAttendedCalls, false) },
             enableAutoStart: {},
@@ -115,11 +116,31 @@ final class AttendedMeetingMonitor {
             discover: {
                 let calls = await ActiveMeetingDetector.currentAttendedMeetings()
                 let coordinator = MeetingJoinCoordinator.shared
-                if calls.count == 1, let call = calls.first, let owner = model.account?.userID, !model.isBusy,
+                // Only check the cloud feed while an attended call is present; do not depend
+                // on the calendar window being open or reminder scheduling being enabled.
+                let now = Date()
+                let hasTeamsMeeting = coordinator.visibleCloudMeetings.contains {
+                    $0.platform == .teams && $0.start <= now && now < $0.end
+                }
+                let checkTeams = model.account != nil && (hasTeamsMeeting ||
+                    (calls.isEmpty && now.timeIntervalSince(lastTeamsCheck) >= 10))
+                if checkTeams { lastTeamsCheck = now }
+                let teamsCalls = checkTeams ? await ActiveMeetingDetector.currentAttendedTeamsMeetings() : []
+                let attended = calls + teamsCalls
+                if attended.count == 1, let call = attended.first, let owner = model.account?.userID, !model.isBusy,
                    !coordinator.busy, model.detectAttendedCalls {
-                    let meetings = coordinator.visibleCloudMeetings.filter { call.matches($0.calendarInvitation) }
-                    if meetings.count == 1, let meeting = meetings.first, meeting.shouldNotifyOfFailure(at: Date()) {
-                        Notifier.shared.offerLocalNotes(for: meeting, owner: owner)
+                    let accountGeneration = model.accountGeneration
+                    await coordinator.refreshAttendedStatusIfNeeded()
+                    guard model.accountGeneration == accountGeneration, model.account?.userID == owner,
+                          !model.isBusy, !coordinator.busy, model.detectAttendedCalls else { return [] }
+                    let meetings = coordinator.visibleCloudMeetings.filter {
+                        call.matches($0.calendarInvitation) && $0.start <= Date() && Date() < $0.end
+                    }
+                    if meetings.count == 1, let meeting = meetings.first, meeting.captureNotice(at: Date()) != nil,
+                       await ActiveMeetingDetector.revalidate(call, requireActiveAtEnd: true),
+                       model.accountGeneration == accountGeneration, model.account?.userID == owner,
+                       !model.isBusy, !coordinator.busy, model.detectAttendedCalls {
+                        await Notifier.shared.offerCloudStatus(for: meeting, owner: owner)
                     }
                 }
                 // A scheduled bot may still be requesting entry. Do not offer a second recorder

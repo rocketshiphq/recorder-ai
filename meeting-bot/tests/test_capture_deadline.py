@@ -154,6 +154,7 @@ class CaptureDeadlineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, 0)
         self.assertEqual(joins[0]['admission_timeout_seconds'], 80)
         self.assertEqual(durations, [42])  # 100 - 20 startup - 30 admission - 1 recorder check - 7 callback
+        run.callback.assert_any_await('recording', heartbeat_enabled=True)
         self.assertLess(stopped.index('recorder'), stopped.index('browser'))
         self.assertLess(stopped.index('browser'), stopped.index('upload'))
         browser.close.assert_awaited_once()
