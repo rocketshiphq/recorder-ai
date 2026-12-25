@@ -141,6 +141,14 @@ test("the display picker limits only explicit Window mode and preserves other ca
     assert.equal(options[2].video.displaySurface, "window");
     assert.equal(options[2].systemAudio, "exclude");
     assert.equal(options[2].windowAudio, "window");
+    assert.equal(options[2].audioSelection, "preferred");
+    assert.equal(options[1].audioSelection, undefined);
+    await pickDisplay({ mode: "screen", fps: 30, audio: "systemOnly" });
+    assert.equal(options[4].audioSelection, "preferred");
+    await pickDisplay({ mode: "window", fps: 30, audio: "micOnly" }, { windowOnly: true });
+    assert.equal(options[5].audioSelection, undefined);
+    assert.equal(options[5].windowAudio, "exclude");
+    assert.equal(options[5].audio, false);
     assert.equal(options[3].video.displaySurface, undefined);
     assert.equal(options[3].systemAudio, "include");
   } finally {

@@ -28,6 +28,8 @@ export async function pickDisplay(settings, { tabOnly = false, windowOnly = fals
     ...(controller && { controller }),
     video,
     audio: wantsSystem ? { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+    // This hint can preselect sound where supported. The picker still owns consent.
+    ...(wantsSystem && !tabOnly && ["screen", "window"].includes(settings.mode) && { audioSelection: "preferred" }),
     systemAudio: wantsSystem && !tabOnly && !windowOnly ? "include" : "exclude",
     ...(windowOnly && { windowAudio: wantsSystem ? "window" : "exclude" }),
     selfBrowserSurface: "exclude",

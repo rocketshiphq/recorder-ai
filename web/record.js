@@ -14,7 +14,7 @@ import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 import { Library, Publisher, APP } from "./reel/publisher.js?v=20261217-shared-transcript";
-import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261223-capture-start";
+import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261224-window-sound";
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
 import { createPreview } from "./reel/preview.js?v=20261029-windows1";
@@ -80,6 +80,12 @@ if (screenEntry) {
   settings.cameraEnabled = query.get("camera") === "on";
   settings.audio = tabAudioMode(query.get("mic") === "on", query.get("sound") === "on");
 }
+// Use the window default only until the user makes an explicit audio choice.
+let useWindowAudioDefault = !screenEntry && !tabEntry && !savedSettings.audio;
+function applyAudioDefault() {
+  if (useWindowAudioDefault) settings.audio = settings.mode === "window" ? "micAndSystem" : "micOnly";
+}
+applyAudioDefault();
 let sharePreferenceGeneration = 0, copyPreferenceGeneration = 0;
 function saveSettings(...keys) {
   if (keys.includes("autoUpload") && !settings.autoUpload) sharePreferenceGeneration++;
@@ -549,6 +555,16 @@ async function start({ reuse = false, streamId = null } = {}) {
           }
         }
         catch (e) { return bail(e && e.name === "NotAllowedError" ? null : "Couldn't start screen capture: " + e.message); }
+      }
+      // Check the returned stream before opening devices or starting the countdown.
+      if (!meetingMode && !tabOnly && C.usesSystem(s.audio) &&
+          R.display?.getVideoTracks()[0]?.getSettings().displaySurface === "window" &&
+          !R.display.getAudioTracks().some(track => track.readyState === "live")) {
+        const consequence = C.usesMic(s.audio) ? "Only your microphone can be recorded." : "The recording will be silent.";
+        if (!window.confirm("Window sound wasn’t shared. " + consequence +
+            "\n\nChoose Cancel to try again with audio sharing on, or OK to continue without window sound.")) {
+          return bail("Choose the window again and turn on audio sharing if available.");
+        }
       }
       // Open the native share picker before requesting camera permission or creating
       // the PiP bubble. Those windows can steal focus and prevent the picker appearing.
@@ -1041,7 +1057,16 @@ function bindSettings() {
   const sel = { mode: "mode", background: "cameraBackground", bubble: "bubbleSize", audio: "audio", quality: "quality" };
   for (const [id, key] of Object.entries(sel)) {
     $(id).value = settings[key];
-    $(id).addEventListener("change", () => { settings[key] = $(id).value; saveSettings(key); refreshForm(); });
+    $(id).addEventListener("change", () => {
+      settings[key] = $(id).value;
+      if (key === "audio") useWindowAudioDefault = false;
+      if (key === "mode") {
+        applyAudioDefault();
+        $("audio").value = settings.audio;
+      }
+      saveSettings(key);
+      refreshForm();
+    });
   }
   $("fps").value = String(settings.fps);
   $("fps").addEventListener("change", () => { settings.fps = parseInt($("fps").value, 10); saveSettings("fps"); });
@@ -1111,9 +1136,10 @@ function refreshForm() {
   const windowOnly = !meeting && mode === "window";
   $("recording-intro").hidden = tabEntry || windowOnly;
   $("window-picker-help").hidden = !windowOnly && !(screenEntry && !meeting && mode === "screen");
-  if (screenEntry) $("window-picker-help").textContent = windowOnly
-    ? "Press Record, then choose the window to share in your browser."
-    : "To switch tabs while recording, share the browser window or your entire screen.";
+  $("window-picker-help").textContent = (windowOnly
+    ? "Press Record, then choose the window to share."
+    : "To switch tabs while recording, share the browser window or your entire screen.") +
+    (C.usesSystem(settings.audio) ? " Keep audio sharing on in the picker to include computer sound." : "");
   $("start").textContent = meeting ? "Start meeting recording" : extensionEntry ? "Start recording the selected tab" : tabEntry ? "Choose a tab to record" : windowOnly ? "Record" : "Start recording";
   const audioSource = tabEntry ? "tab audio" : windowOnly ? "window audio" : "system audio";
   $("audio").options.namedItem("mic-tab-audio").textContent = `Microphone + ${audioSource}`;
