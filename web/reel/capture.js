@@ -172,13 +172,21 @@ export class CaptureSession {
         try {
           if (this.audioReader !== reader) break;
           const frames = value.numberOfFrames;
-          if (this.phase === "recording" && this.events.onAudio) this.events.onAudio(value);
-          if (this.audioPendingFrames + frames > value.sampleRate * 2) {
-            throw new Error("Audio processing cannot keep up. Try a lower video quality.");
+          const audioPhase = this.phase, audioTime = performance.now() / 1000;
+          const limit = value.sampleRate * 2;
+          if (this.audioPendingFrames + frames > limit) {
+            // Buffered reads resolve as microtasks. Give queued worker acknowledgments
+            // one task turn after a renderer stall, without sending above the cap.
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (this.audioReader !== reader) break;
+            if (this.audioPendingFrames + frames > limit) {
+              throw new Error("Audio processing cannot keep up. Try a lower video quality.");
+            }
           }
+          if (audioPhase === "recording" && this.phase === "recording" && this.events.onAudio) this.events.onAudio(value);
           this.audioPendingFrames += frames;
           // TrackProcessor PTS uses the page's monotonic clock, not AudioContext.currentTime's local origin.
-          try { this.worker.postMessage({ type: "audio", data: value, audioTime: performance.now() / 1000, audioPhase: this.phase }, [value]); }
+          try { this.worker.postMessage({ type: "audio", data: value, audioTime, audioPhase }, [value]); }
           catch (e) { this.audioPendingFrames -= frames; throw e; }
           transferred = true;
         } finally { if (!transferred) value.close(); }

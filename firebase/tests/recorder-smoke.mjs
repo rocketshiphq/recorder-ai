@@ -296,7 +296,7 @@ async function startRecording(page) {
   return { ok, r, pipPage };
 }
 
-let firstShare = null, secondShare = null;
+let firstShare = null, secondShare = null, blurShare = null;
 try {
   console.log(`recorder smoke: ${CHANNEL}${HEADED ? " (headed)" : ""}, backend ${PROD ? "PRODUCTION" : "emulators"}`);
   let page = await openRecorder();
@@ -448,7 +448,7 @@ try {
   check("video.mp4 uploaded and meta lists it", await until(async () => { const m = await meta(r.shareID); return m.playback.mp4 && m.download === "video.mp4"; }, 60000), JSON.stringify(await meta(r.shareID)).slice(0, 300));
   check("ordinary transcript and summary finish publishing after local processing", await until(async () => {
     const m = await meta(r.shareID);
-    return m.transcriptStatus === "ready" && m.summary?.includes("Extractive summary") &&
+    return m.transcriptStatus === "ready" && m.summary === "Transcript excerpt — The recorder integration fixture verifies transcript publishing." &&
       (await fetchObj(r.shareID, C.File.transcriptJSON)).ok && (await fetchObj(r.shareID, C.File.transcriptText)).ok;
   }, 30000));
   const m1 = await meta(r.shareID);
@@ -665,7 +665,9 @@ try {
     // separately exercises the normal 30 fps profile. Keep overload guards on.
     await configure(page, { mode: "camera", camera: true, audio: "micOnly", background: "blur", fps: 24 });
     const third = await startRecording(page);
+    blurShare = third.r?.shareID;
     check("camera-only recording with blur started", third.ok);
+    if (!third.ok) throw new Error("Camera recording with blur did not start");
     const effectState = await page.evaluate(() => {
       const s = window.__reel.state();
       return { phase: s.phase, effect: !!s.camEffect, toast: document.getElementById("toast").textContent };
@@ -676,20 +678,27 @@ try {
       error: window.__reel.lastCaptureError }));
     if (beforeRestart.phase !== "recording") throw new Error("Camera recording stopped before Restart: " + JSON.stringify(beforeRestart));
     await page.locator("#restart").click();
-    check("restart begins a new recording", await until(() => page.evaluate((old) => {
+    const restarted = await until(() => page.evaluate((old) => {
       const s = window.__reel.state(); return s.phase === "recording" && s.recording.id !== old;
-    }, third.r.id), 20000));
+    }, third.r.id), 20000);
+    check("restart begins a new recording", restarted);
+    if (!restarted) throw new Error("Camera recording did not restart");
     check("restart discarded the first take", (await page.evaluate((id) => window.__reel.library.get(id), third.r.id)) === null);
     const take2 = await page.evaluate(() => ({ id: window.__reel.state().recording.id, shareID: window.__reel.state().recording.shareID }));
+    blurShare = take2.shareID;
     await sleep(5000);
     await page.locator("#stop").click();
-    check("camera-only take uploaded", await until(async () => (await meta(take2.shareID)).playback?.mp4, 60000));
+    const uploaded = await until(async () => (await meta(take2.shareID)).playback?.mp4, 60000);
+    check("camera-only take uploaded", uploaded);
+    if (!uploaded) throw new Error("Camera recording upload timed out before MP4 playback was available");
     const cm = await download(take2.shareID, C.File.video);
     const cp = cm ? ffprobe(cm) : { streams: [] };
     if (cm) frame(cm, "camera-blur");
     check("camera-only video.mp4 is H.264 1280x720", cp.streams.some((s) => s.codec_name === "h264" && s.width === 1280 && s.height === 720), JSON.stringify(cp.streams));
     await page.evaluate(async (id) => { await window.__reel.publisher.delete(window.__reel.library.get(id)); }, take2.id);
-    check("camera-only take deleted", (await fetchObj(take2.shareID, C.File.meta)).status === 404);
+    const deleted = (await fetchObj(take2.shareID, C.File.meta)).status === 404;
+    check("camera-only take deleted", deleted);
+    if (deleted) blurShare = null;
   }
 
   // ---- 5c. select and verify a real cropped capture of the synthetic shared tab.
@@ -858,7 +867,7 @@ try {
   await writeFile(path.join(OUT, "results.json"), JSON.stringify({ channel: CHANNEL, prod: PROD, passes, failures, results }, null, 1)).catch(() => {});
   await browser.close();
   server.close();
-  if (firstShare || secondShare) console.log("NOTE: leftover share IDs (clean up):", firstShare, secondShare);
+  if (firstShare || secondShare || blurShare) console.log("NOTE: leftover share IDs (clean up):", firstShare, secondShare, blurShare);
   console.log(`\n${passes} passed, ${failures} failed`);
   process.exit(failures ? 1 : 0);
 }

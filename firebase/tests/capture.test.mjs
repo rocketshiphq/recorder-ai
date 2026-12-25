@@ -174,3 +174,56 @@ test("ended video tracks are rejected before constructing a media processor", as
   live.readyState = "ended";
   assert.throws(() => capture.assertVideoSourcesLive(), /The camera stopped/);
 });
+
+test("a burst of buffered audio lets queued worker replies drain before reporting overload", async () => {
+  const { capture, errors } = session();
+  const blocks = Array.from({ length: 128 }, () => audio());
+  // A busy renderer resumes with one second already in flight and a full reader.
+  capture.audioPendingFrames = 48000;
+  const stream = new ReadableStream({ start(c) { blocks.forEach(b => c.enqueue(b)); c.close(); } });
+  capture.audioReader = stream.getReader();
+  const sent = [];
+  capture.worker = { postMessage({ data }) {
+    assert.ok(capture.audioPendingFrames <= 96000);
+    sent.push(data);
+  } };
+  setTimeout(() => capture.onWorker({ type: "audio-consumed", frames: 48000 }), 0);
+  await capture.pumpAudio(capture.audioReader);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(sent, blocks);
+  assert.equal(capture.audioPendingFrames, 128 * 480);
+});
+
+test("stop during an audio backlog closes the waiting block without forwarding it", async () => {
+  const { capture, errors } = session();
+  const block = audio();
+  capture.audioPendingFrames = 96000;
+  capture.audioReader = new ReadableStream({ start(c) { c.enqueue(block); } }).getReader();
+  capture.worker = { postMessage() { assert.fail("late audio"); } };
+  const stopped = new Promise(resolve => setTimeout(() => resolve(capture.stopAudio()), 0));
+  capture.audioPump = capture.pumpAudio(capture.audioReader);
+  await stopped;
+  assert.equal(block.closed, 1);
+  assert.deepEqual(errors, []);
+});
+
+test("resuming during backlog recovery cannot turn paused audio into recording audio", async () => {
+  const { capture, errors } = session();
+  const block = audio();
+  capture.phase = "paused";
+  capture.audioPendingFrames = 96000;
+  capture.events.onAudio = () => assert.fail("no paused audio in live output");
+  capture.audioReader = new ReadableStream({ start(c) { c.enqueue(block); c.close(); } }).getReader();
+  const sent = [];
+  capture.worker = { postMessage(message) { sent.push(message); } };
+  let resumedAt;
+  setTimeout(() => {
+    resumedAt = performance.now() / 1000;
+    capture.phase = "recording";
+    capture.onWorker({ type: "audio-consumed", frames: 480 });
+  }, 0);
+  await capture.pumpAudio(capture.audioReader);
+  assert.deepEqual(errors, []);
+  assert.equal(sent[0].audioPhase, "paused");
+  assert.ok(sent[0].audioTime <= resumedAt);
+});
