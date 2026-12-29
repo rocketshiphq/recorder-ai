@@ -221,6 +221,29 @@ public enum MeetingLinkParser {
         return true
     }
 
+    /// A Teams Free launcher is only a redirect from an already authorized invitation.
+    private static func matchesTeamsLauncher(_ actual: URLComponents, source: URLComponents) -> Bool {
+        guard source.host == "teams.live.com", let invitation = source.percentEncodedQueryItems,
+              invitation.count == 1, invitation[0].name == "p",
+              let token = invitation[0].value, !token.isEmpty,
+              actual.percentEncodedHost == "teams.live.com", actual.port == nil, actual.fragment == nil,
+              actual.percentEncodedPath == "/dl/launcher/launcher.html",
+              let items = actual.queryItems, items.count == 7,
+              items.first(where: { $0.name == "type" })?.value == "meet",
+              let id = items.first(where: { $0.name == "deeplinkId" })?.value, UUID(uuidString: id) != nil,
+              ["directDl", "msLaunch", "enableMobilePage", "suppressPrompt"].allSatisfy({ key in
+                  items.first(where: { $0.name == key })?.value == "true"
+              }),
+              let nested = items.first(where: { $0.name == "url" })?.value,
+              nested.hasPrefix("/_#/meet/"),
+              let route = URLComponents(string: String(nested.dropFirst(3)), encodingInvalidCharacters: false),
+              route.fragment == nil, route.percentEncodedPath == source.percentEncodedPath,
+              let query = route.percentEncodedQueryItems, query.count == 2,
+              query.first(where: { $0.name == "anon" })?.value == "true",
+              query.first(where: { $0.name == "p" })?.value == token else { return false }
+        return true
+    }
+
     /// A provider page must be the sole top-level page and match the authorized URL.
     public static func matchesObservedPage(_ pages: [String], expected: MeetingLink) -> Bool {
         guard pages.count == 1 else { return false }
@@ -229,6 +252,7 @@ public enum MeetingLinkParser {
               let wanted = URLComponents(url: expected.url, resolvingAgainstBaseURL: false),
               let actual = URLComponents(string: pages[0]), actual.scheme?.lowercased() == "https",
               actual.user == nil, actual.password == nil, actual.port == nil || actual.port == 443 else { return false }
+        if expected.platform == .teams, matchesTeamsLauncher(actual, source: wanted) { return true }
         if expected.platform == .googleMeet { return matchesGoogleMeetPage(pages[0], expected: wanted) }
         if let observed = parse(pages[0]), observed.platform == expected.platform,
            wanted.host == actual.host?.lowercased(),

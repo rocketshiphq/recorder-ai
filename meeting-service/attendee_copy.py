@@ -83,12 +83,33 @@ def _saved_receipt(state, drive):
     return state['receipt']
 
 
+def _recipient_status(delivered, unidentified, refused):
+    """Count anonymous Meet endpoints separately from confirmed Drive refusals."""
+    unresolved = unidentified + refused
+    if not delivered:
+        status = 'no_verified_attendees'
+    else:
+        status = 'partially_delivered' if unresolved else 'delivered'
+    result = _status(status, delivered_count=delivered, unresolved_count=unresolved)
+    if unresolved:
+        result.update(unidentified_endpoint_count=unidentified, refused_count=refused)
+    return result
+
+
 def _attendance_unavailable(state, wait, reason):
     delivered = len(state.get('delivered', ()))
     if delivered:
         _verify_saved_permissions(state, DriveCopy(state['source']['owner']))
-        return _retry_result(_status('partially_delivered', delivered_count=delivered,
-                                     unresolved_count=len(state.get('unavailable', ())) + 1), wait)
+        # An unavailable audit is a failed lookup, not another unidentified attendee.
+        refused = len(state.get('unavailable', ()))
+        unidentified = state.get('unidentified_endpoint_count')
+        if unidentified is None:
+            # Older delivery records did not retain the most recent attendance counts.
+            result = _status('partially_delivered', delivered_count=delivered, unresolved_count=refused,
+                             refused_count=refused)
+        else:
+            result = _recipient_status(delivered, unidentified, refused)
+        return _retry_result({**result, 'status': 'partially_delivered', 'reason': reason}, wait)
     return _retry_result(_status('attendance_unavailable', reason=reason), wait)
 
 
@@ -127,7 +148,7 @@ def deliver_copy(store, occurrence, *, source, resolve, drive, open_media, title
             raise CopyConflict('Google reporting identified a different conference')
         recipients = sorted((set(emails) - {owner}) | set(state.get('recipients', ())))
         if not recipients:
-            result = _status('no_verified_attendees', delivered_count=0, unresolved_count=len(unresolved))
+            result = _recipient_status(0, len(unresolved), 0)
             if recheck:
                 return {**result, 'retryable': True}
             save(receipt=result)
@@ -136,7 +157,8 @@ def deliver_copy(store, occurrence, *, source, resolve, drive, open_media, title
         if not file_id:
             fence()
             file_id = drive.file_id()
-        state = save(source=source, file_id=file_id, recipients=recipients, conference_id=conference_id)
+        state = save(source=source, file_id=file_id, recipients=recipients, conference_id=conference_id,
+                     unidentified_endpoint_count=len(unresolved))
         if state.get('uploaded'):
             _verify_saved_permissions(state, drive)
         else:
@@ -159,9 +181,7 @@ def deliver_copy(store, occurrence, *, source, resolve, drive, open_media, title
             except RecipientUnavailable:
                 unavailable.append(email)
             save(delivered=delivered, unavailable=unavailable, grant_attempt=None)
-        count = len(unresolved) + len(unavailable)
-        status = 'partially_delivered' if count and delivered else 'no_verified_attendees' if count else 'delivered'
-        receipt = _status(status, delivered_count=len(delivered), unresolved_count=count)
+        receipt = _recipient_status(len(delivered), len(unresolved), len(unavailable))
         if recheck:
             return {**receipt, 'retryable': True}
         save(receipt=receipt)
@@ -177,15 +197,18 @@ def deliver_copy(store, occurrence, *, source, resolve, drive, open_media, title
 
 class DriveCopy:
     def __init__(self, owner):
-        import httplib2
+        from googleapiclient.http import build_http
         from calendar_meetings import GoogleCalendarFactory
         from google_auth_httplib2 import AuthorizedHttp
         from googleapiclient.discovery import build
 
         self.owner = owner.lower()
         credential = GoogleCalendarFactory._credentials(['https://www.googleapis.com/auth/drive.file']).with_subject(owner)
+        # Drive returns 308 Resume Incomplete between chunks, without a redirect URL.
+        transport = build_http()
+        transport.timeout = 25
         self.drive = build('drive', 'v3', cache_discovery=False,
-                           http=AuthorizedHttp(credential, http=httplib2.Http(timeout=25)))
+                           http=AuthorizedHttp(credential, http=transport))
 
     def file_id(self):
         ids = self.drive.files().generateIds(count=1, space='drive').execute().get('ids')
@@ -407,7 +430,7 @@ def local_copy(store, owner, owner_id, request):
     if owner not in emails:
         return _attendance_unavailable(state, wait, 'owner_attendance_unverified')
     if not state.get('file_id') and not set(emails) - {owner}:
-        return _retry_result(_status('no_verified_attendees', delivered_count=0, unresolved_count=len(unresolved)), wait)
+        return _retry_result(_recipient_status(0, len(unresolved), 0), wait)
     # Once the Drive copy exists, late audit rows only need new permissions.
     # The original private staging object is no longer needed.
     if state.get('uploaded') is True:
@@ -471,7 +494,7 @@ def cloud_copy(store, record, event):
     except AttendanceUnavailable:
         return _attendance_unavailable(state, wait, 'provider_attendance_unverified')
     if not state.get('file_id') and not set(emails) - {owner}:
-        return _retry_result(_status('no_verified_attendees', delivered_count=0, unresolved_count=len(unresolved)), wait)
+        return _retry_result(_recipient_status(0, len(unresolved), 0), wait)
     if selected_calendar_ids(store, owner, record['owner_id']) != target['selected_ids']:
         raise CopyConflict('Calendar selection changed before the media copy was shared')
     if state.get('uploaded') is True:

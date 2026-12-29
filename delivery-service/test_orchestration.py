@@ -824,13 +824,19 @@ class SharedNotesTests(OrchestrationTests):
         self.assertEqual(self.get('/delivery/meetings').json['meetings'], [])
         self.assertEqual(self.get('/delivery/meetings/' + note_id).status_code, 404)
 
+    def test_partial_labels_without_coverage_still_identify_unknown_turns(self):
+        from app import format_transcript
+        turns = [dict(start=0, text='First', speaker_name='Rina', speaker_source='google_meet_caption',
+                      speaker_match='caption_text_match'), dict(start=1, text='Second')]
+        self.assertEqual(format_transcript(turns), '[00:00:00] Rina: First\n[00:00:01] Speaker unknown: Second')
+
     def test_speaker_names_reach_shared_note_and_notion_without_changing_segments(self):
         meet = {'speaker_source':'google_meet_caption', 'speaker_match':'caption_text_match'}
         self.payload['segments'] = [
-            {'start':0, 'end':1, 'text':'First turn', 'speaker_name':'Rina', **meet,
+            {'start':0, 'end':1, 'text':'First turn', 'speaker_name':'Rina', 'speaker_roster_name':'Rina Patel', **meet,
              'speaker_attribution':'partial', 'speaker_coverage':0.5},
             {'start':1, 'end':2, 'text':'No matching caption'},
-            {'start':2, 'end':3, 'text':'Invalid label', 'speaker_name':'Other\nName', **meet},
+            {'start':2, 'end':3, 'text':'[00:00:02] Invalid label', 'speaker_name':'Other\nName', **meet},
             {'start':3, 'end':4, 'text':'Second platform', 'speaker_name':'Irene',
              'speaker_source':'teams_caption', 'speaker_match':'caption_text_match'},
         ]
@@ -840,8 +846,8 @@ class SharedNotesTests(OrchestrationTests):
         self.assertEqual(result.status_code, 200, result.json)
         note_id = result.json['notes_url'].split('/')[-1]
         expected = ('Speaker identification is partial. Names are platform display labels. Timings are approximate.\n\n'
-                    'Rina: First turn\nSpeaker unknown: No matching caption\n'
-                    'Speaker unknown: Invalid label\nIrene: Second platform')
+                    '[00:00:00] Rina Patel: First turn\n[00:00:01] Speaker unknown: No matching caption\n'
+                    '[00:00:02] Speaker unknown: Invalid label\n[00:00:03] Irene: Second platform')
         note = self.get('/delivery/meetings/' + note_id).json['meeting']
         self.assertEqual(note['transcript_text'], expected)
         self.assertEqual(note['segments'], self.payload['segments'])
@@ -862,7 +868,7 @@ class SharedNotesTests(OrchestrationTests):
         note_id = result.json['notes_url'].split('/')[-1]
         note = self.get('/delivery/meetings/' + note_id).json['meeting']
         self.assertEqual(note['transcript_text'], 'Speaker identification unavailable for this recording.\n\n'
-                         'Speaker unknown: First turn\nSpeaker unknown: Second turn')
+                         '[00:00:00] Speaker unknown: First turn\n[00:00:01] Speaker unknown: Second turn')
         self.assertEqual(note['segments'], self.payload['segments'])
 
     def test_only_invalid_speaker_names_keep_unlabelled_transcript(self):
@@ -881,7 +887,8 @@ class SharedNotesTests(OrchestrationTests):
         self.assertEqual(result.status_code, 200, result.json)
         note_id = result.json['notes_url'].split('/')[-1]
         note = self.get('/delivery/meetings/' + note_id).json['meeting']
-        self.assertEqual(note['transcript_text'], 'First\nline\n  Spaced text \nLast line\nAttendee\nNo match')
+        self.assertEqual(note['transcript_text'], '[00:00:00] First\nline\n[00:00:01] Spaced text\n'
+                         '[00:00:02] Last line\n[00:00:03] Attendee\n[00:00:04] No match')
 
     def test_manual_only_owner_and_list_before_complete(self):
         self.assertEqual(self.get('/delivery/meetings').json['meetings'], [])

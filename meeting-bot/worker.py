@@ -225,9 +225,6 @@ class Run:
                     pass
 
     def upload(self, root):
-        # Cloud Notetaker stores only the meeting audio. Legacy MP4s remain
-        # readable by the meeting service, but new worker executions do not
-        # create or upload video.
         types = {'system-audio.wav': 'audio/wav',
                  'transcript.json': 'application/json', 'transcript.txt': 'text/plain',
                  'summary.json': 'application/json'}
@@ -252,6 +249,16 @@ class Run:
                     }
             except Exception:
                 pass
+        # A video failure must never invalidate a healthy audio recording or notes.
+        video = root / 'recording.mp4'
+        if self.p.get('capture_video') is True and video.is_file() and video.stat().st_size:
+            try:
+                blob = self.bucket.blob(self.p['output_prefix'] + video.name)
+                blob.upload_from_filename(str(video), content_type='video/mp4', if_generation_match=0, timeout=300)
+                self.artifacts[video.name] = {'gcs_uri': 'gs://' + self.p['output_bucket'] + '/' + blob.name,
+                                            'size_bytes': video.stat().st_size, 'content_type': 'video/mp4'}
+            except Exception:
+                print(json.dumps({'execution_id': self.p['execution_id'], 'status': 'video_upload_failed'}), flush=True)
         return self.artifacts
 
 
@@ -454,7 +461,7 @@ async def execute(run, root):
     media = None
     recording = None
     recording_ready = False
-    caption_capture = None
+    caption_capture = video_capture = None
     browser = None
     profile_lock = None
     page = None
@@ -463,8 +470,10 @@ async def execute(run, root):
     stage = 'media_start'
 
     async def finish_recording():
-        nonlocal caption_capture
+        nonlocal caption_capture, video_capture
         ended = time.monotonic()
+        if video_capture:
+            video_capture.closing = True
         stop_process(recording)
         if caption_capture is not None:
             capture, caption_capture = caption_capture, None
@@ -472,6 +481,11 @@ async def execute(run, root):
                 await capture.finish(root, ended)
             except Exception:
                 pass
+
+        if video_capture:
+            video, video_capture = video_capture, None
+            if not await video.finish():
+                print(json.dumps({'execution_id': run.p['execution_id'], 'status': 'video_unavailable'}), flush=True)
 
     try:
         capture_remaining(run.p)
@@ -561,6 +575,9 @@ async def execute(run, root):
                         stage = 'recording_start'
                         recording = start_recording(root)
                         recording_started = time.monotonic()
+                        if run.p.get('capture_video') is True:
+                            from meeting_video import MeetingVideo
+                            video_capture = MeetingVideo(page, run.p['meeting_url'], root, recording_started)
                         if run.p.get('provider') in CAPTION_SOURCES:
                             try:
                                 caption_capture = CaptionCapture(page, run.p['provider'], run.p['execution_id'],

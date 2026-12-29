@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CaptureSession, pickDisplay } from "../../web/reel/capture.js";
+import { CaptureSession, openMic, pickDisplay } from "../../web/reel/capture.js";
 import { meetingSettings } from "../../web/reel/core.js";
 
 function session() {
@@ -11,6 +11,25 @@ function session() {
 function audio(frames = 480) {
   return { numberOfFrames: frames, sampleRate: 48000, closed: 0, close() { this.closed++; } };
 }
+
+test("microphone noise suppression is configurable without changing the preferred device or other audio constraints", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const requests = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaDevices: {
+    getUserMedia: async constraints => { requests.push(constraints); return {}; },
+  } } });
+  try {
+    await openMic("preferred-mic", false);
+    await openMic("preferred-mic", true);
+    assert.deepEqual(requests.map(({ audio }) => audio), [
+      { deviceId: { exact: "preferred-mic" }, echoCancellation: true, noiseSuppression: false, autoGainControl: true },
+      { deviceId: { exact: "preferred-mic" }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    ]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  }
+});
 
 test("pause discards queued ticks and accepts the matching encoder time", () => {
   const { capture } = session();
@@ -173,6 +192,32 @@ test("ended video tracks are rejected before constructing a media processor", as
   assert.doesNotThrow(() => capture.assertVideoSourcesLive());
   live.readyState = "ended";
   assert.throws(() => capture.assertVideoSourcesLive(), /The camera stopped/);
+});
+
+test("a screen track that ends during processor construction returns a retryable source error", async () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "MediaStreamTrackProcessor");
+  let state = "live", processorCalls = 0;
+  const track = {
+    get readyState() { return state; },
+    getSettings() { return { width: 640, height: 480 }; },
+    stop() { state = "ended"; },
+  };
+  globalThis.MediaStreamTrackProcessor = class {
+    constructor({ track: input }) {
+      processorCalls++;
+      input.stop();
+      throw new DOMException("Input track cannot be ended", "InvalidStateError");
+    }
+  };
+  try {
+    const capture = new CaptureSession({ settings: { quality: "p720", fps: 30, audio: "none" },
+      display: { getVideoTracks: () => [track], getAudioTracks: () => [] }, camera: null });
+    await assert.rejects(capture.prepare(), /Screen sharing stopped just before recording could start\. Choose your screen, window or tab again\./);
+    assert.equal(processorCalls, 1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "MediaStreamTrackProcessor", previous);
+    else delete globalThis.MediaStreamTrackProcessor;
+  }
 });
 
 test("a burst of buffered audio lets queued worker replies drain before reporting overload", async () => {

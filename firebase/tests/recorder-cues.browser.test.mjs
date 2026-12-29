@@ -76,7 +76,10 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
       await page.waitForFunction(() => window.__reel.state().phase === "recording", null, { timeout: 12000 });
       assert.deepEqual(await page.evaluate(() => window.events), expected);
       if (mode === "camera") {
-        await page.waitForTimeout(3200);
+        // Exercise a multi-segment local recording: the trim must still remux,
+        // play and download correctly when both boundaries are well past the
+        // first fragment.
+        await page.waitForTimeout(19200);
         await page.click("#stop");
         await page.getByRole("button", {name:"Play locally"}).click();
         await page.waitForFunction(() => document.querySelector("#play-video").readyState >= 2);
@@ -91,29 +94,31 @@ test("sharing precedes camera and audible cues follow the countdown and real sta
         const openTrim = async () => { await clip.getByRole("button", {name:"Trim…"}).click(); await dialog.waitFor({state:"visible"}); };
         await openTrim();
         const originalDuration = await page.locator("#trim-end").inputValue();
+        assert.ok(Number(originalDuration) >= 18.9, `synthetic recording duration ${originalDuration}`);
         assert.equal(await dialog.locator("form").evaluate(form => form.checkValidity()), true, "full fractional duration is a valid field");
-        await page.fill("#trim-start", "0.123");
+        await page.fill("#trim-start", "7.123");
         await save.click();
-        await page.waitForFunction(id => window.__reel.library.get(id).trim?.start === 0.123, id);
+        await page.waitForFunction(id => window.__reel.library.get(id).trim?.start === 7.123, id);
         await openTrim();
-        await page.fill("#trim-end", "1.237");
+        await page.fill("#trim-end", "17.237");
         await save.click();
-        await page.waitForFunction(id => window.__reel.library.get(id).trim?.end === 1.237, id);
-        assert.deepEqual(await trim(), {start:0.123, end:1.237});
+        await page.waitForFunction(id => window.__reel.library.get(id).trim?.end === 17.237, id);
+        assert.deepEqual(await trim(), {start:7.123, end:17.237});
         await openTrim();
-        await page.fill("#trim-start", "1.1");
+        await page.fill("#trim-start", "16.8");
         await save.click();
         assert.equal(await dialog.isVisible(), true);
         assert.match(await page.locator("#trim-error").textContent(), /half a second/);
-        assert.deepEqual(await trim(), {start:0.123, end:1.237});
-        await page.fill("#trim-start", "0.2");
+        assert.deepEqual(await trim(), {start:7.123, end:17.237});
+        await page.fill("#trim-start", "8.2");
         await page.keyboard.press("Escape");
         await dialog.waitFor({state:"hidden"});
-        assert.deepEqual(await trim(), {start:0.123, end:1.237}, "Escape preserves the previous trim");
+        assert.deepEqual(await trim(), {start:7.123, end:17.237}, "Escape preserves the previous trim");
         await clip.getByRole("button", {name:"Play locally"}).click();
         await page.waitForFunction(() => document.querySelector("#play-video").readyState >= 2);
         const previewDuration = await page.locator("#play-video").evaluate(video => video.duration);
-        assert.ok(previewDuration < Number(originalDuration) - 0.5, `trimmed preview ${previewDuration} vs original ${originalDuration}`);
+        assert.ok(previewDuration > 9 && previewDuration < Number(originalDuration) - 1.5,
+          `trimmed preview ${previewDuration} vs original ${originalDuration}`);
         await page.locator("#play-dialog").getByRole("button", {name:"Close"}).click();
         const downloadPromise = page.waitForEvent("download");
         await clip.getByRole("button", {name:"Download"}).click();

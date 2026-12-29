@@ -6,6 +6,7 @@ from functools import partial
 import gzip
 import hashlib
 import json
+import math
 from html import escape
 import logging
 import os
@@ -1165,9 +1166,9 @@ def format_transcript(segments):
     if (isinstance(attribution, str) and isinstance(coverage, (int, float))
             and not isinstance(coverage, bool) and 0 <= coverage <= 1):
         status = statuses.get(attribution, '')
-    labels = []
+    labels, times = [], []
     for segment in segments:
-        name = segment.get('speaker_name')
+        name = segment.get('speaker_roster_name') or segment.get('speaker_name')
         if (not (status and attribution == 'unavailable')
                 and segment.get('speaker_source') in ('google_meet_caption', 'teams_caption')
                 and segment.get('speaker_match') == 'caption_text_match'
@@ -1176,9 +1177,23 @@ def format_transcript(segments):
             labels.append(name.strip())
         else:
             labels.append('')
-    if not status and not any(labels):
+        start = segment.get('start')
+        times.append(start if type(start) in (int, float) and 0 <= start < 1_000_000_000 and math.isfinite(start) else None)
+    label_speakers = bool(status or any(labels))
+    if not label_speakers and (not any(value is not None for value in times) or times == [0]):
         return '\n'.join(segment['text'] for segment in segments)
-    transcript = '\n'.join(f"{label or 'Speaker unknown'}: {segment['text'].strip()}" for label, segment in zip(labels, segments))
+    def line(label, segment, start):
+        text = segment['text'].strip()
+        match = re.match(r'^\s*(\[\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\])\s*', text)
+        stamp = match.group(1) if match else ''
+        if match:
+            text = text[match.end():]
+        elif start is not None:
+            seconds = int(start)
+            stamp = f'[{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}]'
+        body = f"{label or 'Speaker unknown'}: {text}" if label_speakers else text
+        return f'{stamp} {body}' if stamp else body
+    transcript = '\n'.join(line(label, segment, start) for label, segment, start in zip(labels, segments, times))
     return f'{status}\n\n{transcript}' if status else transcript
 
 

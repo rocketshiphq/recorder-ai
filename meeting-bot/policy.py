@@ -75,6 +75,9 @@ def validate_payload(p, callback_origin):
     if 'gce_pilot' in p and (p['gce_pilot'] is not True or p['provider'] != 'meet'
             or 'entry_deadline' not in p or cb.path != '/internal/bot/status' or cb.query):
         raise ValueError('invalid_pilot_payload')
+    if 'capture_video' in p and (p['capture_video'] is not True or p.get('gce_pilot') is not True
+                                 or p['consent'].get('video') is not True):
+        raise ValueError('invalid_video_approval')
     p['meeting_url'] = meeting_url(p['provider'], p['meeting_url'])
     return p
 

@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Muxer, StreamTarget } from "../../web/vendor/mp4-muxer.mjs";
-import { SegmentSplitter, parseInit, parseFragment, fragmentDuration, remux, boxes } from "../../web/reel/fmp4.js";
+import { SegmentSplitter, parseInit, parseFragment, fragmentDuration, remux, boxes, keepRanges } from "../../web/reel/fmp4.js";
 import { SEGMENT_INTERVAL } from "../../web/reel/core.js";
 
 const avcC = new Uint8Array([1, 0x64, 0, 0x28, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 0x28, 1, 0, 2, 0x68, 0xee]);
@@ -103,4 +103,16 @@ test("splitter rejects rewrites of already emitted bytes", () => {
   const sp = new SegmentSplitter(() => {}, () => {});
   sp.base = 100;
   assert.throws(() => sp.write(new Uint8Array(4), 50));
+});
+
+test("cuts honor the previous trim and count overlaps only once", () => {
+  const bounds = { start: 2, end: 15 };
+  assert.deepEqual(keepRanges(bounds, [
+    {start: 10, end: 13}, {start: 3, end: 6}, {start: 4, end: 5}, {start: 6, end: 7}
+  ]), [
+    {start: 2, end: 3, offset: 0}, {start: 7, end: 10, offset: 1}, {start: 13, end: 15, offset: 4}
+  ]);
+  for (const cut of [{start: 2, end: 15}, {start: 1, end: 5}, {start: 3, end: 2}, {start: 3, end: NaN}]) {
+    assert.throws(() => keepRanges(bounds, [cut]));
+  }
 });

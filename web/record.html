@@ -22,14 +22,14 @@
   <link id="recorder-manifest" rel="manifest">
   <link rel="icon" href="./favicon.svg?v=20261210-brand" type="image/svg+xml">
   <link rel="modulepreload" href="./organization.js?v=20261202-notetaker-entry">
-  <link rel="modulepreload" href="./reel/core.js?v=20261217-shared-transcript">
+  <link rel="modulepreload" href="./reel/core.js?v=20261228-edits">
   <link rel="modulepreload" href="./reel/firebase.js?v=20261121-public-signup">
   <link rel="modulepreload" href="./reel/publisher.js?v=20261217-shared-transcript">
-  <link rel="modulepreload" href="./reel/capture.js?v=20261225-audio-drain">
+  <link rel="modulepreload" href="./reel/capture.js?v=20261228-video">
   <link rel="stylesheet" href="./theme.css?v=20261210-brand">
   <link rel="stylesheet" href="./viewer.css?v=20261210-brand">
   <link rel="stylesheet" href="./meeting-calendar.css?v=20261210-brand">
-  <link rel="stylesheet" href="./record.css?v=20261223-local-playback">
+  <link rel="stylesheet" href="./record.css?v=20261228-edits">
 </head>
 <body>
   <header class="bar">
@@ -117,6 +117,10 @@
           <select id="transcription-language"></select>
         </label>
       </div>
+      <div class="checks">
+        <label><input type="checkbox" id="microphone-noise-suppression" aria-describedby="microphone-noise-help"> Reduce background microphone noise</label>
+      </div>
+      <p id="microphone-noise-help" class="muted small">For music, try turning this off. Echo cancellation and automatic volume adjustment stay on.</p>
       <div class="checks" id="tab-audio-controls" hidden>
         <label><input type="checkbox" id="tab-microphone"> Microphone</label>
         <label><input type="checkbox" id="tab-sound"> Tab audio</label>
@@ -323,6 +327,36 @@
     <form method="dialog" class="dialog-actions"><button>Close</button></form>
   </dialog>
 
+  <dialog id="cut-dialog" aria-labelledby="cut-title">
+    <div class="cut-head"><h3 id="cut-title">Cut recording</h3><button id="cut-close">Close</button></div>
+    <p class="small muted" id="cut-info">Remove sections from a new copy. Your original and shared link stay unchanged.</p>
+    <video id="cut-video" controls playsinline></video>
+    <div id="cut-tools">
+      <form id="cut-range">
+        <label>From (seconds)<input id="cut-from" type="number" required step="any"></label>
+        <label>To (seconds)<input id="cut-to" type="number" required step="any"></label>
+        <button type="button" id="cut-in">Mark start</button>
+        <button type="button" id="cut-out">Mark end</button>
+        <button id="cut-add">Add cut</button>
+      </form>
+      <details id="cut-speech">
+        <summary>Remove filler words</summary>
+        <p class="small muted">Find English “um” and “uh” on this device. The first scan downloads a speech model. Review each suggestion before cutting.</p>
+        <button id="cut-scan">Find filler words</button>
+      </details>
+      <div id="cut-list"></div>
+    </div>
+    <div class="cut-footer">
+      <p id="cut-status" class="small" role="status"></p>
+      <div class="dialog-actions">
+        <button id="cut-back" hidden>Adjust cuts</button>
+        <button id="cut-preview" class="primary" disabled>Preview cuts</button>
+        <button id="cut-save" hidden>Save in browser</button>
+        <button id="cut-download" class="primary" hidden>Download MP4</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="trim-dialog">
     <form method="dialog" id="trim-form">
       <h3>Trim</h3>
@@ -342,6 +376,6 @@
   <div id="toast" class="toast" role="status" hidden></div>
   <footer class="foot muted small"><a href="/notetaker" class="muted">Notetaker AI meetings</a></footer>
   <script type="module" src="./reel/install.js?v=20261207-windows-recovery"></script>
-  <script type="module" src="./record.js?v=20261225-audio-drain"></script>
+  <script type="module" src="./record.js?v=20261228-frames"></script>
 </body>
 </html>

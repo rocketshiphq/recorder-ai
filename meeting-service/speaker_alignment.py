@@ -469,16 +469,33 @@ def align_speakers(segments, caption_artifact):
 
 
 def transcript_text(segments):
-    """Render speaker labels when available, preserving the legacy unnamed text."""
+    """Render verified speaker names and approximate segment times when available."""
     first = segments[0] if segments else {}
     status, coverage = first.get('speaker_attribution'), first.get('speaker_coverage')
     if (status not in ('unavailable', 'partial', 'platform_captions')
             or type(coverage) not in (int, float) or not math.isfinite(coverage) or not 0 <= coverage <= 1):
         status = None
-    if not status and not any(segment.get('speaker_name') for segment in segments):
-        return '\n'.join(segment['text'] for segment in segments)
-    body = '\n'.join(f"{segment.get('speaker_name') if status != 'unavailable' and segment.get('speaker_name') else 'Speaker unknown'}: {segment['text'].strip()}"
-                     for segment in segments)
+    label_speakers = bool(status or any(segment.get('speaker_name') for segment in segments))
+    def line(segment):
+        text = segment['text'].strip()
+        start = segment.get('start')
+        match = re.match(r'^\s*(\[\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\])\s*', text)
+        timestamp = match.group(1) if match else ''
+        if match:
+            text = text[match.end():]
+        elif type(start) in (int, float) and 0 <= start < 1_000_000_000 and math.isfinite(start):
+            seconds = int(start)
+            timestamp = f'[{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}]'
+        if label_speakers:
+            speaker = segment.get('speaker_name')
+            if (speaker and segment.get('speaker_source') in ('google_meet_caption', 'teams_caption')
+                    and segment.get('speaker_match') == 'caption_text_match'):
+                speaker = segment.get('speaker_roster_name') or speaker
+            label = speaker if status != 'unavailable' and speaker else 'Speaker unknown'
+            text = f'{label}: {text}'
+        return f'{timestamp} {text}' if timestamp else text
+
+    body = '\n'.join(line(segment) for segment in segments)
     if not status:
         return body
     notice = ('Speaker identification unavailable for this recording.' if status == 'unavailable' else

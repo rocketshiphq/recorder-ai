@@ -330,18 +330,27 @@ try {
     return { phase, activeSession: !!session, localRecordings: window.__reel.library.list().length,
       faultPhase: window.countdownAudioFault.phase, toast: document.getElementById("toast").textContent };
   });
-  const aborted = await until(async () => {
-    const result = await countdownResult();
-    return result.faultPhase && result.phase === "idle" && !result.activeSession && result.localRecordings === 0 && result;
+  // Keep the fault deadline separate from cleanup. Even a cancelled countdown
+  // can have a live upload to drain and remote objects to delete.
+  const fault = await until(async () => {
+    const state = await countdownResult();
+    return state.faultPhase && state;
   }, 12000);
-  const result = aborted || await countdownResult();
   await page.evaluate(() => window.countdownAudioFault.restore());
-  check("audio failure during countdown aborts before recording", aborted && result.faultPhase === "countdown" &&
-    result.toast === "Couldn't start recording: Test audio transfer failed", JSON.stringify(result));
-  if (!aborted && result.phase !== "idle") {
-    page.once("dialog", (dialog) => dialog.accept());
-    await page.locator("#cancel").click();
-    await until(() => page.evaluate(() => window.__reel.state().phase === "idle"), 10000);
+  const aborted = fault?.faultPhase === "countdown" && await until(async () => {
+    const state = await countdownResult();
+    return state.phase === "idle" && !state.activeSession && state.localRecordings === 0 && state;
+  }, 60000);
+  const result = aborted || await countdownResult();
+  const passed = aborted && result.toast === "Couldn't start recording: Test audio transfer failed";
+  check("audio failure during countdown aborts before recording", passed, JSON.stringify(result));
+  if (!passed) {
+    if (result.phase !== "idle") {
+      page.once("dialog", dialog => dialog.accept());
+      await page.evaluate(() => document.getElementById("cancel").click());
+      await until(() => page.evaluate(() => window.__reel.state().phase === "idle"), 60000);
+    }
+    throw new Error("Countdown audio failure was not handled: " + JSON.stringify(result));
   }
   await configure(page);
   await sleep(2500);
@@ -678,12 +687,16 @@ try {
       error: window.__reel.lastCaptureError }));
     if (beforeRestart.phase !== "recording") throw new Error("Camera recording stopped before Restart: " + JSON.stringify(beforeRestart));
     await page.locator("#restart").click();
+    // Restart drains the live upload and deletes the first take before starting
+    // another capture. Give deletion its own deadline, as for countdown cleanup.
+    const discarded = await until(() => page.evaluate(id => window.__reel.library.get(id) === null, third.r.id), 60000);
+    check("restart discarded the first take", discarded);
+    if (!discarded) throw new Error("Camera restart failed to discard the first take");
     const restarted = await until(() => page.evaluate((old) => {
       const s = window.__reel.state(); return s.phase === "recording" && s.recording.id !== old;
     }, third.r.id), 20000);
     check("restart begins a new recording", restarted);
     if (!restarted) throw new Error("Camera recording did not restart");
-    check("restart discarded the first take", (await page.evaluate((id) => window.__reel.library.get(id), third.r.id)) === null);
     const take2 = await page.evaluate(() => ({ id: window.__reel.state().recording.id, shareID: window.__reel.state().recording.shareID }));
     blurShare = take2.shareID;
     await sleep(5000);
@@ -695,6 +708,12 @@ try {
     const cp = cm ? ffprobe(cm) : { streams: [] };
     if (cm) frame(cm, "camera-blur");
     check("camera-only video.mp4 is H.264 1280x720", cp.streams.some((s) => s.codec_name === "h264" && s.width === 1280 && s.height === 720), JSON.stringify(cp.streams));
+    const videoDuration = Number(cp.streams.find(s => s.codec_type === "video")?.duration);
+    const audioDuration = Number(cp.streams.find(s => s.codec_name === "aac")?.duration);
+    const inSync = videoDuration >= 4 && Math.abs(videoDuration - audioDuration) < 0.25;
+    const tailVolume = inSync ? ffmpegMeanVolume(cm, videoDuration - 1, 1) : -Infinity;
+    check("restarted camera take keeps microphone audio through the final second", inSync && tailVolume > -60,
+      JSON.stringify({ videoDuration, audioDuration, tailVolume }));
     await page.evaluate(async (id) => { await window.__reel.publisher.delete(window.__reel.library.get(id)); }, take2.id);
     const deleted = (await fetchObj(take2.shareID, C.File.meta)).status === 404;
     check("camera-only take deleted", deleted);

@@ -591,3 +591,42 @@ def test_auth_handoff_only_before_entry_on_an_approved_live_unclaimed_marker(ove
     assert overflow.request("/internal/bot/auth-handoff", p).status_code in {403, 409}
     assert not overflow.store.load(key)[0].get("auth_handoff")
     assert not [c for c in overflow.calls if c[0] == "post"]
+
+
+def test_video_is_limited_to_granted_selection_and_checked_again_at_admission(team, monkeypatch):
+    config = team.store.load(team.key)[0]["config"]
+    grant = runtime.video_approval_key(team.owner, config)
+    assert not runtime.video_approved(team.owner, config, team.event)
+    monkeypatch.setenv("MEET_VIDEO_SCOPES", grant)
+    assert runtime.video_approved(team.owner, config, team.event)
+    for changed in ({"enabled": False}, {"consent_mode": "ask"}, {"scope_revision": "new"},
+                    {"calendar_ids": ["primary", "other"]}):
+        assert not runtime.video_approved(team.owner, {**config, **changed}, team.event)
+    for changed in ({"calendar_id": "browser"}, {"calendar_id": "not-selected"},
+                    {"join_url": "https://teams.microsoft.com/meet/12345"}):
+        assert not runtime.video_approved(team.owner, config, {**team.event, **changed})
+    assert not runtime.video_approved("other@example.com", config, team.event)
+    team.dispatch(team.owner, team.event)
+    payload = team.calls[0][2]
+    assert payload["capture_video"] is True and payload["consent"]["video"] is True
+    execution = payload["execution_id"]
+    record = team.store.load("executions/" + execution)[0]
+    assert record["capture_video"] is True and runtime.current_gce_entry_target(runtime._RequestReadCache(team.store), record, execution)
+    monkeypatch.delenv("MEET_VIDEO_SCOPES")
+    assert runtime.current_gce_entry_target(runtime._RequestReadCache(team.store), record, execution) is None
+
+
+def test_shared_meet_matches_approved_organizer_only_for_same_occurrence(team, monkeypatch):
+    config = team.store.load(team.key)[0]["config"]
+    monkeypatch.setenv("MEET_VIDEO_SCOPES", runtime.video_approval_key(team.owner, config))
+    guest = "other@example.com"
+    assert runtime.capture_meet_video(runtime._RequestReadCache(team.store), guest, config, team.event)
+    for changed in ({"participant_roster": [guest]}, {"ical_uid": "different"}, {"organizer_email": guest},
+                    {"start": "2030-01-01T00:00:00Z"}, {"join_url": "https://meet.google.com/bbb-cccc-ddd"}):
+        assert not runtime.capture_meet_video(runtime._RequestReadCache(team.store), guest, config, {**team.event, **changed})
+
+    for status in ("joined", "recording", "cancelled"):
+        state, generation = team.store.load(team.key)
+        state["events"][team.event["id"]]["status"] = status
+        team.store.cas(team.key, state, generation)
+        assert runtime.capture_meet_video(runtime._RequestReadCache(team.store), guest, config, team.event) is (status != "cancelled")

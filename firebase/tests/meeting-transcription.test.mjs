@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildMeetingSummary, mixToMono, normalizeSegments, resample, transcribePCM,
+  buildMeetingSummary, fillerCuts, mixToMono, normalizeSegments, resample, transcribePCM,
 } from "../../web/reel/meeting-transcription.js";
 import * as C from "../../web/reel/core.js";
 import { WHISPER_LANGUAGE_CODES, normalizeWhisperLanguage, whisperLanguageOptions } from "../../web/reel/whisper-languages.js";
@@ -84,4 +84,13 @@ test("summary is deterministic, extractive, and labels its non-AI origin", () =>
   const summary = buildMeetingSummary(segments, 2);
   assert.equal(summary, "Transcript excerpt — The team approved the launch plan for the second week of November. Maya will prepare the final budget and send it by Tuesday.");
   assert.equal(buildMeetingSummary([]), "No summary available: transcript was too short.");
+});
+
+test("only short, timed and isolated hesitation sounds become suggestions", () => {
+  assert.deepEqual(fillerCuts([
+    {text: " um,", timestamp: [1, 1.24]}, {text: "UH.", timestamp: [2, 2.5]},
+    {text: "Uh huh", timestamp: [3, 3.4]}, {text: "Um", timestamp: [4, null]},
+    {text: "umbrella", timestamp: [5, 6]}, {text: "uh", timestamp: [6, 9]},
+    {text: "um", timestamp: [9, 11]}, {text: "like", timestamp: [9, 9.2]},
+  ], 10), [{word:"um", start:1, end:1.24}, {word:"UH", start:2, end:2.5}]);
 });

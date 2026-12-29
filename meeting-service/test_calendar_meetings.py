@@ -774,8 +774,8 @@ def test_reservation_rejects_roster_replaced_after_freshness_check(setup, mode):
     if mode == "ask":
         service.dispatch_callback(CLAIMS, task["event"], task["start"])
     original = service._event_current
-    def replace_after_verification(owner, config, target, now):
-        verified = original(owner, config, target, now)
+    def replace_after_verification(owner, config, target, now, **options):
+        verified = original(owner, config, target, now, **options)
         state, generation = service._load(owner)
         replacement = state["events"][target["id"]]
         replacement["participant_roster"] = sorted([OWNER, "unverified@example.com"])
@@ -925,3 +925,31 @@ def test_continued_note_blocks_later_cloud_dispatch_in_overlapping_room(setup):
     service._mutate(OWNER, release)
     dispatch()
     assert len(dispatched) == 1
+
+@pytest.mark.parametrize("scenario", ["invited", "bot_declines", "revoked", "ask", "other_owner", "removed"])
+def test_direct_bot_invitation_is_independent_of_personal_decline(setup, monkeypatch, scenario):
+    service, _, calendar, scheduler, joined, clock = setup
+    monkeypatch.setenv("MEETING_INDEPENDENT_BOT_OWNERS", "else@example.com" if scenario == "other_owner" else OWNER)
+    monkeypatch.setenv("BOT_GOOGLE_ACCOUNT_EMAIL", "bot@example.com")
+    bot = {"email": "Bot@example.com", "responseStatus": "declined" if scenario == "bot_declines" else "needsAction"}
+    guests = [{"email": OWNER, "responseStatus": "declined"}, bot]
+    calendar.items["primary"] = [event(organizer={"email": "organizer@example.com"}, attendees=guests)]
+    connect(service)
+    if scenario != "ask":
+        service.set_consent_mode(CLAIMS, "approved", participant_consent_attested=True,
+                                 scope_revision=service.settings(CLAIMS)["scope_revision"])
+    service.sync(CLAIMS)
+    if scenario in {"ask", "other_owner", "bot_declines"}:
+        assert scheduler.tasks == []
+        return
+    task, = scheduler.tasks
+    target = normalize_event("primary", calendar.items["primary"][0], OWNER, NOW)
+    assert not service._event_current(OWNER, service.settings(CLAIMS), target, NOW)
+    if scenario == "revoked":
+        service.set_consent_mode(CLAIMS, "ask")
+    elif scenario == "removed":
+        guests.pop()
+    service.desktop_preference = lambda *_: pytest.fail("A declined owner must not enter on desktop")
+    clock["now"] += timedelta(minutes=10)
+    service.dispatch_callback(CLAIMS, task["event"], task["start"])
+    assert len(joined) == (1 if scenario == "invited" else 0)

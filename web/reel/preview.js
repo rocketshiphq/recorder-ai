@@ -1,5 +1,5 @@
-import { openCamera, openMic, pickDevice } from "./capture.js?v=20261025-audio1";
-import { usesMic } from "./core.js";
+import { openCamera, openMic, pickDevice } from "./capture.js?v=20261228-video";
+import { usesMic } from "./core.js?v=20261228-edits";
 
 /**
  * Creates the optional setup preview. Permission prompts happen only after the user presses the
@@ -72,7 +72,8 @@ export function createPreview({ video, meter, button, status, getSettings, onDev
         const devices = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
         if (token !== generation) return;
         const picked = pickDevice(devices, settings.microphoneID);
-        const stream = await openMic(picked && picked.deviceId && picked.deviceId !== "default" ? picked.deviceId : undefined);
+        const stream = await openMic(picked && picked.deviceId && picked.deviceId !== "default" ? picked.deviceId : undefined,
+          settings.microphoneNoiseSuppression !== false);
         if (token !== generation) { stream.getTracks().forEach((track) => track.stop()); return; }
         mic = stream;
         startMeter(mic, token);

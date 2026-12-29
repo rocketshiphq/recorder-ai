@@ -155,7 +155,7 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     transcript = json.loads(bucket.objects[record['output_prefix'] + 'transcript.json'][0])
     assert transcript['segments'][0]['speaker_name'] == 'avery stone'
     assert transcript['segments'][0]['speaker_roster_name'] == 'Avery Stone'
-    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\navery stone: A clear decision')
+    assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\n[00:00:00] Avery Stone: A clear decision')
     # Later revisions or a caption upload cannot rewrite an immutable transcript.
     bucket.objects[name] = (b'{}', 5)
     assert run(setup) == 'processing'
@@ -184,7 +184,7 @@ def test_unusable_captions_preserve_audio_and_unnamed_delivery(setup, failure):
     assert deliveries[0][0]['segments'] == [{'start': 0, 'end': .01, 'text': 'A clear decision',
                                            'speaker_attribution': 'unavailable', 'speaker_coverage': 0.0}]
     assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].startswith(
-        b'Speaker identification unavailable for this recording.\n\nSpeaker unknown:')
+        b'Speaker identification unavailable for this recording.\n\n[00:00:00] Speaker unknown:')
 
 
 @pytest.mark.parametrize('source, expected_name', [

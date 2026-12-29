@@ -248,6 +248,11 @@ def normalize_event(calendar_id, event, owner_email, now=None):
     if owner_attendee and owner_attendee.get("responseStatus") in ("accepted", "tentative", "needsAction", "declined"):
         # The owner's own reply, so the page can show "Maybe" beside the meeting.
         normalized["response"] = owner_attendee["responseStatus"]
+    bot_email = os.getenv("BOT_GOOGLE_ACCOUNT_EMAIL", "").strip().lower()
+    if bot_email and bot_email != owner and any(
+            str(person.get("email", "")).strip().lower() == bot_email
+            and person.get("responseStatus") != "declined" for person in attendees):
+        normalized["invited_bot"] = bot_email
     uid = event.get("iCalUID")
     organizer_email = str(organizer.get("email", "")).strip().lower()
     roster = {owner.strip(), organizer_email, *(str(x.get("email", "")).strip().lower() for x in attendees)}
@@ -277,6 +282,18 @@ def normalize_event(calendar_id, event, owner_email, now=None):
 def automatic_entry_allowed(event):
     """Declined calendar invitations require a fresh, explicit user action."""
     return event.get("response") != "declined" or event.get("manual_desktop") is True
+
+
+def cloud_entry_allowed(event, owner, config):
+    """A direct invitation to the bot can survive a personal decline, never a consent withdrawal."""
+    if automatic_entry_allowed(event):
+        return True
+    owners = os.getenv("MEETING_INDEPENDENT_BOT_OWNERS", "").lower().split(",")
+    bot = os.getenv("BOT_GOOGLE_ACCOUNT_EMAIL", "").strip().lower()
+    return bool(bot and owner.lower() in {item.strip() for item in owners}
+                and config.get("consent_mode") == "approved"
+                and event.get("invited_bot") == bot and bot != owner.lower()
+                and cloud_capture_enabled(owner, event.get("join_url")))
 
 
 class GoogleCalendarFactory:
@@ -581,6 +598,8 @@ class CalendarMeetings:
                     # The reply can change without the meeting itself changing.
                     if "response" in new: old["response"] = new["response"]
                     else: old.pop("response", None)
+                    if "invited_bot" in new: old["invited_bot"] = new["invited_bot"]
+                    else: old.pop("invited_bot", None)
                 if old and "desktop_occurrence_start" in new:
                     # Backfill calendars saved before desktop capture was coordinated.
                     old["desktop_occurrence_start"] = new["desktop_occurrence_start"]
@@ -606,7 +625,7 @@ class CalendarMeetings:
                 current_event = existing.get(identity)
                 # Occurrences queued before early dispatch existed get one earlier
                 # task; the original is ignored once the occurrence is attempted.
-                if current_event and current_event.get("status") == "scheduled" and automatic_entry_allowed(current_event) and (
+                if current_event and current_event.get("status") == "scheduled" and cloud_entry_allowed(current_event, owner, config) and (
                         not current_event.get("task_name")
                         or current_event.get("task_lead") != DISPATCH_LEAD_SECONDS):
                     scheduled.append((identity, current_event["start"], current_event.get("task_generation")))
@@ -750,11 +769,11 @@ class CalendarMeetings:
         target = state.get("events", {}).get(event_id)
         if not target or target.get("occurrence_start") != occurrence_start or target.get("task_generation") != task_generation:
             return None
-        if not automatic_entry_allowed(target):
+        if not cloud_entry_allowed(target, owner, config):
             self._mutate(owner, lambda current_state: self._cancel_event(current_state, event_id, occurrence_start,
                          task_generation))
             return self._current_status(owner, event_id)
-        current = self._event_current(owner, config, target, now)
+        current = self._event_current(owner, config, target, now, for_bot=True)
         if not current:
             self._mutate(owner, lambda current_state: self._cancel_event(current_state, event_id, occurrence_start,
                          task_generation, calendar_excluded=current is None))
@@ -763,7 +782,7 @@ class CalendarMeetings:
         end = _parse_time({"dateTime": target["end"]})
         if desktop_retry and (not end or now >= end):
             return self._current_status(owner, event_id)
-        if (self.desktop_preference and config.get("consent_mode") == "approved"
+        if (self.desktop_preference and automatic_entry_allowed(target) and config.get("consent_mode") == "approved"
                 and target.get("status") == "scheduled" and not target.get("attempted")
                 and not target.get("execution_id") and start and end and now < end
                 and start <= now + timedelta(seconds=DISPATCH_LEAD_SECONDS + 30)
@@ -800,7 +819,7 @@ class CalendarMeetings:
             if (latest_config.get("scope_revision") != config.get("scope_revision")
                     or not self.grant_active(owner, latest_config)):
                 return False, None
-            if not cloud_capture_enabled(owner, event.get("join_url")):
+            if not cloud_entry_allowed(event, owner, latest_config) or not cloud_capture_enabled(owner, event.get("join_url")):
                 return False, None
             if any(event.get(key) != target.get(key) for key in
                     ("join_url", "ical_uid", "organizer_email", "participant_roster")):
@@ -883,7 +902,7 @@ class CalendarMeetings:
             raise CalendarMeetingError("No calendar connection")
         return state["config"], state, generation
 
-    def _event_current(self, owner, config, target, now, *, verify_desktop_occurrence=False):
+    def _event_current(self, owner, config, target, now, *, verify_desktop_occurrence=False, for_bot=False):
         calendar_id = target.get("calendar_id")
         if not config.get("enabled") or calendar_id not in config.get("calendar_ids", []):
             return False
@@ -896,7 +915,8 @@ class CalendarMeetings:
             for raw in client.list_events(calendar_id, time_min.isoformat(), horizon.isoformat()):
                 normalized = normalize_event(calendar_id, raw, owner, now)
                 if (normalized and normalized["id"] == target.get("id")
-                        and (automatic_entry_allowed(normalized) or target.get("manual_desktop") is True)
+                        and (automatic_entry_allowed(normalized) or target.get("manual_desktop") is True
+                             or (for_bot and cloud_entry_allowed(normalized, owner, config)))
                         and (not verify_desktop_occurrence or normalized.get("desktop_occurrence_start")
                              == target.get("desktop_occurrence_start"))
                         and all(normalized.get(key) == target.get(key) for key in

@@ -4,22 +4,23 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261223-capture-health";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261228-video";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
-import * as C from "./reel/core.js?v=20261217-shared-transcript";
+import * as C from "./reel/core.js?v=20261228-edits";
 import * as store from "./reel/store.js?v=20261204-tab-share";
-import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261218-excerpt";
+import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261228-cuts";
+import { cutMP4, keepRanges } from "./reel/fmp4.js?v=20261228-cuts";
 import { whisperLanguageOptions } from "./reel/whisper-languages.js?v=20261126-language";
 import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js?v=20261119-choice1";
 import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 import { Library, Publisher, APP } from "./reel/publisher.js?v=20261217-shared-transcript";
-import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261225-audio-drain";
+import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261228-video";
 import { chooseRecordingRegion } from "./reel/region-picker.js";
 import { createAnnotationPanel } from "./reel/annotation-panel.js?v=20261126-drawing";
-import { createPreview } from "./reel/preview.js?v=20261029-windows1";
-import { openBubble, pipSupported } from "./reel/pip.js?v=20261223-recording-state";
-import { createCameraEffect, effectsSupported, preloadEffects } from "./reel/effects.js";
+import { createPreview } from "./reel/preview.js?v=20261228-video";
+import { openBubble, pipSupported } from "./reel/pip.js?v=20261228-restart";
+import { createCameraEffect, effectsSupported, preloadEffects } from "./reel/effects.js?v=20261228-frames";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -224,7 +225,7 @@ function clearPublicAccountDetails() {
   $("list").replaceChildren();
   resetReceipt();
   $("toast").hidden = true;
-  for (const id of ["share-dialog", "trim-dialog", "meeting-notes-dialog", "play-dialog"]) {
+  for (const id of ["share-dialog", "trim-dialog", "cut-dialog", "meeting-notes-dialog", "play-dialog"]) {
     if ($(id).open) $(id).close("account-changed");
   }
   for (const url of thumbURLs.values()) if (url) URL.revokeObjectURL(url);
@@ -299,6 +300,7 @@ async function initAuth() {
     }
     if (user?.uid !== u?.uid) {
       authGeneration++;
+      if ($("cut-dialog")?.open) $("cut-dialog").close();
       copyRequest++;
       resetReceipt();
       if (publicSignup || library.list().some(r => r.localImport || r.tabCapture)) clearPublicAccountDetails();
@@ -343,10 +345,11 @@ function canDraw() {
     && (R.phase === "recording" || R.phase === "paused");
 }
 
+const idleTitle = document.title;
 const savingMessage = "Saving… Keep this tab open.";
 
 function updateFloatingControls() {
-  const canFloat = tabEntry || (!isMeeting() && captureMode() === "window");
+  const canFloat = tabEntry || (!isMeeting() && ["screen", "window"].includes(captureMode()));
   const capturing = R.phase === "recording" || R.phase === "paused";
   $("float-tab-controls").hidden = !canFloat || !capturing || Boolean(R.bubble) || !pipSupported();
 }
@@ -355,6 +358,7 @@ function setPhase(p) {
   if (p !== "idle") preview.stop();
   const wasFinishing = R.phase === "finishing";
   R.phase = p;
+  document.title = p === "recording" ? "● Recording · " + idleTitle : p === "paused" ? "Paused · " + idleTitle : idleTitle;
   if (wasFinishing || p === "finishing") renderList();
   if (p !== "idle") reportToolbar(p);
   if (p !== "paused") annotations.close();
@@ -600,7 +604,7 @@ async function start({ reuse = false, streamId = null } = {}) {
         try {
           const permission = await navigator.permissions.query({ name: "microphone" });
           if (permission.state === "prompt") document.documentElement.dataset.reelExtensionMicPermission = "prompt";
-          R.mic = await openMic(s.microphoneID || undefined);
+          R.mic = await openMic(s.microphoneID || undefined, s.microphoneNoiseSuppression);
         } catch {
           return bail("Microphone unavailable. Allow microphone access or turn it off in the extension and try again.");
         } finally {
@@ -609,7 +613,7 @@ async function start({ reuse = false, streamId = null } = {}) {
       } else if (C.usesMic(s.audio)) {
         const mics = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput");
         const pick = pickDevice(mics, s.microphoneID);
-        try { R.mic = await openMic(pick && pick.deviceId !== "default" ? pick.deviceId : undefined); }
+        try { R.mic = await openMic(pick && pick.deviceId !== "default" ? pick.deviceId : undefined, s.microphoneNoiseSuppression); }
         catch (e) { if (meetingMode) return bail("Microphone permission is needed to capture your side of the meeting."); toast("Microphone unavailable: recording without it.", true); R.mic = null; }
       }
     } else {
@@ -803,10 +807,15 @@ async function openRecordingBubble(camera, size) {
     stream: camera instanceof MediaStream ? camera : camera ? new MediaStream([camera]) : null, size, compactControls: tabEntry && !camera,
     handlers: {
       onPause: () => pauseResume(), onStop: (nav) => stop(nav), onCancel: () => cancel(),
+      onRestart: () => { if (R.bubble === bubble) void restart(); },
       onDraw: () => { window.focus(); void openDrawing(); },
       onKey: (e, nav) => onShortcut(e, nav), onClose: () => { if (R.bubble === bubble) onBubbleClosed(); },
     },
   });
+  // A bubble can open after recording has already started (for example, after
+  // Chrome drops activation on the first tab capture attempt). Seed it from the
+  // live recorder state instead of showing the initial “Starting…” placeholder.
+  bubble?.setState({ phase: R.phase, elapsed: R.session?.elapsed, canDraw: canDraw() });
   return bubble;
 }
 
@@ -985,7 +994,7 @@ async function cancel({ confirmFirst = true, keepDevices = false } = {}) {
 
 /** Restart: discard and record again with the same screen, camera and mic (no new picker). */
 async function restart() {
-  if (!R.session) return;
+  if (!R.session || !["recording", "paused"].includes(R.phase)) return;
   await cancel({ confirmFirst: false, keepDevices: true });
   await start({ reuse: true });
 }
@@ -1081,6 +1090,11 @@ function bindSettings() {
     $(id).checked = settings[key];
     $(id).addEventListener("change", () => { settings[key] = $(id).checked; saveSettings(key); refreshForm(); });
   }
+  $("microphone-noise-suppression").checked = settings.microphoneNoiseSuppression;
+  $("microphone-noise-suppression").addEventListener("change", () => {
+    settings.microphoneNoiseSuppression = $("microphone-noise-suppression").checked;
+    saveSettings("microphoneNoiseSuppression");
+  });
   $("camera").addEventListener("change", () => {
     const value = $("camera").value;
     if (captureMode() !== "camera") settings.cameraEnabled = value !== CAMERA_OFF;
@@ -1310,6 +1324,9 @@ async function renderItem(r) {
   }
   if (!busy && r.upload === "uploaded") btn("Sharing…", () => openShare(r));
   if (!busy && !r.localImport) btn("Trim…", () => openTrim(r));
+  if (!busy && !r.localImport && !C.isMeeting(r) && window.VideoDecoder && window.VideoEncoder) {
+    btn("Cut…", () => openCuts(r).catch(e => toast(e.message, true)));
+  }
   if (!transcriptionJobs.has(r.id) && !publisher.uploads.has(r.id) && !notionJobs.has(r.id) && !activeHere && recovery !== "active") btn("Delete", async () => {
     if (!window.confirm(`Delete “${r.title}”?${C.isMeeting(r) ? " Local video and its portal entry will be removed; Notion notes remain." : ""}${remote ? " The link will stop working." : ""}`)) return;
     if (await publisher.delete(r)) {
@@ -1784,6 +1801,182 @@ async function openLocalPlayback(r) {
   };
   video.src = url;
   dialog.showModal();
+}
+
+async function openCuts(r) {
+  const d = $("cut-dialog"), video = $("cut-video"), status = $("cut-status");
+  const generation = authGeneration;
+  const current = () => generation === authGeneration && library.get(r.id) && visibleToCurrentAccount(r);
+  const [original, row] = await Promise.all([store.getFile(r.id, C.File.video), store.getRow(r.id)]);
+  if (d.open || !current()) return;
+  if (!original || !row?.log?.segments?.length) return toast("This browser doesn’t have the original recording data.", true);
+  const bounds = r.trim || { start: 0, end: r.durationSeconds };
+  const from = $("cut-from"), to = $("cut-to"), list = $("cut-list"), preview = $("cut-preview");
+  const scan = $("cut-scan"), save = $("cut-save"), back = $("cut-back"), download = $("cut-download");
+  const controller = new AbortController(), { signal } = controller;
+  const active = () => d.open && !signal.aborted && current();
+  let cuts = [], result = null, url, busy = false, stopAt = null;
+  const title = C.cleanTitle(r.title + " – edited");
+  const fileName = C.attachmentDisposition(title).match(/filename="(.*)"/)[1];
+  const selected = () => cuts.filter(c => c.checked);
+  const message = s => { if (active()) status.textContent = s; };
+  function source(blob, start) {
+    video.pause();
+    stopAt = null;
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(blob);
+    video.src = url;
+    video.currentTime = start;
+  }
+  function render() {
+    $("cut-title").textContent = result ? "Preview edited copy" : "Cut recording";
+    $("cut-tools").hidden = !!result;
+    back.hidden = download.hidden = !result;
+    save.hidden = !result || !user;
+    preview.hidden = !!result;
+    preview.disabled = busy || !selected().length;
+    save.disabled = busy || video.readyState < 1;
+    back.disabled = busy;
+    for (const control of $("cut-tools").querySelectorAll("input,button")) control.disabled = busy;
+    if (busy) return;
+    if (result) {
+      message("Your copy is ready. Download it or return to adjust the cuts.");
+      return;
+    }
+    const count = selected().length;
+    if (!count) return message("Mark a section to remove, then add it to the list.");
+    try {
+      const duration = keepRanges(bounds, selected()).reduce((sum, range) => sum + range.end - range.start, 0);
+      message(`${count} ${count === 1 ? "cut" : "cuts"} selected · Edited length ${duration.toFixed(2)} s`);
+    } catch (e) { preview.disabled = true; message(e.message); }
+  }
+  function showCuts() {
+    list.replaceChildren();
+    for (const cut of cuts.sort((a, b) => a.start - b.start)) {
+      const item = document.createElement("div"), label = document.createElement("label");
+      const checkbox = document.createElement("input"), listen = document.createElement("button");
+      item.className = "cut-item";
+      checkbox.type = "checkbox";
+      checkbox.checked = cut.checked;
+      checkbox.onchange = () => { cut.checked = checkbox.checked; render(); };
+      label.append(checkbox, `${cut.word ? "“" + cut.word + "” · " : ""}${cut.start.toFixed(2)} – ${cut.end.toFixed(2)} s`);
+      listen.textContent = "Play section";
+      listen.onclick = () => {
+        stopAt = cut.end;
+        video.currentTime = cut.start;
+        video.play().catch(() => message("Use the player to check this section."));
+      };
+      item.append(label, listen);
+      const remove = document.createElement("button");
+      remove.textContent = cut.word ? "Dismiss" : "Undo cut";
+      remove.onclick = () => { cuts = cuts.filter(c => c !== cut); showCuts(); };
+      item.append(remove);
+      list.append(item);
+    }
+    render();
+  }
+  async function run(work) {
+    if (!active() || busy) return;
+    busy = true;
+    video.pause();
+    render();
+    let note;
+    try { note = await work(); } catch (e) { note = e.message; }
+    if (active()) {
+      busy = false;
+      render();
+      if (note) message(note);
+    }
+  }
+  d.onclose = () => {
+    controller.abort();
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    URL.revokeObjectURL(url);
+    result = null;
+    list.replaceChildren();
+    d.onclose = null;
+  };
+  const on = (id, fn) => $(id).addEventListener("click", fn, { signal });
+  on("cut-close", () => d.close());
+  for (const field of [from, to]) {
+    field.min = bounds.start;
+    field.max = bounds.end;
+    field.value = "";
+  }
+  const time = () => Math.max(bounds.start, Math.min(bounds.end, +video.currentTime.toFixed(3)));
+  on("cut-in", () => { from.value = time(); });
+  on("cut-out", () => { to.value = time(); });
+  video.addEventListener("timeupdate", () => {
+    if (stopAt != null && video.currentTime >= stopAt) { video.pause(); stopAt = null; }
+  }, { signal });
+  $("cut-range").addEventListener("submit", event => {
+    event.preventDefault();
+    const start = from.valueAsNumber, end = to.valueAsNumber;
+    if (busy || !active()) return;
+    if (end - start < 0.05) return message("Mark an end at least 0.05 seconds after the start.");
+    cuts.push({ start, end, checked: true });
+    from.value = to.value = "";
+    showCuts();
+  }, { signal });
+  scan.hidden = false;
+  $("cut-speech").open = false;
+  $("cut-speech").hidden = !row.codecs?.audio;
+  on("cut-scan", () => run(async () => {
+    const words = await transcribeMeeting(original, { findFillers: true, signal, onProgress: p => message(p.message) });
+    if (!active()) return;
+    const suggestions = words.filter(c => c.start >= bounds.start && c.end <= bounds.end);
+    scan.hidden = true;
+    cuts.push(...suggestions.map(c => ({ ...c, checked: false })));
+    showCuts();
+    return suggestions.length ? "Select the filler words you want to remove." : "No clear filler words found. You can still mark cuts manually.";
+  }));
+  on("cut-preview", () => run(async () => {
+    message("Preparing edited copy…");
+    const ranges = keepRanges(bounds, selected());
+    const segments = [...row.log.segments].sort((a, b) => a.index - b.index);
+    async function* fragments() {
+      for (const segment of segments) {
+        signal.throwIfAborted();
+        yield await store.getBytes(r.id, C.segmentFile(segment.index));
+      }
+    }
+    let count = 0;
+    const blob = await cutMP4(await store.getBytes(r.id, C.File.initSegment), fragments(), row.codecs,
+      ranges, signal, () => message(`Preparing edited copy… ${Math.round(++count / segments.length * 100)}%`));
+    if (!active()) return;
+    result = blob;
+    source(blob, 0);
+  }));
+  on("cut-back", () => {
+    result = null;
+    source(original, bounds.start);
+    render();
+  });
+  on("cut-download", () => {
+    if (!result || !active()) return;
+    const a = document.createElement("a");
+    a.download = fileName;
+    a.href = URL.createObjectURL(result);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  });
+  video.addEventListener("loadedmetadata", () => { if (result && !busy) save.disabled = false; }, { signal });
+  on("cut-save", () => run(async () => {
+    const account = await session.session();
+    if (!active() || !result) return;
+    if (!account) return "Sign in again to save a copy, or download it here.";
+    const file = new File([result], fileName, { type: "video/mp4" });
+    await library.importLocalVideo(file, { durationSeconds: video.duration, width: video.videoWidth, height: video.videoHeight }, account);
+    if (active()) { d.close(); toast("Edited copy saved in this browser. Use Upload to share it."); }
+  }));
+  $("cut-info").textContent = r.trim
+    ? `Edit within the saved trim (${bounds.start} – ${bounds.end} s). The original and its link stay unchanged.`
+    : "Remove sections from a new copy. Your original and shared link stay unchanged.";
+  source(original, bounds.start);
+  d.showModal();
+  showCuts();
 }
 
 async function openTrim(r) {

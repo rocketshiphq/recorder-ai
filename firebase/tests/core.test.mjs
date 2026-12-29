@@ -317,6 +317,9 @@ test("SettingsTests (browser subset): tolerant decoding", () => {
   assert.equal(s.fps, 30); assert.equal(s.countdownSeconds, 10); assert.equal(s.audio, "micOnly"); assert.equal(s.quality, "p720");
   assert.equal(s.mode, "area"); assert.equal(s.liveUpload, false); assert.equal(s.showCursor, false);
   assert.equal(C.decodeSettings({}).showCursor, true);
+  assert.equal(C.decodeSettings({}).microphoneNoiseSuppression, true);
+  assert.equal(C.decodeSettings({ microphoneNoiseSuppression: false }).microphoneNoiseSuppression, false);
+  assert.equal(C.decodeSettings({ microphoneNoiseSuppression: "off" }).microphoneNoiseSuppression, true);
 });
 
 test("recording region scales inward and never falls back to the full frame", () => {

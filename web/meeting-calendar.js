@@ -43,6 +43,7 @@ export function meetingStatus(event, now = Date.now()) {
   if (event.status === "failed") return failures[event.failure_category] || statuses.failed;
   if (cloudStartDelayed(event, now) && event.status !== "awaiting_admission") return "Recording start delayed";
   if (event.status === "completed" && event.capture_provider === "desktop" && Date.parse(event.end) > now) return "Notes stopped";
+  if (event.status === "recording" && event.capture_video) return "Recording video and audio";
   return statuses[event.status] || "Status unavailable";
 }
 
@@ -55,10 +56,22 @@ export function canRequestLiveNotetaker(event, now = Date.now()) {
 export function recordingCopyStatus(copy) {
   if (!copy) return "";
   const count = copy.delivered_count;
+  const messages = [];
   if (Number.isSafeInteger(count) && count > 0) {
-    const shared = `Recording shared with ${count} ${count === 1 ? "attendee" : "attendees"}.`;
-    return copy.unresolved_count > 0 ? shared + " Some attendees could not be reached." : shared;
+    messages.push(`Recording shared with ${count} ${count === 1 ? "attendee" : "attendees"}.`);
   }
+  const unknown = copy.unidentified_endpoint_count;
+  const refused = copy.refused_count;
+  if (Number.isSafeInteger(unknown) && unknown > 0) {
+    messages.push(`Meet provided no verified email for ${unknown} ${unknown === 1 ? "connection" : "connections"}. Sharing requires a verified address.`);
+  }
+  if (Number.isSafeInteger(refused) && refused > 0) {
+    messages.push(`Drive could not grant access to ${refused} ${refused === 1 ? "attendee" : "attendees"}.`);
+  }
+  if (copy.unresolved_count > 0 && unknown == null && refused == null) {
+    messages.push("Some sharing details are unconfirmed.");
+  }
+  if (messages.length) return messages.join(" ");
   if (copy.retryable) return "Checking attendance before sharing the recording.";
   if (copy.status === "no_verified_attendees") return "No attendee email addresses could be verified for this recording.";
   if (["attendance_unavailable", "delivery_unavailable", "media_unavailable"].includes(copy.status))
@@ -356,7 +369,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         <label class="mc-select-label" for="mc-consent-mode">How Notetaker joins meetings</label>
         <select id="mc-consent-mode" data-field="consent" ${state.busy ? "disabled" : ""}>
           <option value="ask" ${mode === "ask" ? "selected" : ""}>Ask me for each meeting</option>
-          <option value="approved" ${mode === "approved" ? "selected" : ""}>Send the bot to eligible meetings automatically (audio only)</option>
+          <option value="approved" ${mode === "approved" ? "selected" : ""}>Send the bot to eligible meetings automatically</option>
         </select>
         <label class="mc-check"><input type="checkbox" data-field="standing-attest" ${state.busy ? "disabled" : ""}> I confirm participants have agreed to recordings started automatically.</label>
         <button type="button" data-action="save-consent" ${state.busy ? "disabled" : ""}>Save consent setting</button>
@@ -399,7 +412,10 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
           : eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && !isMac ? `<a href="${manualCapture()}">Record in browser</a>` : "";
         const action = recoveryAction(event, {mac: isMac, windows: isWindows});
         const localAction = action ? `<a class="mc-primary" href="${esc(action.url)}">${esc(action.label)}</a>` : "";
-        const copyStatus = recordingCopyStatus(event.attendee_copy);
+        const copyStatus = [
+          event.video_missing ? "Audio saved. The requested video is unavailable." : "",
+          recordingCopyStatus(event.attendee_copy),
+        ].filter(Boolean).join(" ");
         const detailText = stopExplanation(event, now) || (event.notion_status === "calendar_selection_required" ? event.detail : "");
         const alert = captureAlert(event, now);
         const detail = detailText ? `<span class="mc-status${alert ? " mc-status-failed" : ""}"${alert ? ' role="alert"' : ""}>${esc(detailText)}</span>` : "";

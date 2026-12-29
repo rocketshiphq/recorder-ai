@@ -211,3 +211,117 @@ export function remux(init, segments, codecs, range = null) {
   muxer.finalize();
   return new Uint8Array(target.buffer);
 }
+
+// Cut in source time. Keep the original and all published files untouched.
+// Re-encode the video so cuts are independent of the source keyframe interval.
+export function keepRanges(bounds, cuts) {
+  const { start, end } = bounds;
+  const kept = [];
+  let cursor = start, offset = 0;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new Error("Invalid clip length.");
+  function keep(until) {
+    if (until > cursor) {
+      kept.push({ start: cursor, end: until, offset });
+      offset += until - cursor;
+    }
+  }
+  for (const cut of [...cuts].sort((a, b) => a.start - b.start)) {
+    if (!Number.isFinite(cut.start) || !Number.isFinite(cut.end) ||
+        cut.start < start || cut.end > end || cut.end <= cut.start) {
+      throw new Error("Choose a start and a later end inside the clip.");
+    }
+    keep(cut.start);
+    cursor = Math.max(cursor, cut.end);
+  }
+  keep(end);
+  if (offset < 0.5) throw new Error("Keep at least half a second of video.");
+  return kept;
+}
+
+export async function cutMP4(init, fragments, codecs, ranges, signal, progress) {
+  const tracks = parseInit(init);
+  const vt = tracks.find(t => t.handler === "vide"), at = tracks.find(t => t.handler === "soun");
+  const { video, audio } = codecs;
+  if (!vt || !video?.description || (at && !audio)) throw new Error("Missing recording data. The original is unchanged.");
+  const { width, height, codecString: codec, description } = video;
+  const output = new ArrayBufferTarget();
+  const mux = new Muxer({
+    target: output, fastStart: "in-memory", firstTimestampBehavior: "cross-track-offset",
+    video: { codec: "avc", width, height },
+    audio: at ? { codec: audio.codec, numberOfChannels: audio.numberOfChannels, sampleRate: audio.sampleRate } : undefined,
+  });
+  let failure, firstAudio = true, frames = 0, encoded = 0, lastKey = -Infinity;
+  const fail = e => { failure ??= e; };
+  const check = () => { signal.throwIfAborted(); if (failure) throw failure; };
+  const us = s => Math.round(s * 1e6);
+  // Each stream is ordered, but the decoder can lag behind audio.
+  function timeline() {
+    let i = 0;
+    return (t, duration = 0) => {
+      while (i < ranges.length && t >= ranges[i].end - 1e-6) i++;
+      const range = ranges[i];
+      if (!range || t < range.start - 1e-6 || t + duration > range.end + 1e-6) return null;
+      return us(range.offset + Math.max(0, t - range.start));
+    };
+  }
+  const videoTime = timeline(), audioTime = timeline();
+  const encoder = new VideoEncoder({
+    error: fail,
+    output(chunk, meta) {
+      try { mux.addVideoChunk(chunk, meta); encoded++; } catch (e) { fail(e); }
+    },
+  });
+  const decoder = new VideoDecoder({
+    error: fail,
+    output(frame) {
+      try {
+        check();
+        const timestamp = videoTime(frame.timestamp / 1e6);
+        if (timestamp == null) return;
+        const keyFrame = timestamp - lastKey >= 2e6;
+        if (keyFrame) lastKey = timestamp;
+        const clipped = new VideoFrame(frame, { timestamp });
+        try { encoder.encode(clipped, { keyFrame }); frames++; } finally { clipped.close(); }
+      } catch (e) { fail(e); } finally { frame.close(); }
+    },
+  });
+  try {
+    encoder.configure({ codec, width, height, latencyMode: "realtime", avc: { format: "avc" },
+      bitrate: Math.max(1200000, Math.min(18000000, width * height * 4)), framerate: 30 });
+    decoder.configure({ codec, codedWidth: width, codedHeight: height, description });
+    for await (const segment of fragments) {
+      check();
+      const f = parseFragment(segment);
+      for (const s of f[vt.id]?.samples || []) {
+        check();
+        while (decoder.decodeQueueSize > 8 || encoder.encodeQueueSize > 8) {
+          await new Promise(resolve => setTimeout(resolve, 4));
+          check();
+        }
+        decoder.decode(new EncodedVideoChunk({ type: s.key ? "key" : "delta", data: s.data,
+          timestamp: us((s.time + s.cts) / vt.timescale), duration: us(s.duration / vt.timescale) }));
+      }
+      // Copy whole audio packets only. Never include a packet that crosses into a removed span.
+      if (at) for (const s of f[at.id]?.samples || []) {
+        const d = s.duration / at.timescale;
+        const stamp = audioTime(s.time / at.timescale, d);
+        if (stamp == null) continue;
+        mux.addAudioChunkRaw(s.data, "key", stamp, us(d), firstAudio ? { decoderConfig: {
+          codec: audio.codecString, sampleRate: audio.sampleRate, numberOfChannels: audio.numberOfChannels,
+          description: audio.description } } : undefined);
+        firstAudio = false;
+      }
+      progress();
+    }
+    await decoder.flush();
+    check();
+    await encoder.flush();
+    check();
+    if (!frames || frames !== encoded || (at && firstAudio)) throw new Error("Couldn’t keep all selected tracks. Try a longer section.");
+    mux.finalize();
+    return new Blob([output.buffer], { type: "video/mp4" });
+  } finally {
+    if (decoder.state !== "closed") decoder.close();
+    if (encoder.state !== "closed") encoder.close();
+  }
+}

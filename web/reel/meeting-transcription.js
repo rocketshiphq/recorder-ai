@@ -7,10 +7,10 @@ import { normalizeWhisperLanguage } from "./whisper-languages.js?v=20261126-lang
 export const MEETING_TRANSCRIPTION_ENGINE = "Whisper large-v3-turbo q8 (onnx-community, Transformers.js 3.0.0, ONNX Runtime WASM/CPU)";
 export const MAX_MEETING_SECONDS = 3 * 60 * 60;
 const SAMPLE_RATE = 16_000;
-const WORKER_URL = new URL("./meeting-transcription-worker.js?v=20261126-language", import.meta.url);
+const WORKER_URL = new URL("./meeting-transcription-worker.js?v=20261228-cuts", import.meta.url);
 
 /** Decode audio, resample to Whisper's 16 kHz mono input, and transcribe locally. */
-export async function transcribeMeeting(blob, { onProgress = () => {}, signal, language = "en" } = {}) {
+export async function transcribeMeeting(blob, { onProgress = () => {}, signal, language = "en", findFillers = false } = {}) {
   if (!(blob instanceof Blob) || blob.size === 0) throw new Error("Choose a non-empty recording to transcribe.");
   if (signal?.aborted) throw abortError();
   onProgress({ phase: "decode", progress: 0, message: "Reading recording audio locally…" });
@@ -32,7 +32,7 @@ export async function transcribeMeeting(blob, { onProgress = () => {}, signal, l
     const mono = mixToMono(decoded);
     const pcm = resample(mono, decoded.sampleRate, SAMPLE_RATE);
     onProgress({ phase: "decode", progress: 1, message: "Audio ready for local transcription." });
-    return await transcribePCM(pcm, { onProgress, signal, language });
+    return await transcribePCM(pcm, { onProgress, signal, language, findFillers });
   } finally {
     await context?.close().catch(() => {});
   }
@@ -77,7 +77,7 @@ export function buildMeetingSummary(segments, maxSentences = 3) {
   return `Transcript excerpt — ${sentences.slice(0, maxSentences).join(" ")}`;
 }
 
-export function transcribePCM(pcm, { onProgress = () => {}, signal, language = "en" }) {
+export function transcribePCM(pcm, { onProgress = () => {}, signal, language = "en", findFillers = false }) {
   const duration = pcm.length / SAMPLE_RATE;
   return new Promise((resolve, reject) => {
     const worker = new Worker(WORKER_URL, { type: "module", name: "reel-meeting-transcription" });
@@ -94,6 +94,10 @@ export function transcribePCM(pcm, { onProgress = () => {}, signal, language = "
     worker.onmessage = ({ data }) => {
       if (data.type === "progress") onProgress(data.progress);
       else if (data.type === "result") {
+        if (findFillers) {
+          finish(resolve, fillerCuts(data.chunks, duration));
+          return;
+        }
         const segments = normalizeSegments(data.chunks, data.text, duration);
         finish(resolve, {
           text: data.text.trim(), segments, language: normalizeWhisperLanguage(data.language ?? language), engine: MEETING_TRANSCRIPTION_ENGINE,
@@ -102,7 +106,7 @@ export function transcribePCM(pcm, { onProgress = () => {}, signal, language = "
       } else if (data.type === "error") finish(reject, new Error(data.message));
     };
     worker.onerror = (event) => finish(reject, new Error(event.message || "Local transcription worker failed."));
-    worker.postMessage({ type: "transcribe", pcm, sampleRate: SAMPLE_RATE, language: normalizeWhisperLanguage(language) }, [pcm.buffer]);
+    worker.postMessage({ type: "transcribe", findFillers, pcm, sampleRate: SAMPLE_RATE, language: normalizeWhisperLanguage(language) }, [pcm.buffer]);
   });
 }
 
@@ -121,3 +125,17 @@ export function normalizeSegments(chunks, text, duration) {
 }
 
 function abortError() { return new DOMException("Transcription cancelled.", "AbortError"); }
+
+// Accept only isolated hesitation sounds with explicit word-level timing. Never
+// infer an end from the next word, which may follow a long pause.
+export function fillerCuts(chunks, duration) {
+  const cuts = [];
+  for (const chunk of chunks || []) {
+    const [start, end] = chunk.timestamp || [];
+    const word = String(chunk.text || "").trim().replace(/^[.,!?…]+|[.,!?…]+$/g, "");
+    if (!/^(?:u+m+|u+h+)$/i.test(word) || !Number.isFinite(start) || !Number.isFinite(end)
+        || start < 0 || end > duration || end - start < 0.06 || end - start > 1.2) continue;
+    cuts.push({ start, end, word });
+  }
+  return cuts;
+}

@@ -534,6 +534,37 @@ final class CalendarMeetingTests: XCTestCase {
         XCTAssertFalse(watchdog.shouldStop(active: nil, now: start.addingTimeInterval(60)))
     }
 
+    func testTeamsFreeLauncherRequiresOneExactAuthorizedInvitation() throws {
+        let source = "https://teams.live.com/meet/123456789?p=TestToken"
+        let expected = try XCTUnwrap(MeetingLinkParser.parse(source))
+        let page = "https://teams.live.com/dl/launcher/launcher.html?" +
+            "url=%2F_%23%2Fmeet%2F123456789%3Fp%3DTestToken%26anon%3Dtrue&type=meet&" +
+            "deeplinkId=00000000-0000-4000-8000-000000000001&directDl=true&msLaunch=true&" +
+            "enableMobilePage=true&suppressPrompt=true"
+        XCTAssertTrue(MeetingLinkParser.matchesObservedPage([page], expected: expected))
+        XCTAssertNil(MeetingLinkParser.parse(page))
+        XCTAssertNil(MeetingLinkParser.observedCallPage(page))
+        XCTAssertFalse(MeetingLinkParser.matchesObservedPage([page, page], expected: expected))
+        XCTAssertFalse(MeetingLinkParser.matchesObservedPage(["https://teams.live.com/v2/"], expected: expected))
+        for other in [source + "&p=other", source + "&extra=true", "https://teams.live.com/meet/123456789",
+                      "https://teams.microsoft.com/meet/123456789?p=TestToken"] {
+            let invalid = try XCTUnwrap(MeetingLinkParser.parse(other))
+            XCTAssertFalse(MeetingLinkParser.matchesObservedPage([page], expected: invalid), other)
+        }
+        for (original, replacement) in [
+            ("123456789", "123456780"), ("TestToken", "testtoken"), ("TestToken", "TestToken%26p%3Dother"),
+            ("anon%3Dtrue", "anon%3Dfalse"), ("anon%3Dtrue", "anon%3Dtrue%23fragment"),
+            ("type=meet", "type=meet&type=meet"), ("type=meet", "type=chat"), ("00000001", "invalid"),
+            ("directDl=true", "msLaunch=true"), ("msLaunch=true", "msLaunch=false"),
+            ("suppressPrompt=true", "suppressPrompt=true&extra=true"), ("launcher.html", "other.html"),
+            ("teams.live.com", "teams.microsoft.com"), ("teams.live.com", "user@teams.live.com"),
+            ("teams.live.com", "teams.live.com:443"), ("https:", "http:"), ("suppressPrompt=true", "suppressPrompt=true#x")
+        ] {
+            let invalid = page.replacingOccurrences(of: original, with: replacement)
+            XCTAssertFalse(MeetingLinkParser.matchesObservedPage([invalid], expected: expected), invalid)
+        }
+    }
+
     func testObservedTeamsPageRequiresExactIdentity() throws {
         let expected = try XCTUnwrap(MeetingLinkParser.parse("https://teams.microsoft.com/meet/123456789?p=passcode"))
         XCTAssertTrue(MeetingLinkParser.matchesObservedPage([expected.url.absoluteString], expected: expected))

@@ -17,7 +17,16 @@ async function segmenter() {
         baseOptions: { modelAssetPath: VENDOR + "selfie_segmenter.tflite", delegate },
         runningMode: "VIDEO", outputCategoryMask: false, outputConfidenceMasks: true,
       });
-      try { return await make("GPU"); } catch { return await make("CPU"); }
+      // Software WebGL can initialize successfully but stall audio delivery
+      // on every mask readback. Prefer the CPU delegate on those devices.
+      try {
+        const gl = new OffscreenCanvas(1, 1).getContext("webgl2", { failIfMajorPerformanceCaveat: true });
+        if (gl) {
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+          return await make("GPU");
+        }
+      } catch { /* GPU initialization failed. */ }
+      return make("CPU");
     })();
     segmenterPromise.catch(() => { segmenterPromise = null; });
   }
@@ -48,19 +57,40 @@ export async function createCameraEffect(cameraTrack, mode, image = null, size =
   const writer = generator.writable.getWriter();
   const W = size.width, H = size.height;      // 640x360 is plenty for the bubble; camera-only uses the camera size
   const frameC = new OffscreenCanvas(W, H), fctx = frameC.getContext("2d", { willReadFrequently: false });
-  const maskC = new OffscreenCanvas(W, H), mctx = maskC.getContext("2d");
+  // Keep the foreground at capture resolution. Reading back a full 720p
+  // segmentation mask and blurring that many pixels can starve microphone
+  // delivery on software-rendered browsers.
+  const scale = Math.min(1, 320 / Math.max(W, H));
+  const w = Math.max(1, Math.round(W * scale)), h = Math.max(1, Math.round(H * scale));
+  const small = new OffscreenCanvas(w, h), sctx = small.getContext("2d");
+  const maskC = new OffscreenCanvas(w, h), mctx = maskC.getContext("2d");
   const outC = new OffscreenCanvas(W, H), octx = outC.getContext("2d");
-  const maskImage = new ImageData(W, H);
+  const maskImage = new ImageData(w, h);
   let current = mode, bg = image, stopped = false, lastTs = -1;
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    reader.cancel().catch(() => {});
+    try { generator.stop(); } catch {}
+  }
+
+  async function writeFrame(output) {
+    // A rejected write can leave the frame owned by the producer. A stopped
+    // track cannot accept a fallback frame either.
+    try { await writer.write(output); }
+    catch { stop(); }
+    finally { output.close(); }
+  }
 
   (async () => {
     while (!stopped) {
       let r;
       try { r = await reader.read(); } catch { break; }
       if (r.done) break;
-      const frame = r.value;
+      const frame = r.value, started = performance.now();
       try {
-        if (current === "none") { await writer.write(frame.clone()); continue; }
+        if (current === "none") { await writeFrame(frame.clone()); continue; }
         // Cover-crop to the processing size.
         const sw = frame.displayWidth, sh = frame.displayHeight, s = Math.max(W / sw, H / sh);
         const cw = W / s, ch = H / s;
@@ -68,40 +98,54 @@ export async function createCameraEffect(cameraTrack, mode, image = null, size =
         let ts = Math.round(frame.timestamp / 1000);
         if (ts <= lastTs) ts = lastTs + 1;
         lastTs = ts;
-        const result = seg.segmentForVideo(frameC, ts);
-        const conf = result.confidenceMasks && result.confidenceMasks[0];
-        if (conf) {
-          const a = conf.getAsFloat32Array(), px = maskImage.data;
-          for (let i = 0, j = 3; i < a.length; i++, j += 4) px[j] = a[i] * 255;
-          mctx.putImageData(maskImage, 0, 0);
+        sctx.drawImage(frameC, 0, 0, w, h);
+        const result = seg.segmentForVideo(small, ts);
+        try {
+          const a = result.confidenceMasks?.[0]?.getAsFloat32Array(), px = maskImage.data;
+          // A missing mask must not reuse the previous foreground.
+          if (a?.length !== w * h) px.fill(0);
+          else for (let i = 0, j = 3; i < a.length; i++, j += 4) px[j] = a[i] * 255;
+        } finally { result.close?.(); }
+        // Blur on the small canvas, scaling the radius and overscan with it.
+        if (current === "blur") {
+          const pad = 20 * scale;
+          mctx.clearRect(0, 0, w, h);
+          mctx.filter = `blur(${14 * scale}px)`;
+          try { mctx.drawImage(small, -pad, -pad, w + 2 * pad, h + 2 * pad); }
+          finally { mctx.filter = "none"; }
+          octx.drawImage(maskC, 0, 0, W, H);
+        } else {
+          // Transparent images must not retain pixels from the previous frame.
+          gradient(octx, W, H);
+          if (bg) {
+            const k = Math.max(W / bg.width, H / bg.height);
+            octx.drawImage(bg, (W - bg.width * k) / 2, (H - bg.height * k) / 2, bg.width * k, bg.height * k);
+          }
         }
-        result.close && result.close();
-        // Background.
-        octx.save();
-        octx.globalCompositeOperation = "source-over";
-        if (current === "blur") { octx.filter = "blur(14px)"; octx.drawImage(frameC, -20, -20, W + 40, H + 40); octx.filter = "none"; }
-        else if (bg) { const k = Math.max(W / bg.width, H / bg.height); octx.drawImage(bg, (W - bg.width * k) / 2, (H - bg.height * k) / 2, bg.width * k, bg.height * k); }
-        else gradient(octx, W, H);
-        octx.restore();
-        // Person: frame masked by the confidence mask, on top.
-        mctx.save();
-        mctx.globalCompositeOperation = "source-in";
-        mctx.drawImage(frameC, 0, 0);
-        mctx.restore();
-        octx.drawImage(maskC, 0, 0);
-        const out = new VideoFrame(outC, { timestamp: frame.timestamp });
-        await writer.write(out);
-      } catch (e) {
-        // Keep the camera alive even if one frame fails.
-        try { await writer.write(frame.clone()); } catch {}
+        // Apply the upscaled mask to the original, sharp camera frame.
+        mctx.putImageData(maskImage, 0, 0);
+        fctx.save();
+        fctx.globalCompositeOperation = "destination-in";
+        try { fctx.drawImage(maskC, 0, 0, W, H); } finally { fctx.restore(); }
+        octx.drawImage(frameC, 0, 0);
+        await writeFrame(new VideoFrame(outC, { timestamp: frame.timestamp }));
+      } catch {
+        // Keep the track alive without exposing the raw background on failure.
+        try {
+          gradient(octx, W, H);
+          await writeFrame(new VideoFrame(outC, { timestamp: frame.timestamp }));
+        } catch { stop(); }
       } finally { frame.close(); }
+      // Buffered camera reads can keep resolving as microtasks after slow
+      // segmentation. Give audio delivery a turn before taking the next frame.
+      if (!stopped && performance.now() - started > 16) await globalThis.scheduler?.yield?.();
     }
   })();
 
   return {
     track: generator,
     setMode(m, img) { current = m; if (img !== undefined) bg = img; },
-    stop() { stopped = true; reader.cancel().catch(() => {}); try { generator.stop(); } catch {} },
+    stop,
   };
 }
 

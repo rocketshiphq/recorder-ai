@@ -1,6 +1,6 @@
 # Reel cloud meeting worker
 
-A Cloud Run Job task opens a visible browser, requests entry and captures only the admitted meeting's received system audio. It does not create or upload a meeting video. The separate opt-in diagnostic screenshots below are unchanged. The meeting API processes the saved audio after the worker reports completion. Keep the calendar route scoped to authorized owners and providers. Verify your meeting policies and host admission with an authorized test account before enabling automatic capture.
+A worker opens a visible browser and records received audio after admission. A dedicated Google Meet worker can also capture the meeting tab for approved calendar selections. The separate opt-in diagnostic screenshots below are unchanged. The meeting API processes the saved audio after the worker reports completion. Keep the calendar route scoped to authorized owners and providers. Verify your meeting policies and host admission with an authorized test account before enabling automatic capture.
 
 ## Build and deploy
 
@@ -31,7 +31,9 @@ The API launches a task by setting `BOT_PAYLOAD_GCS_URI` to a private JSON objec
 }
 ```
 
-Recording and admission limits are 1–10,800 and 1–900 seconds, respectively. The API supplies explicit consent and observes authenticated status callbacks with execution identity and sequence number. A create-only GCS execution lock prevents duplicate joining. Audio capture starts after the worker observes admission and stops on provider removal, call end, connection loss, duration limit or termination. The job uploads a mono 16 kHz WAV to the private execution prefix. Older execution prefixes that contain `recording.mp4` remain available to the meeting service for audio recovery and legacy video downloads. The API processes and delivers notes with the [meeting service](../meeting-service/README.md).
+Before enabling video, verify the worker identity can create `recording.mp4` under the same private execution prefix as `system-audio.wav`. A suffix allowlist for audio and captions alone will silently leave completed meetings without video. Test a synthetic MP4 larger than 8 MiB with the deployed identity and create-only precondition, then check playback using an authorized reader. Keep read, overwrite and deletion privileges separate.
+
+Recording and admission limits are 1–10,800 and 1–900 seconds, respectively. The API supplies explicit consent and observes authenticated status callbacks with execution identity and sequence number. A create-only GCS execution lock prevents duplicate joining. Audio capture starts after the worker observes admission and stops on provider removal, call end, connection loss, duration limit or termination. The job uploads a mono 16 kHz WAV to the private execution prefix. When approved for video, the dedicated worker also records the admitted Meet tab at 1280 × 720 and 10 fps, including presentations visible in that tab. It stops taking frames on main-frame navigation. It combines the video with the WAV and verifies the H.264 and AAC tracks before uploading a private `recording.mp4`. The WAV remains the source for notes if the optional video fails. Allow at least 4 GiB of free scratch space for a three-hour recording. Existing audio-only recordings stay audio-only. The API processes and delivers notes with the [meeting service](../meeting-service/README.md).
 
 Guest restrictions, provider UI changes, lobby policies and CAPTCHA can prevent entry. The supported cloud pilot scopes in the calendar API are Google Meet and Microsoft Teams. `BOT_DIAGNOSTICS=1` saves viewport snapshots and body text under the private execution's `debug/` prefix for authorized tests. Those files can contain visible meeting information.
 

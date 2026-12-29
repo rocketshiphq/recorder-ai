@@ -14,6 +14,17 @@ class PolicyTests(unittest.TestCase):
                     callback_token='x'*48, output_bucket='reel-private',
                     output_prefix='reel-meetings/bot/'+hashlib.sha256(owner.encode()).hexdigest()+'/'+execution+'/')
 
+    def test_video_requires_explicit_consent_and_dedicated_meet_worker(self):
+        payload = dict(self.payload(), capture_video=True)
+        with self.assertRaisesRegex(ValueError, 'invalid_video_approval'):
+            validate_payload(payload, 'https://service.example')
+        payload.update(gce_pilot=True, entry_deadline='2027-01-01T00:00:00Z',
+                       callback_url='https://service.example/internal/bot/status')
+        with self.assertRaisesRegex(ValueError, 'invalid_video_approval'):
+            validate_payload(payload, 'https://service.example')
+        payload['consent']['video'] = True
+        self.assertTrue(validate_payload(payload, 'https://service.example')['capture_video'])
+
     def test_valid_payload(self):
         self.assertEqual(validate_payload(self.payload(), 'https://service.example')['max_duration_seconds'], 3600)
 

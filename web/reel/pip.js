@@ -27,6 +27,14 @@ const CSS = `
   body.compact .wrap > .nocam { display: none; }
   body.compact .wrap > .nocam:only-child { display: grid; width: 100%; height: 100%; border-radius: 0; color: var(--reel-media-text); }
   body.compact .bar { position: static; opacity: 1; background: none; flex-wrap: nowrap; gap: 4px; padding: 4px; }
+  .bar.confirming { opacity: 1; background: var(--reel-media-surface); }
+  .bar.confirming span { text-align: center; font-weight: 600; }
+  body.compact .bar button { padding-inline: 7px; }
+  @media (max-width: 260px) {
+    .wrap > .nocam:not(:only-child) { color: transparent; }
+    .bar { gap: 4px; padding: 5px; }
+    .bar button { padding: 5px 7px; }
+  }
   body.compact.countdown .bar { visibility: hidden; }
 `;
 
@@ -36,7 +44,7 @@ const CSS = `
  */
 export async function openBubble({ stream, size = 220, compactControls = false, handlers }) {
   if (!pipSupported()) return null;
-  const win = await window.documentPictureInPicture.requestWindow({ width: compactControls ? 350 : size, height: compactControls ? 54 : size, disallowReturnToOpener: true });
+  const win = await window.documentPictureInPicture.requestWindow({ width: compactControls ? 440 : size, height: compactControls ? 54 : size, disallowReturnToOpener: true });
   const doc = win.document;
   const theme = doc.createElement("link");
   theme.rel = "stylesheet";
@@ -60,12 +68,35 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
   const time = doc.createElement("span"); time.className = "time"; time.textContent = "0:00";
   const pause = doc.createElement("button"); pause.textContent = "Pause"; pause.title = "Pause / resume";
   const draw = doc.createElement("button"); draw.textContent = "Draw"; draw.title = "Open drawing preview"; draw.hidden = true;
+  const restart = doc.createElement("button"); restart.textContent = "Restart"; restart.title = "Discard this take and start again";
+  restart.hidden = !handlers.onRestart;
   const stop = doc.createElement("button"); stop.textContent = "Stop"; stop.className = "stop"; stop.title = "Stop recording";
   const cancel = doc.createElement("button"); cancel.textContent = "✕"; cancel.title = "Cancel (discard)";
   if (compactControls) bar.appendChild(badge);
   else wrap.appendChild(badge);
-  pause.disabled = stop.disabled = true;
-  bar.append(time, pause, draw, stop, cancel);
+  restart.disabled = pause.disabled = stop.disabled = true;
+  bar.append(time, pause, draw, restart, stop, cancel);
+  const controls = [...bar.children];
+  const question = doc.createElement("span");
+  question.textContent = "Discard this take?";
+  question.setAttribute("role", "alert");
+  const keep = doc.createElement("button"); keep.textContent = "Keep take";
+  const confirm = doc.createElement("button"); confirm.textContent = "Restart"; confirm.className = "stop";
+  function restoreControls() {
+    bar.classList.remove("confirming");
+    bar.replaceChildren(...controls);
+  }
+  restart.addEventListener("click", () => {
+    bar.classList.add("confirming");
+    bar.replaceChildren(question, keep, confirm);
+    keep.focus();
+  });
+  keep.addEventListener("click", () => { restoreControls(); restart.focus(); });
+  confirm.addEventListener("click", () => {
+    if (restart.disabled || !bar.contains(confirm)) return;
+    restoreControls();
+    handlers.onRestart();
+  });
   wrap.appendChild(bar);
   doc.body.appendChild(wrap);
   pause.addEventListener("click", () => handlers.onPause && handlers.onPause());
@@ -74,7 +105,13 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
   stop.addEventListener("click", () => handlers.onStop && handlers.onStop(win.navigator));
   cancel.addEventListener("click", () => handlers.onCancel && handlers.onCancel());
   let waitingForLink = false;
-  doc.addEventListener("keydown", (e) => { if (!waitingForLink) handlers.onKey?.(e, win.navigator); });
+  doc.addEventListener("keydown", (e) => {
+    if (bar.contains(keep)) {
+      if (e.key === "Escape") keep.click();
+      return;
+    }
+    if (!waitingForLink) handlers.onKey?.(e, win.navigator);
+  });
   win.addEventListener("pagehide", () => { if (!waitingForLink) handlers.onClose?.(); });
   if (stream) media.play().catch(() => {});
 
@@ -101,7 +138,8 @@ export async function openBubble({ stream, size = 220, compactControls = false, 
       for (const state of ["paused", "recording", "preparing"]) doc.body.classList.toggle(state, phase === state);
       const status = { countdown: "Starting…", preparing: "Starting…", recording: "Recording", paused: "Paused", finishing: "Saving…" }[phase] || "Ready";
       if (badge.textContent !== status) badge.textContent = status;
-      pause.disabled = stop.disabled = phase !== "recording" && phase !== "paused";
+      restart.disabled = pause.disabled = stop.disabled = phase !== "recording" && phase !== "paused";
+      if (restart.disabled && bar.contains(keep)) restoreControls();
       pause.textContent = phase === "paused" ? "Resume" : "Pause";
       if (canDraw !== undefined) draw.hidden = !canDraw;
       const s = Math.floor(elapsed || 0);

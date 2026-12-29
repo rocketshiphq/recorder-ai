@@ -1,4 +1,4 @@
-import { canRequestLiveNotetaker, captureAlert, meetingStatus, mountMeetingCalendar, recoveryAction, recoveryExplanation, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261223-capture-health";
+import { canRequestLiveNotetaker, captureAlert, meetingStatus, mountMeetingCalendar, recoveryAction, recoveryExplanation, relayMeetingSchedule, stopExplanation } from "./meeting-calendar.js?v=20261228-video";
 import * as firebase from "./reel/firebase.js?v=20261217-inline-startup";
 import * as org from "./organization.js?v=20261202-notetaker-entry";
 import { downloadURL, File, viewerURL } from "./reel/core.js?v=20261105-parity2";
@@ -547,7 +547,7 @@ function upcomingStatus(event, now) {
   if (event.capture_provider === "desktop") return "Manual recording";
   if (event.capture_provider === "cloud") {
     if (event.consent_mode === "ask") return "Approve bot to record";
-    if (event.consent_mode === "approved") return "Bot will join · audio only";
+    if (event.consent_mode === "approved") return event.capture_video === true ? "Bot will join · video and audio" : "Bot will join · audio only";
   }
   return "On your calendar";
 }
@@ -1235,8 +1235,9 @@ function renderNote() {
   }
   const localAudioID = note.local_recording_ids?.find(id => /^[0-9a-f-]{36}$/i.test(id));
   if (localAudioID) head.append(audioControl({ id: localAudioID.toLowerCase() }));
-  const recorded = upcomingEvents.find(e => e.audio_available && e.note_id === note.id);
-  if (recorded) head.append(audioControl({ event: recorded.id }));
+  const recorded = upcomingEvents.find(e => e.note_id === note.id);
+  if (recorded?.video_available) head.append(artifactControl({ event: recorded.id, kind: "video" }));
+  if (recorded?.audio_available) head.append(artifactControl({ event: recorded.id, kind: "audio" }));
   const unique = (value) => [...new Set((Array.isArray(value) ? value : []).filter((item) => typeof item === "string" && item))];
   const people = unique(note.attendees), recipients = unique(note.recipients), invited = unique(ws?.shared_with);
   if (people.length) {
@@ -1496,8 +1497,11 @@ function releaseAudio() {
   if (audioURL) URL.revokeObjectURL(audioURL);
   audioURL = null;
 }
-function audioControl(source) {
-  const button = node("button", "nt-join", "Load audio");
+function audioControl(source) { return artifactControl({ ...source, kind: "audio" }); }
+function artifactControl(source) {
+  const kind = source.kind || "audio";
+  const label = kind === "video" ? "Play video" : "Play audio";
+  const button = node("button", "nt-join", label);
   button.type = "button";
   button.addEventListener("click", async () => {
     const user = currentUser;
@@ -1511,11 +1515,12 @@ function audioControl(source) {
       return response;
     };
     try {
-      const player = node("audio", "nt-player");
+      const player = node(kind === "video" ? "video" : "audio", "nt-player");
       player.controls = true; player.preload = "metadata";
-      player.setAttribute("aria-label", "Meeting audio");
+      if (kind === "video") player.playsInline = true;
+      player.setAttribute("aria-label", kind === "video" ? "Meeting video" : "Meeting audio");
       if (source.event) {
-        const response = await get(organization.meetingServiceURL + "/calendar/meetings/" + encodeURIComponent(source.event) + "/artifacts/audio");
+        const response = await get(organization.meetingServiceURL + "/calendar/meetings/" + encodeURIComponent(source.event) + "/artifacts/" + kind);
         const url = new URL((await response.json()).url);
         if (!check() || url.protocol !== "https:" || url.hostname !== "storage.googleapis.com") throw new Error();
         player.src = url.href;
@@ -1534,10 +1539,14 @@ function audioControl(source) {
         player.src = audioURL;
       }
       player.addEventListener("error", () => {
-        button.disabled = false; button.textContent = "Audio unavailable · Retry"; player.replaceWith(button);
+        button.disabled = false; button.textContent = (kind === "video" ? "Video" : "Audio") + " unavailable · Retry"; player.replaceWith(button);
+      });
+      player.addEventListener("play", () => {
+        document.querySelectorAll(".nt-player").forEach(other => { if (other !== player) other.pause(); });
       });
       button.replaceWith(player);
-    } catch { button.disabled = false; button.textContent = "Audio unavailable · Retry"; }
+      player.play().catch(() => {});
+    } catch { button.disabled = false; button.textContent = (kind === "video" ? "Video" : "Audio") + " unavailable · Retry"; }
   });
   return button;
 }
@@ -1561,7 +1570,7 @@ async function loadNote() {
     markReady("reel:note-ready");
     if (!privateCopy && !upcomingLoaded) {
       await loadUpcoming();
-      if (current() && upcomingEvents.some(e => e.audio_available && e.note_id === id)) render();
+      if (current() && upcomingEvents.some(e => (e.audio_available || e.video_available) && e.note_id === id)) render();
     }
   } catch { if (current()) { noteLoading = false; noteError = "Couldn't load meeting notes. Check your connection and click Refresh."; render(); } }
 }

@@ -6,7 +6,7 @@ import pytest
 from google.api_core.exceptions import PreconditionFailed
 from googleapiclient.errors import HttpError
 
-from attendee_copy import CopyConflict, DriveCopy, deliver_copy
+from attendee_copy import CopyConflict, DriveCopy, RecipientUnavailable, deliver_copy
 
 
 class Store:
@@ -50,6 +50,35 @@ class Drive:
         if self.fail_once:
             self.fail_once = False
             raise CopyConflict('ambiguous permission response')
+
+
+def test_drive_resumable_upload_handles_progress_without_redirect(monkeypatch):
+    from calendar_meetings import GoogleCalendarFactory
+    from googleapiclient.http import MediaIoBaseUpload
+
+    credentials = Mock()
+    credentials.with_subject.return_value = Mock(universe_domain='googleapis.com')
+    monkeypatch.setattr(GoogleCalendarFactory, '_credentials', Mock(return_value=credentials))
+    drive = DriveCopy('owner@example.test')
+    transport = drive.drive._http.http
+    assert transport.timeout == 25
+    assert 308 not in transport.redirect_codes
+    assert 302 in transport.redirect_codes
+
+    chunk = 256 * 1024
+    media = MediaIoBaseUpload(io.BytesIO(b'x' * (chunk + 1)), mimetype='audio/wav',
+                              chunksize=chunk, resumable=True)
+    request = drive.drive.files().create(body={'id': 'copy-id'}, media_body=media)
+    responses = Mock(side_effect=[
+        (httplib2.Response({'status': '200', 'location': 'https://example.test/upload'}), b''),
+        (httplib2.Response({'status': '308', 'range': f'bytes=0-{chunk - 1}'}), b''),
+        (httplib2.Response({'status': '200'}), b'{"id":"copy-id"}'),
+    ])
+    monkeypatch.setattr(transport, 'request', responses)
+    progress, result = request.next_chunk()
+    assert result is None and progress.resumable_progress == chunk
+    assert request.next_chunk()[1] == {'id': 'copy-id'}
+    assert responses.call_args.kwargs['headers']['Content-Range'] == f'bytes {chunk}-{chunk}/{chunk + 1}'
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -119,7 +148,8 @@ def test_only_verified_attendees_get_the_copy_and_retry_does_not_repeat_a_grant(
     with pytest.raises(CopyConflict):
         deliver_copy(store, 'occurrence-a', **kwargs)
     receipt = deliver_copy(store, 'occurrence-a', **kwargs)
-    assert receipt == {'status': 'partially_delivered', 'delivered_count': 1, 'unresolved_count': 1}
+    assert receipt == {'status': 'partially_delivered', 'delivered_count': 1, 'unresolved_count': 1,
+                       'unidentified_endpoint_count': 1, 'refused_count': 0}
     assert drive.recipients == ['present@outside.example']
     assert drive.uploads == 1
     assert deliver_copy(store, 'occurrence-a', **kwargs) == receipt
@@ -133,7 +163,43 @@ def test_no_verified_recipient_creates_no_drive_copy():
     source = {'owner': 'owner@example.test', 'recording_id': 'local-copy', 'generation': 1}
     receipt = deliver_copy(store, 'occurrence-b', source=source, resolve=lambda: ([], ['anonymous'], 'conference-b'),
                            drive=None, open_media=lambda: None, title='Review', mime='audio/mp4', clock=lambda: 0)
-    assert receipt == {'status': 'no_verified_attendees', 'delivered_count': 0, 'unresolved_count': 1}
+    assert receipt == {'status': 'no_verified_attendees', 'delivered_count': 0, 'unresolved_count': 1,
+                       'unidentified_endpoint_count': 1, 'refused_count': 0}
+
+
+def test_unidentified_endpoints_and_refused_grants_are_reported_separately(monkeypatch):
+    from attendee_copy import _attendance_unavailable
+
+    store = Store()
+    drive = Drive()
+    drive.fail_once = False
+    source = {'owner': 'owner@example.test', 'recording_id': 'take', 'generation': 1}
+    emails = ['present@example.test', 'refused@example.test']
+    unidentified = ['unidentified_participant'] * 3
+    grant = drive.ensure_reader
+
+    def ensure_reader(file_id, email, allowed, **kwargs):
+        if email == 'refused@example.test':
+            raise RecipientUnavailable()
+        grant(file_id, email, allowed, **kwargs)
+
+    monkeypatch.setattr(drive, 'ensure_reader', ensure_reader)
+    kwargs = dict(source=source, resolve=lambda: (emails, unidentified, 'room'), drive=drive,
+                  open_media=Mock(), title='Review', mime='audio/mp4', recheck=True)
+    receipt = deliver_copy(store, 'occurrence', **kwargs)
+    assert receipt == {'status': 'partially_delivered', 'delivered_count': 1, 'unresolved_count': 4,
+                       'unidentified_endpoint_count': 3, 'refused_count': 1, 'retryable': True}
+    monkeypatch.setattr('attendee_copy.DriveCopy', lambda owner: drive)
+    state, _ = next(iter(store.rows.values()))
+    assert _attendance_unavailable(state, 0, 'provider_attendance_unverified') == {
+        **{k: v for k, v in receipt.items() if k != 'retryable'}, 'reason': 'provider_attendance_unverified'}
+    emails.append('late@example.test')
+    unidentified.pop()
+    final = deliver_copy(store, 'occurrence', **{**kwargs, 'recheck': False})
+    assert final == {'status': 'partially_delivered', 'delivered_count': 2, 'unresolved_count': 3,
+                     'unidentified_endpoint_count': 2, 'refused_count': 1}
+    assert drive.recipients == ['present@example.test', 'late@example.test']
+    assert drive.uploads == 1
 
 
 def test_audit_late_arrival_joins_same_file_without_resending_and_conflicting_conference_is_rejected():

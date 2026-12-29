@@ -2300,6 +2300,22 @@ def test_silence_warning_is_visible_and_clears_on_audio(setup):
         assert item["status"] == "recording" and item.get("audio_warning") == warning
 
 
+@pytest.mark.parametrize("requested,missing", [(True, True), (False, False)])
+def test_completed_audio_only_meeting_reports_missing_requested_video(setup, requested, missing):
+    import calendar_runtime as runtime
+    client, store, claims, _, _ = setup
+    event = post(client, "/calendar/connect", {"calendar_ids": ["primary"]}).json["events"][0]
+    key = "calendar/" + runtime.digest(claims["email"])
+    state, generation = store.load(key)
+    state["events"][event["id"]].update(status="completed", execution_id="saved")
+    store.cas(key, state, generation)
+    store.cas("executions/saved", {"event_id": event["id"], "owner_id": claims["sub"], "status": "completed",
+              "capture_video": requested, "audio_generation": 18, "artifacts": {"system-audio.wav": True}}, 0)
+    item = client.get("/calendar/meetings", headers={"Authorization": "Bearer firebase"}).json["meetings"][0]
+    assert item["audio_available"] and not item["video_available"]
+    assert item.get("video_missing", False) is missing
+
+
 def test_owner_audio_playback_uses_original_occurrence_and_bound_generation(setup, monkeypatch):
     from unittest.mock import MagicMock
     import google.auth
@@ -2313,8 +2329,8 @@ def test_owner_audio_playback_uses_original_occurrence_and_bound_generation(setu
                                         desktop_occurrence_start="2026-01-02T04:00:00+01:00")
     store.cas(key, state, generation)
     store.cas("executions/saved", {"event_id": event["id"], "owner_id": claims["sub"], "status": "completed",
-              "audio_generation": 18, "output_bucket": "private-test-bucket", "output_prefix": "test/",
-              "artifacts": {"system-audio.wav": True}}, 0)
+              "audio_generation": 18, "video_generation": 42, "output_bucket": "private-test-bucket", "output_prefix": "test/",
+              "artifacts": {"system-audio.wav": True, "recording.mp4": True}}, 0)
     headers = {"Authorization": "Bearer firebase"}
     item = client.get("/calendar/meetings", headers=headers).json["meetings"][0]
     assert item["audio_available"]
@@ -2331,6 +2347,14 @@ def test_owner_audio_playback_uses_original_occurrence_and_bound_generation(setu
     bucket.blob.assert_called_once_with("test/system-audio.wav")
     assert sign.call_args.kwargs["generation"] == "18"
     assert sign.call_args.kwargs["response_type"] == "audio/wav"
+    assert sign.call_args.kwargs["response_disposition"].startswith("inline")
+    assert item["video_available"] is True
+    response = client.get("/calendar/meetings/" + event["id"] + "/artifacts/video", headers=headers)
+    assert response.json == {"url": sign.return_value, "expires_in": 300}
+    assert response.headers["Cache-Control"] == "no-store"
+    bucket.blob.assert_called_with("test/recording.mp4")
+    assert sign.call_args.kwargs["generation"] == "42"
+    assert sign.call_args.kwargs["response_type"] == "video/mp4"
     assert sign.call_args.kwargs["response_disposition"].startswith("inline")
 
 

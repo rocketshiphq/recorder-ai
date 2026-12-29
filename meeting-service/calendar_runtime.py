@@ -20,7 +20,7 @@ from requests.exceptions import ConnectionError, Timeout
 from calendar_meetings import (same_account, org_placeholder_uid, _kept_uid, DISPATCH_LEAD_SECONDS, ENTRY_LEAD_SECONDS, LOCAL_FIRST_GRACE_SECONDS, CalendarMeetingError, CalendarMeetings,
                                CalendarProviderError, CalendarSelectionChanged, DesktopEntryDenied, DesktopEntryInProgress, GoogleCalendarFactory,
                                canonical_join_url, cloud_capture_enabled, cloud_requires_calendar,
-                               effective_cloud_providers, automatic_entry_allowed)
+                               effective_cloud_providers, automatic_entry_allowed, cloud_entry_allowed)
 from reel_organization import is_internal_email, meeting_domain_enabled, organization_domain, public_account_access, trusted_origins
 
 
@@ -186,6 +186,46 @@ def gce_team_enabled():
     return os.getenv("BOT_GCE_TEAM_ENABLED") == "1" and not public_account_access() and meeting_domain_enabled()
 
 
+def video_approval_key(owner, config):
+    # A calendar change invalidates video approval independently of audio consent.
+    return digest(json.dumps([owner.lower(), config.get("scope_revision", "legacy"),
+                              sorted(config.get("calendar_ids", []))], separators=(",", ":")))
+
+
+def video_approved(owner, config, event):
+    if (not gce_team_enabled() or not is_internal_email(owner) or not config.get("enabled")
+            or config.get("consent_mode") != "approved" or event.get("calendar_id") in (None, "browser")
+            or event.get("calendar_id") not in config.get("calendar_ids", ())
+            or not cloud_entry_allowed(event, owner, config)
+            or urlsplit(event.get("join_url") or "").hostname != "meet.google.com"):
+        return False
+    return video_approval_key(owner, config) in os.environ.get("MEET_VIDEO_SCOPES", "").split(",")
+
+
+def capture_meet_video(store, owner, config, event, **load_options):
+    """A shared Meet has one recorder. Honor the organizer's exact approved occurrence too."""
+    if video_approved(owner, config, event):
+        return True
+    organizer = event.get("organizer_email")
+    if (not os.getenv("MEET_VIDEO_SCOPES") or not organizer or organizer == owner
+            or not is_internal_email(organizer) or not shared_cloud_capture_key(event)):
+        return False
+    try:
+        state, _ = getattr(store, "load_fresh", store.load)("calendar/" + digest(organizer), **load_options)
+        other = (state or {}).get("config") or {}
+        if video_approval_key(organizer, other) not in os.environ["MEET_VIDEO_SCOPES"].split(","):
+            return False
+        return any(e.get("status") in {"scheduled", "dispatching", "requesting_entry", "awaiting_admission",
+                                       "joined", "recording"}
+                   and not e.get("calendar_excluded") and not e.get("manual_desktop")
+                   and video_approved(organizer, other, e)
+                   and shared_cloud_capture_key(e) == shared_cloud_capture_key(event)
+                   for e in state.get("events", {}).values())
+    except Exception:
+        # A secondary calendar lookup must never break an authorized audio capture.
+        return False
+
+
 def gce_team_target(owner, provider, calendar_backed):
     if provider != "meet" or not calendar_backed or not gce_team_enabled() or not is_internal_email(owner):
         return None
@@ -260,6 +300,8 @@ def current_gce_entry_target(store, record, execution, *, active=False, **load_o
         target = gce_team_target(owner, record["provider"], calendar_backed)
     else:
         target = gce_pilot_target(owner, record["provider"], record["event_id"])
+    if record.get("capture_video") and not capture_meet_video(store, owner, config, event, **load_options):
+        return None
     if not target or list(target) != record.get("gce_pilot_target"):
         return None
     if not calendar_backed:
@@ -929,6 +971,10 @@ class BotDispatcher:
                           gce_pilot_target=list(gce_target),
                           event_fingerprint=gce_event_fingerprint(saved), scope_revision=config.get("scope_revision", "legacy"))
             if team_mode:
+                if capture_meet_video(self.store, owner, config, saved):
+                    payload["capture_video"] = record["capture_video"] = True
+                    payload["consent"]["video"] = True
+                    payload["display_name"] = "Notetaker AI - recording audio and video"
                 record.update(gce_room=digest(urlsplit(url).path.rstrip("/")),
                               gce_capture_deadline=capture_deadline.isoformat())
         attendee_names = current.get("attendee_names", {})
@@ -1306,6 +1352,9 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     if note_id and not public_account_access():
                         public["note_id"] = note_id
                     public["video_available"] = bool(record.get("artifacts", {}).get("recording.mp4"))
+                    if (record.get("capture_video") is True and record.get("status") == "completed"
+                            and public["audio_available"] and not public["video_available"]):
+                        public["video_missing"] = True
                     public["transcript_available"] = bool(record.get("artifacts", {}).get("transcript.txt"))
                     if public_account_access():
                         public["summary_available"] = bool(record.get("artifacts", {}).get("summary.json"))
@@ -1366,6 +1415,10 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                         "delivered": f"Meeting notes for this invitation are available in {notes_location()}.",
                     }.get((record or {}).get("processing_status"),
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
+            if public.get("status") == "scheduled" and video_approved(claims["email"], config, event):
+                public["capture_video"] = True
+            if record and record.get("capture_video"):
+                public["capture_video"] = True
             capture_health(public, record, datetime.now(UTC))
             if public.get("capture_stale"):
                 public["detail"] = "No recorder update for 90 seconds. Check whether recording is still active."
@@ -1600,7 +1653,7 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         now = datetime.now(UTC)
         visible = [event for event in (state or {}).get("events", {}).values()
                    if event.get("status") != "cancelled" and event.get("join_url")
-                   and automatic_entry_allowed(event)]
+                   and (automatic_entry_allowed(event) or (bot_first and cloud_entry_allowed(event, owner, config)))]
         active_keys = {event["id"]: desktop_entry_key(owner, event) for event in visible
                        if (local_first or event.get("manual_desktop")) and cloud_capture_enabled(owner, event["join_url"])
                        and datetime.fromisoformat(event["start"].replace("Z", "+00:00")) <= now + timedelta(seconds=DISPATCH_LEAD_SECONDS + 30)
@@ -2090,10 +2143,14 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
         blob.reload()
         filename = "reel-partial-meeting" if record.get("status") == "failed" else "reel-meeting"
         extension = {"audio": "wav", "video": "mp4", "transcript": "txt", "summary": "json"}[kind]
+        video_args = {}
+        if kind == "video":
+            video_args = {"generation": str(record.get("video_generation") or blob.generation),
+                          "response_type": "video/mp4"}
         url = blob.generate_signed_url(version="v4", expiration=timedelta(minutes=5), method="GET",
             service_account_email=os.environ["INTERNAL_SERVICE_ACCOUNT"], access_token=credentials.token,
-            response_disposition=f'{"inline" if kind == "audio" else "attachment"}; filename="{filename}.{extension}"',
-            **({"generation": str(record["audio_generation"]), "response_type": "audio/wav"} if kind == "audio" else {}))
+            response_disposition=f'{"inline" if kind in ("video", "audio") else "attachment"}; filename="{filename}.{extension}"',
+            **({"generation": str(record["audio_generation"]), "response_type": "audio/wav"} if kind == "audio" else video_args))
         return jsonify(url=url, expires_in=300)
 
     @app.route("/calendar/browser", methods=["POST", "OPTIONS"])
@@ -2377,6 +2434,16 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             expected = "gs://" + record.get("output_bucket", "") + "/" + record.get("output_prefix", "")
             reported = {name: True for name, item in data["artifacts"].items()
                         if name in RECOVERY_ASSETS and isinstance(item, dict) and item.get("gcs_uri") == expected + name}
+            if record.get("capture_video") and reported.get("recording.mp4") and not record.get("video_generation"):
+                try:
+                    from google.cloud import storage
+                    video = storage.Client().bucket(record["output_bucket"]).blob(record["output_prefix"] + "recording.mp4")
+                    video.reload(timeout=10)
+                    if not video.generation or not video.size or video.content_type != "video/mp4":
+                        raise ValueError("Video unavailable")
+                    record["video_generation"] = int(video.generation)
+                except Exception:
+                    reported.pop("recording.mp4", None)
             record.setdefault("artifacts", {}).update(reported)
         if status == "failed":
             record["failure"] = "Meeting entry or capture could not be confirmed"

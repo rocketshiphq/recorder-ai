@@ -43,9 +43,9 @@ export async function openCamera(deviceId) {
     video: { deviceId: deviceId ? { exact: deviceId } : undefined, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
   });
 }
-export async function openMic(deviceId) {
+export async function openMic(deviceId, noiseSuppression = true) {
   return navigator.mediaDevices.getUserMedia({
-    audio: { deviceId: deviceId ? { exact: deviceId } : undefined, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: { deviceId: deviceId ? { exact: deviceId } : undefined, echoCancellation: true, noiseSuppression, autoGainControl: true },
   });
 }
 
@@ -54,6 +54,23 @@ export function pickDevice(devices, savedID) {
   if (savedID) { const d = devices.find((x) => x.deviceId === savedID); if (d) return d; }
   const notPhone = devices.filter((d) => !/iphone|ipad/i.test(d.label));
   return notPhone.find((d) => d.deviceId === "default") || notPhone[0] || devices[0] || null;
+}
+
+function trackProcessor(track, source, options = {}) {
+  const stoppedMessage = source === "camera"
+    ? "The camera stopped just before recording could start. Check your camera and try again."
+    : source === "audio"
+      ? "Audio input stopped just before recording could start. Check your microphone or shared audio and try again."
+      : "Screen sharing stopped just before recording could start. Choose your screen, window or tab again.";
+  if (track.readyState !== "live") throw new Error(stoppedMessage);
+  try {
+    return new MediaStreamTrackProcessor({ track, ...options });
+  } catch (error) {
+    // A picker can hand back a live track that ends immediately after our last
+    // health check. Chromium otherwise exposes a low-level constructor error.
+    if (track.readyState !== "live") throw new Error(stoppedMessage, { cause: error });
+    throw error;
+  }
 }
 
 /** Recorded mode from the picked surface (Swift CaptureMode: screen/window/area/camera). */
@@ -125,14 +142,14 @@ export class CaptureSession {
     }
     this.assertVideoSourcesLive();
     const transfer = [];
-    const readable = (track) => { const r = new MediaStreamTrackProcessor({ track }).readable; transfer.push(r); return r; };
+    const readable = (track, source) => { const r = trackProcessor(track, source).readable; transfer.push(r); return r; };
     const msg = {
       type: "start", width, height, fps, bitrate: C.bitrate(width, height, fps),
       layout: this.display ? "screen" : "camera", composite: this.composite, region: this.region,
       bubbleScale: C.BUBBLE_DIAMETER[this.settings.bubbleSize] / 220,
       waitForWindowFrame: this.settings.mode === "window",
-      screen: this.display ? readable(this.display.getVideoTracks()[0]) : null,
-      camera: this.camera ? readable(this.camera) : null,
+      screen: this.display ? readable(this.display.getVideoTracks()[0], "screen") : null,
+      camera: this.camera ? readable(this.camera, "camera") : null,
       audio: !!audioTrack, audioSampleRate: 48000, audioChannels: 2, audioClockTime: audioTrack ? performance.now() / 1000 : null,
       trackAudioHoldback: Boolean(audioTrack && this.trackAudioHoldback), audioTimeOrigin: performance.timeOrigin / 1000,
     };
@@ -144,7 +161,7 @@ export class CaptureSession {
     this.info = await ready;
     this.assertVideoSourcesLive();
     if (audioTrack) {
-      this.audioReader = new MediaStreamTrackProcessor({ track: audioTrack, maxBufferSize: 128 }).readable.getReader();
+      this.audioReader = trackProcessor(audioTrack, "audio", { maxBufferSize: 128 }).readable.getReader();
       this.audioPump = this.pumpAudio(this.audioReader);
     }
     if (this.display) this.display.getVideoTracks()[0].addEventListener("ended", () => this.events.onSourceEnded && this.events.onSourceEnded());

@@ -40,7 +40,9 @@ def test_alternating_speakers_split_coarse_asr_and_preserve_exact_text():
     assert result['text'] == text == ''.join(part['text'] for part in parts)
     assert parts[0]['start'] == 0 and parts[-1]['end'] == 300
     assert parts[0]['end'] == parts[1]['start'] < parts[1]['end'] == parts[2]['start']
-    assert transcript_text(parts) == 'Ava: We’ll ship on Tuesday.\nBen: That works for me!\nAva: I can send the summary.'
+    assert transcript_text(parts) == ('[00:00:00] Ava: We’ll ship on Tuesday.\n'
+                                      '[00:01:32] Ben: That works for me!\n'
+                                      '[00:03:04] Ava: I can send the summary.')
 
 
 def test_repeated_phrase_does_not_inherit_a_speaker_in_either_transcript():
@@ -77,7 +79,9 @@ def test_mismatch_stays_unknown_and_preserves_spaces_and_punctuation():
     assert [part.get('speaker_name') for part in result['segments']] == ['Ava', None, 'Ava']
     assert result['segments'][1]['text'] == 'tomorow.\t'
     assert ''.join(part['text'] for part in result['segments']) == text
-    assert transcript_text(result['segments']) == 'Ava: Open the report,\nSpeaker unknown: tomorow.\nAva: Close the tab.'
+    assert transcript_text(result['segments']) == ('[00:00:00] Ava: Open the report,\n'
+                                                   '[00:02:08] Speaker unknown: tomorow.\n'
+                                                   '[00:02:51] Ava: Close the tab.')
     assert result['speaker_attribution'] == 'partial'
     assert result['speaker_coverage'] == pytest.approx(6 / 7)
 
@@ -197,7 +201,7 @@ def test_rejects_invalid_metadata_and_out_of_order_turns():
             validate_caption_artifact(value, EXECUTION_ID, 'meet', 300)
 
 
-def test_unavailable_transcript_preserves_legacy_text_and_segments():
+def test_unavailable_transcript_keeps_segments_and_adds_approximate_times():
     segments = [{'start': 0, 'end': 20, 'text': '  First line.\n'},
                 {'start': 30, 'end': 40, 'text': ' Next line. '}]
     evidence = validate_caption_artifact(artifact(status='unavailable'), EXECUTION_ID, 'meet', 40)
@@ -206,7 +210,8 @@ def test_unavailable_transcript_preserves_legacy_text_and_segments():
         assert result['speaker_attribution'] == 'unavailable'
         assert result['speaker_coverage'] == 0.0
         assert result['segments'] == segments
-        assert result['text'] == transcript_text(segments) == '  First line.\n\n Next line. '
+        assert result['text'] == '\n'.join(segment['text'] for segment in segments)
+        assert transcript_text(segments) == '[00:00:00] First line.\n[00:00:30] Next line.'
 
 
 LONG_AVA = ('We reviewed the weekly numbers for the campaign and the install rate held steady while '
@@ -230,7 +235,14 @@ def test_fuller_captions_become_the_transcript_with_every_line_named():
     assert result['text'] == '\n'.join(part['text'] for part in parts)
     # A caption row revised after the next speaker began must not overlap it.
     assert all(a['start'] <= a['end'] <= b['start'] for a, b in zip(parts, parts[1:]))
-    assert transcript_text(parts).startswith('Ava: We reviewed') and '\nBen: I will send' in transcript_text(parts)
+    assert transcript_text(parts).startswith('[00:01:00] Ava: We reviewed') and '\n[00:01:15] Ben: I will send' in transcript_text(parts)
+
+
+def test_transcript_preserves_a_timestamp_already_present_and_uses_corroborated_name():
+    segments = [{'start': 0, 'text': '[00:00:12] Ready to ship.', 'speaker_name': 'Ava',
+                 'speaker_roster_name': 'Ava Chen', 'speaker_source': 'google_meet_caption',
+                 'speaker_match': 'caption_text_match'}]
+    assert transcript_text(segments) == '[00:00:12] Ava Chen: Ready to ship.'
 
 
 def test_consecutive_rows_from_one_speaker_read_as_one_turn():

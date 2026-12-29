@@ -845,6 +845,7 @@ export function cornerBubble(width, height, diameterFraction = 0.22, marginFract
 
 export const DEFAULT_SETTINGS = Object.freeze({
   mode: "screen", cameraEnabled: false, cameraID: null, microphoneID: null, audio: "micOnly", quality: "p1080", fps: 30,
+  microphoneNoiseSuppression: true,
   countdownSeconds: 3, bubbleSize: "medium", autoUpload: true, copyLinkOnStop: true, cameraBackground: "none",
   liveUpload: true, uploadMP4: true, showCursor: true, transcriptionLanguage: "en",
 });
@@ -862,6 +863,7 @@ export function decodeSettings(j) {
   pick("cameraEnabled", (v) => typeof v === "boolean");
   pick("cameraID", (v) => typeof v === "string");
   pick("microphoneID", (v) => typeof v === "string");
+  pick("microphoneNoiseSuppression", (v) => typeof v === "boolean");
   pick("audio", (v) => v in AUDIO_SOURCES);
   pick("quality", (v) => v in QUALITY);
   pick("fps", (v) => [24, 30, 60].includes(v));

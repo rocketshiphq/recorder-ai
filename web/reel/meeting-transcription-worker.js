@@ -9,6 +9,16 @@ let transcriber;
 self.onmessage = async ({ data }) => {
   if (data.type !== "transcribe") return;
   try {
+    if (data.findFillers) {
+      self.postMessage({ type: "progress", progress: { message: "Loading the English speech model…" } });
+      const scan = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny.en", {
+        dtype: "q8", device: "wasm", revision: "79fb389fc764e7c395bd330e9531d9d32ada7049",
+      });
+      self.postMessage({ type: "progress", progress: { message: "Looking for filler words on this device…" } });
+      const result = await scan(data.pcm, { return_timestamps: "word", chunk_length_s: 30, stride_length_s: 5 });
+      self.postMessage({ type: "result", chunks: result.chunks || [] });
+      return;
+    }
     const language = normalizeWhisperLanguage(data.language);
     self.postMessage({ type: "progress", progress: { phase: "model", progress: 0,
       message: "Loading Whisper large-v3-turbo (first use downloads about 1.1 GB once; audio stays on this device)…" } });
@@ -37,6 +47,10 @@ self.onmessage = async ({ data }) => {
     });
     self.postMessage({ type: "result", text: result.text || "", chunks: result.chunks || [], language });
   } catch (error) {
+    if (data.findFillers) {
+      self.postMessage({ type: "error", message: "Couldn’t scan this clip. Check your connection or mark cuts manually." });
+      return;
+    }
     const detail = error?.message ? ` Details: ${error.message}` : "";
     self.postMessage({ type: "error", message: `Local transcription could not load or run the multilingual Whisper model. Check your connection for the first download, close other memory-heavy tabs or apps, then retry.${detail}` });
   }
