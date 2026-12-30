@@ -23,6 +23,23 @@ test("meeting metadata round-trips locally across every upload state", () => {
   }
 });
 
+test("private meetings require matching owner bindings in both team and public deployments", () => {
+  for (const restrict of [false, true]) {
+    const meeting = meetingRecording("localOnly");
+    assert.ok(C.canViewLocalRecording(meeting, null, restrict), "unowned local captures remain available");
+    meeting.meeting.ownerUID = "alice";
+    assert.ok(C.canViewLocalRecording(meeting, "alice", restrict));
+    assert.equal(C.canViewLocalRecording(meeting, "bob", restrict), false);
+    assert.equal(C.canViewLocalRecording(meeting, null, restrict), false);
+    meeting.recordingOwnerUID = "bob";
+    assert.equal(C.canViewLocalRecording(meeting, "alice", restrict), false);
+    assert.equal(C.canViewLocalRecording(meeting, "bob", restrict), false);
+    delete meeting.meeting.ownerUID;
+    assert.ok(C.canViewLocalRecording(meeting, "bob", restrict));
+    assert.equal(C.canViewLocalRecording(meeting, null, restrict), false);
+  }
+});
+
 test("capture account persists locally but is absent from public metadata", () => {
   const r = meetingRecording("localOnly");
   r.meeting.ownerUID = "original-capture-account";

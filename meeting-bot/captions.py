@@ -117,6 +117,20 @@ class CaptionBuffer:
                 continue
             turn = {'start': round(start, 3), 'end': round(end, 3), 'text': text,
                     'speaker_name': name, 'source': self.source}
+            # Keep already observed words stable as Meet revises the tail of a live caption.
+            words = text.split()
+            fixed = 0
+            if prior:
+                for before, after in zip(prior['text'].split(), words):
+                    if before != after:
+                        break
+                    fixed += 1
+            starts = prior['word_starts'][:fixed] if prior else []
+            if len(words) > fixed:
+                left = prior['end'] if fixed else turn['start']
+                step = (turn['end'] - left) / (len(words) - fixed)
+                starts.extend(round(left + i * step, 3) for i in range(len(words) - fixed))
+            turn['word_starts'] = starts
             speaker_id = row.get('speakerId')
             if display_field(speaker_id, 200):
                 turn['speaker_id'] = speaker_id

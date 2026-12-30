@@ -381,7 +381,7 @@ def speaker_turn(text, speaker=None, start=0, **fields):
 def speaker_notes(monkeypatch):
     monkeypatch.setenv('OPENAI_API_KEY', 'secret-test')
 
-    def summarize(text, turns, *, owner='Avery', task='Send the build', evidence='', names=None):
+    def summarize(text, turns, *, owner='Avery', task='Send the build', evidence='', names=None, default_owner=None):
         names = {'avery@example.com': 'Avery Stone', 'bo@example.com': 'Bo Novak'} if names is None else names
         notes = provider_notes(action_items=[{'owner': owner, 'task': task, 'due': '', 'evidence': evidence}])
         requests = []
@@ -392,7 +392,7 @@ def speaker_notes(monkeypatch):
                 {'type': 'output_text', 'text': json.dumps(notes)}]}]})
 
         result = summarize_text(text, attendees=list(names), attendee_names=names,
-                                speaker_turns=turns, transport=httpx.MockTransport(handler))
+                                speaker_turns=turns, default_owner=default_owner, transport=httpx.MockTransport(handler))
         return result['action_items'][0]['owner'], json.loads(requests[0]['input']), requests[0]['instructions']
 
     return summarize
@@ -509,14 +509,14 @@ def test_the_speaker_owns_a_commitment_in_their_own_words(text, expected):
     assert _grounded_owner('Avery Stone', text, text, context, 'Look into the YouTube access blocker', dialogue) == expected
 
 
-def test_every_action_item_gets_an_owner_when_asked(monkeypatch):
+def test_owner_suggestions_need_more_than_speaker_identity(monkeypatch):
     from speech import _likely_owner
     context = attendee_context(['avery@northwind.example', 'bo@northwind.example'], {'avery@northwind.example': 'Avery Stone'})
-    text = 'We should probably refresh the creatives next week.'
+    text = 'Refresh the creatives next week.'
     dialogue = _dialogue(text, [speaker_turn(text, 'Bo Novak')])
-    # The invited person the model named wins; then the speaker of the quote; then the name given; then the meeting owner.
+    # The invited person the model named wins; the speaker alone is insufficient; then the name given; then the meeting owner.
     assert _likely_owner('Avery', 'refresh the creatives', text, context, dialogue, 'Jordan') == 'Avery Stone'
-    assert _likely_owner('', 'refresh the creatives', text, context, dialogue, 'Jordan') == 'Bo Novak'
+    assert _likely_owner('', 'refresh the creatives', text, context, dialogue, 'Jordan') == ''
     assert _likely_owner('The client', '', text, context, [], 'Jordan') == 'The client'
     assert _likely_owner('', '', text, context, [], 'Jordan') == 'Jordan'
     assert _likely_owner('<b>x</b>', '', text, context, [], '') == 'Meeting owner'
@@ -544,3 +544,182 @@ def test_missing_model_owner_does_not_ignore_clipped_qualification():
     assert _grounded_owner('', quote, 'Maybe ' + quote + '.', context, 'Send the deck') == ''
     for qualifier in ('when ready', 'once approved', 'subject to approval', 'as long as it clears review'):
         assert _grounded_owner('', quote, f'{quote} {qualifier}.', context, 'Send the deck') == ''
+
+@pytest.mark.parametrize(('text', 'quote', 'proposed', 'expected'), [
+    ('Everyone, please send the build.', 'send the build', 'Avery', 'Team'),
+    ('Could you send the build to me?', 'send the build', 'Avery Stone', ''),
+    ('Please send the build.', 'Please send the build.', '', ''),
+    ("I'll check the schedule. Please send the build.", 'send the build', '', ''),
+    ("I'll check the schedule. Please send the build.", "I'll check the schedule. Please send the build.", 'Avery', ''),
+    ('Bo, please send the build.', 'Bo, please send the build.', 'Bo', 'Bo Novak'),
+    ("I'll send the build.", "I'll send the build.", '', 'Avery Stone'),
+])
+def test_requester_is_not_the_default_assignee(speaker_notes, text, quote, proposed, expected):
+    owner, _, _ = speaker_notes(text, [speaker_turn(text, 'Avery Stone')], owner=proposed,
+                                evidence=quote, default_owner='Avery Stone')
+    assert owner == expected
+
+
+@pytest.mark.parametrize(('text', 'task', 'expected'), [
+    ("I'll check the schedule. Everyone, send the build.", 'Send the build', ''),
+    ("I'll send the deck. Could you send the build?", 'Send the build tomorrow', ''),
+    ("And this is something I'll check again.", 'Recheck the schedule', 'Avery Stone'),
+    ("I'll look into this. Could you check it?", 'Look into the build failure', 'Avery Stone'),
+    ("I'll check the schedule. You should send the build.", 'Send the build', ''),
+    ("I'll send the build. Could you check it?", 'Send the build tomorrow', 'Avery Stone'),
+])
+def test_mixed_quote_grounds_only_the_promised_task(speaker_notes, text, task, expected):
+    owner, _, _ = speaker_notes(text, [speaker_turn(text, 'Avery Stone')], owner='',
+                                task=task, evidence=text, default_owner='Avery Stone')
+    assert owner == expected
+
+
+@pytest.mark.parametrize(('suffix', 'expected'), [
+    ('once again', 'Avery Stone'),
+    ('once approved', ''),
+    ('once again if approved', ''),
+])
+@pytest.mark.parametrize('proposed', ['', 'Avery'])
+def test_repeated_promise_is_not_a_condition(speaker_notes, suffix, expected, proposed):
+    text = f"And this is something I'll check {suffix}."
+    owner, _, _ = speaker_notes(text, [speaker_turn(text, 'Avery Stone')], owner=proposed,
+                                task='Recheck the schedule', evidence=text, default_owner='Avery Stone')
+    assert owner == expected
+
+
+@pytest.fixture
+def unverified_meet_notes(monkeypatch):
+    monkeypatch.setenv('OPENAI_API_KEY', 'secret-test')
+
+    def summarize(text, task, *, evidence=None, proposed='', turns=None, names=None):
+        notes = provider_notes(action_items=[dict(owner=proposed, task=task, due='',
+                                                 evidence=text if evidence is None else evidence)])
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={
+            'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(notes)}]}]}))
+        result = summarize_text(text, attendees=['avery@example.com', 'bo@example.com'],
+                                attendee_names=names, default_owner='Bo Novak', transport=transport,
+                                speaker_turns=turns or [speaker_turn(text, 'Avery Stone')])
+        assert result['action_items'] == [dict(owner='', task=task, due='')]
+        return result['summary']
+    return summarize
+
+
+@pytest.mark.parametrize(('text', 'task'), [
+    ("I'll send the build tomorrow.", 'Send the build.'),
+    ("Okay, I’m going to review the draft.", 'Review the draft'),
+    ('And I also have to contact support about invoices.', 'Contact support about invoices'),
+    ('I still have to cross-check the latest entries.', 'Cross-check recent entries.'),
+])
+def test_uncorroborated_meet_speaker_is_display_only(unverified_meet_notes, text, task):
+    assert 'Suggested · Avery Stone: ' + task in unverified_meet_notes(text, task)
+
+
+def test_named_meet_speaker_obligation_is_a_suggestion_only(unverified_meet_notes):
+    quote = "I still have to review the prototype."
+    names = {'avery@example.com': 'Avery Stone'}
+    result = unverified_meet_notes(quote, 'Review the prototype', names=names)
+    assert 'Suggested · Avery Stone: Review the prototype' in result
+
+
+@pytest.mark.parametrize(('text', 'quote'), [
+    ('Could you send the build?', 'send the build'),
+    ('I will send the build if approved.', 'I will send the build'),
+    ('Bo said I will send the build.', 'I will send the build'),
+    ('Maybe I will send the build.', 'I will send the build'),
+    ('I will send the invoice.', 'I will send the invoice.'),
+    ('I will send the invoice and Riley will send the build.', 'I will send the invoice and Riley will send the build.'),
+    ('I will send the build?', 'I will send the build'),
+    ('I will send the build subject to approval.', 'I will send the build'),
+    ('I will ask Riley to send the build.', 'I will ask Riley to send the build.'),
+    ('I will send the invoice. Please send the build.', 'I will send the invoice. Please send the build.'),
+    ('I will send the build. I will send the build.', 'I will send the build.'),
+    ('I will send the build.', 'I will send the build once approved.'),
+])
+def test_meet_display_suggestion_requires_specific_unqualified_evidence(unverified_meet_notes, text, quote):
+    assert 'Owner unconfirmed: Send the build' in unverified_meet_notes(text, 'Send the build', evidence=quote)
+
+
+def test_ambiguous_meet_display_labels_are_not_suggested(unverified_meet_notes):
+    text = 'I will send the build.'
+    for options in [
+        {'proposed': 'Bo'},
+        {'turns': [speaker_turn(text, 'Avery')]},
+        {'turns': [speaker_turn(text, 'Avery Stone: admin')]},
+        {'turns': [speaker_turn('I will send', 'Avery Stone'), speaker_turn('the build.', 'Bo Novak', 10)]},
+        {'names': {'avery@example.com': 'Avery Stone', 'bo@example.com': 'Avery Stone'}},
+    ]:
+        assert 'Owner unconfirmed: Send the build' in unverified_meet_notes(text, 'Send the build', **options)
+    turns = [speaker_turn(text, 'Avery Stone', speaker_id='1'), speaker_turn('Thanks.', 'Avery Stone', 10, speaker_id='2')]
+    assert 'Owner unconfirmed: Send the build' in unverified_meet_notes(
+        text + ' Thanks.', 'Send the build', evidence=text, turns=turns)
+
+
+def test_private_vocabulary_and_timed_protocol(setup, monkeypatch):
+    client, _, calls = setup
+    monkeypatch.setenv('MEETING_VOCABULARY', json.dumps(['process tasks', 'Project Mica', 42, 'bad\nname']))
+    result = transcribe(client, timed='true', keywords=json.dumps([str(i) for i in range(50)]))
+    assert result.status_code == 200
+    assert result.json['segments'] == [{'start': 0, 'end': 1, 'text': 'Hello'}]
+    body = calls[0].content
+    assert body.count(b'name="keywords[]"') == 50
+    assert b'process tasks' in body and b'Project Mica' in body and b'bad\nname' not in body
+    for fields in ({'captions': '[]'}, {'timed': 'false'}, {'timed': 'true', 'captions': '{}'},
+                   {'timed': 'true', 'speaker_state': '../bad'}):
+        assert transcribe(client, **fields).status_code == 400
+    assert len(calls) == 1
+
+
+def test_caption_evidence_stays_local(setup):
+    client, _, calls = setup
+    rows = [{'start': 0, 'end': 1, 'speaker_name': 'Guest Two', 'text': 'The plan is tomorrow'}]
+    assert transcribe(client, timed='true', captions=json.dumps(rows)).status_code == 200
+    assert b'Guest Two' not in calls[0].content and b'The plan is tomorrow' not in calls[0].content
+
+
+def test_turn_state_only_roundtrips_within_one_recording(setup, monkeypatch):
+    import meeting_turns
+    client, _, calls = setup
+    seen = []
+    def fake(audio, text, duration, captions, state):
+        seen.append(state)
+        return [], 'profile'
+    monkeypatch.setattr(meeting_turns, 'timed_transcript', fake)
+    data = dict(timed='true', turn_session='e8a08970-f037-4bb6-a5aa-7f66918a0f48')
+    result = transcribe(client, **data, more_chunks='true')
+    assert 'profile' not in result.json['speaker_state']
+    last = transcribe(client, **data, speaker_state=result.json['speaker_state'])
+    assert 'speaker_state' not in last.json and seen == ['', 'profile']
+    assert b'profile' not in calls[-1].content
+
+
+def test_expired_grouping_cannot_recycle_a_previous_speaker_number(setup, monkeypatch):
+    import meeting_turns
+    client, _, _ = setup
+    monkeypatch.setattr(meeting_turns, 'timed_transcript', lambda *args:
+                        ([dict(text='Hello', speaker_label='Speaker 1', label_source='audio')], 'new'))
+    result = transcribe(client, timed='true', turn_session='e8a08970-f037-4bb6-a5aa-7f66918a0f48',
+                        speaker_state='expired', more_chunks='true')
+    assert result.json['speaker_state'] == 'ungrouped'
+    assert result.json['segments'] == [{'text': 'Hello'}]
+
+
+def test_unconfirmed_action_cites_speaker_of_commitment_without_routing(unverified_meet_notes):
+    text = "After the discussion, I'll add those figures."
+    turns = [speaker_turn("After the discussion, I'll add those", 'Avery Stone'),
+             {'start': 10, 'end': 14, 'text': 'figures.'}]
+    result = unverified_meet_notes(text, 'Update the report', turns=turns)
+    assert 'Owner unconfirmed: Update the report (spoken by Avery Stone)' in result
+    turns[1] = speaker_turn('figures.', 'Bo Novak', 10)
+    assert '(spoken by' not in unverified_meet_notes(text, 'Update the report', turns=turns)
+    assert '(spoken by' not in unverified_meet_notes('Please share the report.', 'Share the report')
+
+
+def test_speaker_credit_keeps_same_identity_across_an_unlabelled_suffix(unverified_meet_notes):
+    text = "I'll finalize that after consulting the team."
+    turns = [speaker_turn("I'll finalize that after", 'Avery Stone', speaker_id='one'),
+             {'start': 10, 'end': 11, 'text': 'consulting'},
+             speaker_turn('the team.', 'Avery Stone', 12, speaker_id='one')]
+    assert '(spoken by Avery Stone)' in unverified_meet_notes(text, 'Finish the review', turns=turns)
+    turns[-1]['speaker_id'] = 'two'
+    assert '(spoken by' not in unverified_meet_notes(text, 'Finish the review', turns=turns)

@@ -258,8 +258,52 @@
     await chromeApi.windows.update(tab.windowId, { focused: true });
   }
 
-  if (typeof module !== 'undefined' && module.exports) module.exports = { createMeetingAlertManager, runRecorderShortcut, sanitizeSchedule };
+  // Both ports are bound to an individual top-level document. Never broadcast
+  // to other Meet tabs, or let a second recorder retrieve an earlier session.
+  function bridgeMeetCaptions(chromeApi, recorder, recordURL) {
+    if (recorder.name !== 'REEL_MEET_CAPTIONS') return;
+    const sender = recorder.sender;
+    if (sender?.id !== chromeApi.runtime.id || sender.frameId !== 0 || !Number.isInteger(sender.tab?.id) ||
+        !extension.isCaptionRecorder(sender.url, recordURL)) return recorder.disconnect();
+    let target, recordingId, closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      target?.disconnect();
+      recorder.disconnect();
+    }
+    recorder.onDisconnect.addListener(close);
+    recorder.onMessage.addListener(async message => {
+      if (closed) return;
+      try {
+        if (message.action === 'start' && !recordingId) {
+          recordingId = message.recordingId;
+          if (typeof recordingId !== 'string' || !/^[a-f0-9-]{36}$/i.test(recordingId) ||
+              typeof message.roomCode !== 'string' || !/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(message.roomCode)) return close();
+          const parser = globalThis.MeetingParser ?? require('./parser.js');
+          const tabs = await chromeApi.tabs.query({ url: 'https://meet.google.com/*' });
+          if (closed) return;
+          const matches = tabs.filter(tab => {
+            const meeting = parser.parseMeetingURL(tab.url);
+            return !tab.discarded && tab.incognito === sender.tab.incognito &&
+              meeting?.provider === 'google-meet' && new URL(meeting.url).pathname === '/' + message.roomCode;
+          });
+          if (matches.length !== 1) return close();
+          target = chromeApi.tabs.connect(matches[0].id, { name: recorder.name, frameId: 0 });
+          target.onDisconnect.addListener(close);
+          target.onMessage.addListener(result => {
+            if (!closed && result.recordingId === recordingId) recorder.postMessage(result);
+          });
+        } else if (!target || message.recordingId !== recordingId ||
+                   !['pause', 'resume', 'stop', 'discard'].includes(message.action)) return close();
+        target.postMessage(message);
+      } catch { close(); }
+    });
+  }
+
+  if (typeof module !== 'undefined' && module.exports) module.exports = { bridgeMeetCaptions, createMeetingAlertManager, runRecorderShortcut, sanitizeSchedule };
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+    chrome.runtime.onConnect.addListener(port => bridgeMeetCaptions(chrome, port, extension.recordURL));
     globalThis.ReelExtension.installCurrentTabManager(chrome, extension.recordURL);
     const manager = createMeetingAlertManager(chrome);
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

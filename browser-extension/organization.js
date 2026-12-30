@@ -48,11 +48,19 @@
     return url.pathname === recordURL.pathname || (recordURL.pathname === '/record' && url.pathname === '/record.html');
   }
 
+  function isCaptionRecorder(value, recordURL) {
+    if (isRecorderPage(value, recordURL)) return true;
+    if (!recordURL) return false;
+    let url;
+    try { url = new URL(value); } catch { return false; }
+    return url.origin === recordURL.origin && !url.username && !url.password && url.pathname === '/notetaker/record';
+  }
+
   function currentTabRecordPage(recordURL) {
     return recordURL && new URL('?source=tab&entry=extension', recordURL).href;
   }
 
-  const api = { recordPage, isRecordPage, isSchedulePage, isRecorderPage, currentTabRecordPage, meetingPage, schedulePage, hostPattern };
+  const api = { recordPage, isRecordPage, isSchedulePage, isRecorderPage, isCaptionRecorder, currentTabRecordPage, meetingPage, schedulePage, hostPattern };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else globalThis.ReelExtension = { ...api, recordURL: recordPage(globalThis.chrome?.runtime?.getManifest?.()) };
 })();

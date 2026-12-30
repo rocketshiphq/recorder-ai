@@ -163,3 +163,10 @@ def test_rewritten_tasks_keep_owner_empty_when_not_stated():
     from assistant import regenerate_summary
     text = regenerate_summary({'transcript_text': 'We will send the deck.'}, transport=httpx.MockTransport(handler), meeting_owner='Jordan')
     assert 'Jordan: Send the deck' not in text and 'Owner unconfirmed: Send the deck' in text
+
+
+def test_display_only_speaker_labels_are_not_identity_evidence():
+    note = {'transcript_text': 'Pat (browser caption): I will send it.',
+            'segments': [{'speaker_label': 'Pat', 'label_source': 'browser_caption',
+                          'text': 'I will send it.'}]}
+    assert assistant._assistant_transcript(note) == 'Speaker unknown: I will send it.'

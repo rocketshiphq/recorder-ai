@@ -66,6 +66,75 @@ def attributed_transcript(segments, captions, attendees=None, attendee_names=Non
     return transcript
 
 
+def speech_section(index, pcm, wav, text, time_words):
+    """Anchor words to the recorded audio, never to a long silent tail."""
+    start = index * CHUNK_SECONDS
+    duration = len(pcm) / 32000
+    # The last byte of the last nonzero 16-bit sample can itself be zero.
+    last = (len(pcm.rstrip(b'\0')) + 1) // 2 / 16000
+    if last and duration - last >= 15:
+        duration = last + 1
+    section = {'start': start, 'end': start + duration, 'text': text.strip()}
+    if time_words and os.getenv('MEETING_TURN_MODELS'):
+        from meeting_turns import audio_word_starts
+        try:
+            positions = audio_word_starts(wav, section['text'], duration)
+            if positions:
+                section['timing'] = [min(round(start + t, 3), section['end']) for t in positions]
+        except Exception:
+            logger.warning('Audio word timing unavailable')
+    return section
+
+
+def apply_word_timing(document, sections):
+    """Map the original audio cues only when every recorded word survived alignment."""
+    if document.get('word_starts') or document['speaker_attribution'] == 'unavailable':
+        return
+    parts = document['segments']
+    if not sections or not all(row.get('timing') for row in sections):
+        return
+    words, times, ends = [], [], {}
+    for section in sections:
+        tokens, cues = section['text'].split(), section['timing']
+        if len(cues) != len(tokens):
+            return
+        words.extend(tokens)
+        times.extend(cues)
+        ends[len(words)] = section['end']
+    if words != [word for part in parts for word in part['text'].split()]:
+        return
+    if not times or any(a > b for a, b in zip(times, times[1:])) or any(times[i-1] > t for i, t in ends.items()):
+        return
+    index, cues = 0, []
+    for part in parts:
+        end = index + len(part['text'].split())
+        cues.append(times[index:end])
+        part['start'] = times[index]
+        # Do not stretch the end of a spoken turn through a silent chunk.
+        part['end'] = ends[end] if end in ends else times[end]
+        index = end
+    document['word_starts'] = cues
+
+
+def quiet_intervals(pcm, offset):
+    """Find sustained quiet on 16 kHz mono PCM. Never alter the underlying audio."""
+    samples = memoryview(pcm).cast('h')
+    intervals = []
+    start = None
+    for i in range(0, len(samples), 1600):
+        frame = samples[i:i+1600]
+        if max(frame) < 64 and min(frame) > -64:
+            if start is None:
+                start = i
+            continue
+        if start is not None and i - start >= 24000:
+            intervals.append({'start': offset + start/16000, 'end': offset + i/16000})
+        start = None
+    if start is not None and len(samples) - start >= 24000:
+        intervals.append({'start': offset + start/16000, 'end': offset + len(samples)/16000})
+    return intervals
+
+
 def audio_layout(blob, generation):
     blob.reload(timeout=30)
     if int(blob.generation) != generation:
@@ -334,8 +403,9 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                     raise ValueError('Invalid transcript')
                 combined = list(segments)
                 if text.strip():
-                    combined.append({'start': index * CHUNK_SECONDS, 'end': min((index + 1) * CHUNK_SECONDS, size / 32000), 'text': text.strip()})
+                    combined.append(speech_section(index, pcm, wav, text, record.get('captions_generation')))
                 return {'text': text, 'segments': combined, 'context': (text.strip() or previous)[-1000:],
+                        'silences': (prior.get('silences', []) if index else []) + quiet_intervals(pcm, index * CHUNK_SECONDS),
                         'model': result.get('model')}
             result = immutable_json(bucket, prefix + f'processing/chunk-{index:04d}.json', transcribe_chunk)
             if not isinstance(result.get('text'), str) or not isinstance(result.get('segments'), list):
@@ -350,8 +420,39 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 state_name = 'no_speech'
             elif index == count:
                 from speaker_alignment import transcript_text
-                transcript = immutable_json(bucket, prefix + 'transcript.json', lambda: attributed_transcript(
-                    segments, caption_context(bucket, record, size / 32000), record['attendees'], attendee_names))
+                def build_transcript():
+                    from meeting_turns import flag_differences, timed_transcript
+                    captions = caption_context(bucket, record, size / 32000)
+                    clean = [{k: v for k, v in section.items() if k != 'timing'} for section in segments]
+                    document = attributed_transcript(clean, captions, record['attendees'], attendee_names)
+                    apply_word_timing(document, segments)
+                    if document['speaker_attribution'] == 'unavailable' and os.getenv('MEETING_TURN_MODELS'):
+                        # Do not persist voice vectors with the transcript or processing artifacts.
+                        rebuilt, state = [], ''
+                        for section in clean:
+                            if clock() - started > 180:
+                                break
+                            start = section['start']
+                            try:
+                                data = chunk_wav(audio, audio_generation, offset, size, int(start // CHUNK_SECONDS))
+                                parts, state = timed_transcript(data, section['text'], section['end']-start, state=state)
+                            except Exception:
+                                break  # The existing transcript is still usable.
+                            for part in parts:
+                                part['start'] += start
+                                part['end'] += start
+                                if part.pop('label_source', None) == 'audio':
+                                    part.update(speaker_name=part.pop('speaker_label'), speaker_source='audio')
+                            rebuilt.extend(parts or [section])
+                        else:
+                            if 0 < len(rebuilt) <= 5000:
+                                rebuilt[0].update(speaker_attribution='unavailable', speaker_coverage=0.0)
+                                document['segments'] = rebuilt
+                    flag_differences(document, segments, captions)
+                    if 'silences' in result:
+                        document['silences'] = result['silences']
+                    return document
+                transcript = immutable_json(bucket, prefix + 'transcript.json', build_transcript)
                 text = transcript_text(transcript['segments'])
                 if recovery:
                     text = 'Partial meeting transcript\n\n' + text
@@ -378,6 +479,8 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 record['has_meeting_content'] = (False if acknowledgement_only(text) else
                     summary.get('has_meeting_content') if isinstance(summary.get('has_meeting_content'), bool) else None)
                 if record['has_meeting_content'] is True:
+                    # Keep verbatim evidence in the private processing artifact only.
+                    summary.pop('action_evidence', None)
                     immutable_json(bucket, prefix + 'summary.json',
                                    lambda: {**summary, 'partial': True} if recovery else summary)
                     record['summary_available'] = True
@@ -401,7 +504,9 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                     if calendar is not None and event.get('calendar_id'):
                         calendar['calendar_id'] = event['calendar_id']
                     payload = {'id': record['meeting_id'], 'title': record['title'], 'started_at': record['started_at'],
-                               'attendees': record['attendees'], 'summary': summary['summary'], 'segments': transcript['segments'],
+                               'attendees': record['attendees'], 'summary': summary['summary'],
+                               'segments': [{k: v for k, v in turn.items() if k != 'caption_alternative'}
+                                            for turn in transcript['segments']],
                                'calendar': calendar}
                     delivery_store = GCSStateStore(os.environ['DELIVERY_RECEIPTS_BUCKET'])
                     try:

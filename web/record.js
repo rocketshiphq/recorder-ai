@@ -4,15 +4,15 @@
 // (link copied immediately, plays within seconds) / cancel / restart → video.mp4 assembled
 // locally → background upload. Recordings live in IndexedDB; an interrupted one is rebuilt on
 // the next visit.
-import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261228-video";
+import { mountMeetingCalendar } from "./meeting-calendar.js?v=20261229-turns";
 import { organization, organizationStorageKey, publicSignup } from "./organization.js?v=20261202-notetaker-entry";
-import * as C from "./reel/core.js?v=20261228-edits";
+import * as C from "./reel/core.js?v=20261229-turns";
 import * as store from "./reel/store.js?v=20261204-tab-share";
 import { transcribeMeeting } from "./reel/meeting-transcription.js?v=20261228-cuts";
 import { cutMP4, keepRanges } from "./reel/fmp4.js?v=20261228-cuts";
 import { whisperLanguageOptions } from "./reel/whisper-languages.js?v=20261126-language";
 import { deliverMeeting, listDeliveryCalendar } from "./reel/meeting-delivery.js?v=20261119-choice1";
-import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261110-cloudmeeting1";
+import { transcribeCloudMeeting, summarizeCloudMeeting } from "./reel/cloud-meeting-speech.js?v=20261229-turns";
 import { googleAccountLabel, googleSignInProvider, loadAuth, observeReelAccount, CLOUD_CONFIG, EMU, sessionSnapshot } from "./reel/firebase.js?v=20261121-public-signup";
 import { Library, Publisher, APP } from "./reel/publisher.js?v=20261217-shared-transcript";
 import { CaptureSession, captureSupported, pickDisplay, openCamera, openMic, pickDevice, modeForSurface } from "./reel/capture.js?v=20261228-video";
@@ -300,10 +300,16 @@ async function initAuth() {
     }
     if (user?.uid !== u?.uid) {
       authGeneration++;
-      if ($("cut-dialog")?.open) $("cut-dialog").close();
+      clearPublicAccountDetails();
+      clearNotesView();
+      if (user?.uid) {
+        $("meeting-title").value = "";
+        $("meeting-attendees").value = "";
+        resetDeliveryInvites();
+      }
+      resetMeetingHints();
+      endCaptions("discard");
       copyRequest++;
-      resetReceipt();
-      if (publicSignup || library.list().some(r => r.localImport || r.tabCapture)) clearPublicAccountDetails();
     }
     user = u;
     if (u || candidate || !auth.currentUser) verifiedAuthChanges.dispatchEvent(new Event("settled"));
@@ -357,6 +363,9 @@ function updateFloatingControls() {
 function setPhase(p) {
   if (p !== "idle") preview.stop();
   const wasFinishing = R.phase === "finishing";
+  if (captionSession && (p === "paused" || (p === "recording" && R.phase === "paused"))) {
+    captionCommand(captionSession, p === "paused" ? "pause" : "resume");
+  }
   R.phase = p;
   document.title = p === "recording" ? "● Recording · " + idleTitle : p === "paused" ? "Paused · " + idleTitle : idleTitle;
   if (wasFinishing || p === "finishing") renderList();
@@ -479,6 +488,56 @@ function countdownSounds(enabled) {
   } catch { return null; } // Audio output is optional.
 }
 
+$("meeting-captions").onchange = () => {
+  $("meeting-caption-details").hidden = !$("meeting-captions").checked;
+};
+let captionSession = null;
+function captionCommand(session, action, extra = {}) {
+  return new Promise(resolve => {
+    const finish = result => {
+      clearTimeout(timeout);
+      window.removeEventListener("message", receive);
+      resolve(result);
+    };
+    const receive = event => {
+      const data = event.data;
+      if (event.source === window && event.origin === location.origin && data?.type === "REEL_MEET_CAPTIONS_RESULT" &&
+          data.action === action && data.recordingId === session.recordingId) finish(data.ok === true ? data : null);
+    };
+    const timeout = setTimeout(() => finish(null), 2500);
+    window.addEventListener("message", receive);
+    window.postMessage({ type: "REEL_MEET_CAPTIONS", recordingId: session.recordingId, action, ...extra }, location.origin);
+  });
+}
+
+function resetMeetingHints() {
+  $("meeting-captions").checked = false;
+  $("meeting-caption-details").hidden = true;
+  $("meeting-room").value = "";
+  $("meeting-terms").value = "";
+}
+
+function beginCaptions(roomCode) {
+  const session = captionSession = { recordingId: crypto.randomUUID() };
+  captionCommand(session, "start", { roomCode, startedAt: Date.now() }).then(result => {
+    if (captionSession !== session) return;
+    if (result) $("live-hint").textContent = "Listening for captions from the selected Meet tab.";
+    else {
+      endCaptions("discard");
+      $("live-hint").textContent = "Meet captions unavailable. Recording continues with audio transcription.";
+    }
+  });
+}
+
+async function endCaptions(action) {
+  const session = captionSession;
+  captionSession = null;
+  if (!session) return [];
+  const result = await captionCommand(session, action);
+  return action === "stop" && Array.isArray(result?.turns) ? result.turns : [];
+}
+window.addEventListener("pagehide", () => endCaptions("discard"));
+
 async function start({ reuse = false, streamId = null } = {}) {
   if (R.phase !== "idle" || (extensionEntry && !streamId && !reuse)) return;
   captureAttempt++;
@@ -488,12 +547,21 @@ async function start({ reuse = false, streamId = null } = {}) {
   R.drawingOpened = R.drawingBusy = false;
   const meetingMode = isMeeting();
   const tabOnly = tabEntry;
-  let meetingDetails = null;
+  let meetingDetails = null, roomCode = null, terms = [];
   const captureOwnerUID = user?.uid;
   const captureAccountGeneration = authGeneration;
   const captureShareGeneration = sharePreferenceGeneration;
   if (meetingMode) {
-    try { meetingDetails = C.parseMeetingDetails($("meeting-attendees").value); }
+    try {
+      meetingDetails = C.parseMeetingDetails($("meeting-attendees").value);
+      terms = [...new Set($("meeting-terms").value.split(",").map(x => x.trim()).filter(Boolean))];
+      if (terms.length > 50 || terms.some(x => x.length > 80 || /[<>]/.test(x))) throw new Error("Enter up to 50 terms of 80 characters each, without angle brackets.");
+      if ($("meeting-captions").checked) {
+        if (!captureOwnerUID) throw new Error("Sign in before including Meet captions.");
+        roomCode = /^(?:https:\/\/meet\.google\.com\/(?:meet\/)?)?([a-z]{3}-[a-z]{4}-[a-z]{3})\/?(?:[?#].*)?$/.exec($("meeting-room").value.trim().toLowerCase())?.[1];
+        if (!roomCode) throw new Error("Enter a Google Meet link or a room code like abc-defg-hij.");
+      }
+    }
     catch (e) { toast(e.message, true); return; }
   }
   const s = meetingMode ? C.meetingSettings(settings) : { ...settings, mode: captureMode() };
@@ -664,7 +732,7 @@ async function start({ reuse = false, streamId = null } = {}) {
     await new Promise((locked) => navigator.locks.request("reel-recording-" + r.id, () => { locked(); return new Promise((res) => { R.unlock = res; }); }));
   }
 
-  try { await library.update(r, { log: R.log, progress: null, codecs: null }); }
+  try { await library.update(r, { log: R.log, progress: null, codecs: null, ...(meetingMode ? { terms } : {}) }); }
   catch (e) { return bail("Couldn't start recording: " + e.message); }
 
   const sessionObj = new CaptureSession({
@@ -750,6 +818,8 @@ async function start({ reuse = false, streamId = null } = {}) {
   }
   if (annotations.strokes.length) sessionObj.setAnnotations(annotations.strokes);
   sessionObj.begin();
+  if (meetingMode) resetMeetingHints();
+  if (roomCode && captureAccountGeneration === authGeneration) beginCaptions(roomCode);
   sounds?.play(true);
   setPhase("recording");
   if (!meetingMode && screen && s.showCursor === false && screen.getSettings().cursor !== "never") {
@@ -839,6 +909,7 @@ async function stop(nav) {
   const copy = shareOnStop && settings.copyLinkOnStop ? pendingLinkCopy(nav) : null;
   if (!C.isMeeting(r)) beginReceipt(r);
   R.stoppedAt = Date.now();
+  const captions = endCaptions("stop");
   setPhase("finishing");
   if (r.tabCapture) showTabLibrary(true);
   const sessionObj = R.session;
@@ -898,7 +969,7 @@ async function stop(nav) {
     if (C.isMeeting(cur)) {
       toast("Meeting video saved locally. Sending audio securely for transcription…");
       syncMeetingMetadata(cur);
-      processRecording(cur);
+      processRecording(cur, { captions });
     } else {
       const sharing = shareOnStop && shareIsCurrent();
       const cloudTranscript = sharing && settings.uploadMP4 && C.canTranscribeSharedRecording(CLOUD_CONFIG, cur);
@@ -975,6 +1046,7 @@ async function cancel({ confirmFirst = true, keepDevices = false } = {}) {
   if (!R.session || !(R.phase === "recording" || R.phase === "paused")) return;
   if (confirmFirst && R.session.elapsed > 3 && !window.confirm(`Discard this recording? The ${fmt(R.session.elapsed)} you've recorded will be deleted.`)) return;
   setPhase("finishing");
+  endCaptions("discard");
   const sessionObj = R.session, r = R.recording;
   if (!keepDevices && R.bubble) { R.bubble.close(); R.bubble = null; }
   if (keepDevices) { sessionObj.display = null; sessionObj.mic = null; }   // keep streams for the restart
@@ -1446,10 +1518,11 @@ async function removeMeetingMetadata(r) {
     method: "DELETE", headers: { "Authorization": "Bearer " + await current.getIdToken() }, signal: AbortSignal.timeout(20000) });
   if (!response.ok) throw new Error("Portal sync failed");
 }
-function processRecording(recording, { resumeNotes = false } = {}) {
+function processRecording(recording, { resumeNotes = false, captions = [] } = {}) {
   if (recording?.localImport) return Promise.resolve();
   if (!recording || !["complete", "recovered"].includes(recording.captureState)) return Promise.resolve();
   if (publicSignup && (C.isMeeting(recording) || !visibleToCurrentAccount(recording))) return Promise.resolve();
+  if (C.isMeeting(recording) && (!visibleToCurrentAccount(recording) || !recording.meeting?.ownerUID)) return Promise.resolve();
   if (transcriptionJobs.has(recording.id)) return transcriptionJobs.get(recording.id);
   const id = recording.id;
   const expectedOwnerUID = user?.uid ?? null, expectedGeneration = authGeneration;
@@ -1459,12 +1532,13 @@ function processRecording(recording, { resumeNotes = false } = {}) {
     let r = library.get(id);
     if (!r) { transcriptionJobs.delete(id); transcriptionProgress.delete(id); return; }
     const meeting = C.isMeeting(r);
+    const stillOwner = () => expectedOwnerUID && r?.meeting?.ownerUID === expectedOwnerUID &&
+      authGeneration === expectedGeneration && user?.uid === expectedOwnerUID && visibleToCurrentAccount(r);
+    if (meeting && !stillOwner()) return;
     r.transcriptStatus = "pending";
     try {
       if (!await library.updateExisting(r)) return;
-      if (meeting && (!expectedOwnerUID || r.meeting?.ownerUID !== expectedOwnerUID)) {
-        throw new Error("Sign in as the meeting owner to send audio to OpenAI.");
-      }
+      if (meeting && !stillOwner()) return;
       if (meeting && r.meeting.deliveryStatus) {
         r.meeting.deliveryRetryAt = new Date(Date.now()+300000).toISOString();
         if (!await library.updateExisting(r)) return;
@@ -1485,7 +1559,10 @@ function processRecording(recording, { resumeNotes = false } = {}) {
       const result = resumeNotes
         ? JSON.parse(await (await store.getFile(id, C.File.transcriptJSON)).text())
         : meeting ? await transcribeCloudMeeting(blob, { serviceURL: SPEECH_SERVICE, authorize, title: r.title,
-          keywords: ["Notion", "Fireflies", "Sybill", ...(r.meeting?.attendees || []).map((email) => email.split("@")[0].replace(/[._+-]/g, " "))], onProgress: (p) => {
+          captions: await captions,
+          keywords: [...((await store.getRow(id))?.terms || []), "Notion", "Fireflies", "Sybill",
+            ...(r.meeting?.attendees || []).map(email => email.split("@")[0].replace(/[._+-]/g, " ").trim()).filter(Boolean)],
+          onProgress: (p) => {
           transcriptionProgress.set(id, p.message || "Sending meeting audio securely to OpenAI…");
           if (notesRecordingID === id) $("meeting-notes-status").textContent = transcriptionProgress.get(id);
           renderList();
@@ -1497,6 +1574,12 @@ function processRecording(recording, { resumeNotes = false } = {}) {
       } });
       r = library.get(id);
       if (!r) return;
+      // Keep caption alternatives and private revisions outside files that can be published.
+      const alternatives = {};
+      if (meeting && !resumeNotes) result.segments.forEach((turn, index) => {
+        if (turn.caption_alternative) alternatives[index] = turn.caption_alternative;
+        delete turn.caption_alternative;
+      });
       const transcript = { schemaVersion: 1, id, title: r.title, language: result.language, engine: result.engine,
         createdAt: r.createdAt.toISOString(), durationSeconds: r.durationSeconds, text: result.text, segments: result.segments,
         ...(result.timingGranularity ? { timingGranularity: result.timingGranularity } : {}) };
@@ -1511,7 +1594,8 @@ function processRecording(recording, { resumeNotes = false } = {}) {
       r.summary = meeting ? null : (result.segments.length ? result.summary : null);
       r.summaryEngine = meeting ? null : "extractive";
       if (!await library.updateExisting(r)) return;
-      await store.updateRow(id, { [meeting ? "meetingError" : "transcriptionError"]: null });
+      await store.updateRow(id, { [meeting ? "meetingError" : "transcriptionError"]: null,
+        ...(meeting && !resumeNotes ? { alternatives, originalActions: [], transcriptVersion: crypto.randomUUID() } : {}) });
       if (meeting) {
         syncMeetingMetadata(r);
         let notesReady = false;
@@ -1519,12 +1603,11 @@ function processRecording(recording, { resumeNotes = false } = {}) {
           try {
             transcriptionProgress.set(id, "Creating AI meeting notes…");
             if (notesRecordingID === id) $("meeting-notes-status").textContent = transcriptionProgress.get(id);
-            const notes = await summarizeCloudMeeting({ serviceURL: SPEECH_SERVICE, authorize, text: result.text, title: r.title, attendees: r.meeting?.attendees || [] });
+            const notes = await summarizeCloudMeeting({ serviceURL: SPEECH_SERVICE, authorize, includeEvidence: true, text: result.segments.map(s => s.text).join(" "), title: r.title, attendees: r.meeting?.attendees || [] });
             r = library.get(id);
             if (r) {
               r.summary = notes.summary || ""; r.summaryEngine = notes.summaryEngine;
-              r.actionItems = notes.action_items || [];
-              if (!await library.updateExisting(r)) return;
+              if (!await library.updateExisting(r, { originalActions: notes.action_items || [] })) return;
               notesReady = true;
             }
           } catch (summaryError) {
@@ -1541,6 +1624,7 @@ function processRecording(recording, { resumeNotes = false } = {}) {
       }
     } catch (e) {
       r = library.get(id);
+      if (meeting && !stillOwner()) return;
       // Delivery errors must not turn a successfully saved local transcript into a failure.
       if (r && r.transcriptStatus === "pending") { r.transcriptStatus = "failed"; if (!await library.updateExisting(r)) return; }
       if (r && meeting) syncMeetingMetadata(r);
@@ -1558,7 +1642,12 @@ function processRecording(recording, { resumeNotes = false } = {}) {
     if (!C.isMeeting(recording)) return run();
     return withMeetingLock(id, async () => {
       const latest = await library.refresh(id);
-      if (!latest || authGeneration !== expectedGeneration || user?.uid !== expectedOwnerUID) return;
+      if (!latest || !visibleToCurrentAccount(latest) || latest.meeting?.ownerUID !== expectedOwnerUID ||
+          authGeneration !== expectedGeneration || user?.uid !== expectedOwnerUID) return;
+      if (!resumeNotes && latest.transcriptStatus === "ready" && (await store.getRow(id))?.privateNotes) {
+        toast("The original transcript is protected because this meeting has a private copy.", true);
+        return;
+      }
       if (recording.transcriptStatus !== "ready" && latest.transcriptStatus === "ready" && latest.summaryEngine === "OpenAI gpt-6.1-sol" && latest.summary) {
         if (["pending","failed"].includes(latest.meeting?.deliveryStatus)) await sendMeetingDelivery(latest, {lockHeld:true});
         return;
@@ -1616,7 +1705,7 @@ async function sendMeetingDelivery(recording, {lockHeld=false}={}) {
     const blob = await store.getFile(r.id, C.File.transcriptJSON);
     const transcript = JSON.parse(await blob.text());
     r = library.get(r.id);
-    if (!r) return;
+    if (!r || !visibleToCurrentAccount(r) || authGeneration !== generation || user?.uid !== owner) return;
     r.meeting.deliveryStatus = "pending"; r.meeting.deliveryError = null;
     r.meeting.deliveryRetryAt = new Date(Date.now() + 300000).toISOString();
     r.meeting.deliveryPayload = C.meetingDeliveryPayload(r, transcript);
@@ -1632,7 +1721,7 @@ async function sendMeetingDelivery(recording, {lockHeld=false}={}) {
     return result;
   } catch (error) {
     r = recording && library.get(recording.id);
-    if (r && authGeneration === generation && r.meeting.ownerUID === owner) {
+    if (r && visibleToCurrentAccount(r) && authGeneration === generation && r.meeting.ownerUID === owner) {
       const needsCalendar = error.code === "calendar_selection_required";
       r.meeting.deliveryStatus = needsCalendar ? "calendarSelectionRequired" : "failed";
       r.meeting.deliveryError = error.message;
@@ -1642,7 +1731,7 @@ async function sendMeetingDelivery(recording, {lockHeld=false}={}) {
     throw error;
   } finally {
     notionJobs.delete(recording.id);
-    if (notesRecordingID === recording.id && $("meeting-notes-dialog").open) await refreshMeetingNotes();
+    if (notesRecordingID === recording.id && $("meeting-notes-dialog").open && !notesView?.editing) await refreshMeetingNotes();
   }
 }
 function resumeMeetingDelivery() {
@@ -1656,14 +1745,19 @@ function resumeMeetingDelivery() {
     } else processRecording(r, {resumeNotes:r.transcriptStatus === "ready"});
   }
 }
+function resetDeliveryInvites() {
+  deliveryInvitesRequest++;
+  deliveryCalendarEvents.clear();
+  $("meeting-calendar-invite").replaceChildren(new Option("Manual meeting — private Calls and recap to you", ""));
+  $("meeting-calendar-status").textContent = "Sign in to choose the calendar invitation for team recaps.";
+}
 async function loadDeliveryInvites() {
   if (publicSignup) return;
-  const owner = user?.uid, generation = authGeneration;
-  const request = ++deliveryInvitesRequest;
+  resetDeliveryInvites();
+  const owner = user?.uid, generation = authGeneration, request = deliveryInvitesRequest;
+  if (!owner) return;
   const select = $("meeting-calendar-invite"), status = $("meeting-calendar-status");
-  select.replaceChildren(new Option("Manual meeting — private Calls and recap to you", ""));
-  deliveryCalendarEvents.clear();
-  if (!owner) {status.textContent = "Sign in to choose the calendar invitation for team recaps."; return;}
+  status.textContent = "Loading calendar invitations…";
   const authorize = async () => {
     if (user?.uid !== owner || authGeneration !== generation) throw new Error("Calendar account changed.");
     const current = await session.session();
@@ -1691,20 +1785,194 @@ $("meeting-calendar-invite").onchange = () => {
   if (event) {$("meeting-title").value=event.title;$("meeting-attendees").value=(event.attendees || []).join(", ");}
 };
 setInterval(resumeMeetingDelivery,60000);
+let notesView = null;
+function clearNotesView() {
+  notesView = null;
+  notesRecordingID = null;
+  for (const control of $("meeting-private").querySelectorAll("button")) control.disabled = false;
+  $("meeting-notion-link").removeAttribute("href");
+  for (const id of ["meeting-notes-title", "meeting-notes-status", "meeting-notion-status", "meeting-summary", "meeting-transcript", "meeting-sources", "meeting-speakers"]) $(id).replaceChildren();
+}
+$("meeting-notes-dialog").addEventListener("close", clearNotesView);
+
 async function openMeetingNotes(r) {
+  if (!visibleToCurrentAccount(r)) return;
   notesRecordingID = r.id;
   await refreshMeetingNotes();
-  $("meeting-notes-dialog").showModal();
+  if (notesRecordingID === r.id && !$("meeting-notes-dialog").open) {
+    $("meeting-notes-dialog").showModal();
+    $("meeting-notes-dialog").scrollTop = 0;
+  }
 }
-async function refreshMeetingNotes() {
-  const r = library.get(notesRecordingID);
-  if (!r) return;
-  const row = await store.getRow(r.id);
-  const blob = await store.getFile(r.id, C.File.transcriptText);
+function actionButton(label, click) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
+
+function renderTurns(view, editing = false) {
+  const { recording, transcript, alternatives, actions } = view;
+  const container = $("meeting-transcript"), sources = $("meeting-sources"), speakers = $("meeting-speakers");
+  container.replaceChildren();
+  sources.replaceChildren();
+  speakers.replaceChildren();
+  view.editing = editing;
+  view.names = new Map();
+  view.inputs = [];
+  $("meeting-edit").textContent = editing ? "Save private copy" : "Edit transcript";
+  $("meeting-regenerate").textContent = editing ? "Cancel edits" : "Regenerate summary and actions";
+  $("meeting-original").hidden = !view.hasCopy || editing;
+  $("meeting-original").textContent = view.private ? "View original" : "View private copy";
+  $("meeting-edit").hidden = $("meeting-regenerate").hidden = view.hasCopy && !view.private;
+  $("meeting-revision-notice").textContent = editing
+    ? "Changing a speaker name updates all their turns. Edits stay in this browser and never resend notes."
+    : view.private ? "Private copy in this browser. Regenerating sends the corrected words to OpenAI. The original and previous deliveries stay unchanged."
+    : "Original transcript. Edits and regenerated notes stay in a separate copy in this browser. Regenerating sends transcript text to OpenAI.";
+  $("meeting-retranscribe").disabled = view.hasCopy || editing || transcriptionJobs.has(recording.id);
+  $("meeting-send-notion").hidden = editing || view.private;
+  $("meeting-download-transcript").disabled = editing;
+  if (transcript.timingGranularity) {
+    const notice = document.createElement("p");
+    notice.className = "small muted";
+    notice.textContent = transcript.timingGranularity === "chunk"
+      ? "Some timestamps are approximate audio chunk boundaries." : "Speaker turns and timestamps are estimates. Select a time to hear the original.";
+    container.append(notice);
+  }
+  const rows = transcript.segments.map((turn, index) => {
+    const row = document.createElement("p");
+    const time = fmt(turn.start);
+    const play = actionButton(time, () => openLocalPlayback(recording, turn.start));
+    play.setAttribute("aria-label", "Play from " + time);
+    row.append(play, " ");
+    if (turn.speaker_label) {
+      const who = document.createElement("strong");
+      who.textContent = C.transcriptSpeaker(turn);
+      row.append(who, " ");
+      if (editing && !view.names.has(view.groups[index])) {
+        const label = document.createElement("label"), name = document.createElement("input");
+        name.value = turn.speaker_label;
+        name.maxLength = 80;
+        label.append("Rename " + who.textContent, name);
+        speakers.append(label);
+        view.names.set(view.groups[index], name);
+      }
+    }
+    if (editing) {
+      const field = document.createElement("textarea");
+      field.value = turn.text;
+      field.rows = 3;
+      field.setAttribute("aria-label", "Transcript at " + time);
+      view.inputs.push(field);
+      row.append(field);
+    } else row.append(turn.text);
+    if (alternatives?.[index]) {
+      const comparison = document.createElement("small");
+      comparison.className = "muted";
+      comparison.textContent = "Meet caption wording “" + alternatives[index] + "”";
+      row.append(document.createElement("br"), comparison);
+    }
+    container.append(row);
+    return play;
+  });
+  if (!editing) for (const action of actions) {
+    const index = C.actionTurnIndex(transcript.segments, action.evidence);
+    if (index < 0) continue;
+    const jump = actionButton("Source at " + fmt(transcript.segments[index].start), () => {
+      rows[index].focus();
+      rows[index].scrollIntoView({block: "center"});
+    });
+    const line = document.createElement("p");
+    line.append(jump, " ", action.task);
+    sources.append(line);
+  }
+}
+
+// Keep this path independent of automatic processing, publication and delivery retries.
+async function savePrivateNotes(view, regenerate) {
+  if (view !== notesView || view.busy) return;
+  const { recording, owner, generation } = view;
+  const authorize = meetingAuthorization(recording.id, owner, generation);
+  const checkCurrent = async () => {
+    const row = await store.getRow(recording.id);
+    if (!owner || row?.json?.meeting?.ownerUID !== owner || owner !== user?.uid || generation !== authGeneration ||
+        view !== notesView || publisher.deletions.has(recording.id) || row.transcriptVersion !== view.version ||
+        row.privateNotes?.revision !== view.revision) throw new Error("The account or notes changed. Reopen this meeting before editing.");
+  };
+  view.busy = true;
+  for (const control of $("meeting-private").querySelectorAll("button, input")) control.disabled = true;
+  for (const field of view.inputs) field.disabled = true;
+  $("meeting-notes-status").textContent = regenerate ? "Regenerating private notes…" : "Saving private copy…";
+  try {
+    await withMeetingLock(recording.id, async () => {
+      await checkCurrent();
+      const transcript = structuredClone(view.transcript);
+      if (!regenerate) {
+        transcript.segments.forEach((turn, i) => {
+          turn.text = view.inputs[i].value.trim();
+          if (!turn.text) throw new Error("Each turn needs some text.");
+          if (!turn.speaker_label) return;
+          const name = view.names.get(view.groups[i]).value.trim();
+          if (!name || /[<>\x00-\x1f\x7f]/.test(name)) throw new Error("Enter a speaker name without angle brackets.");
+          if (name !== turn.speaker_label) Object.assign(turn, { speaker_label: name, label_source: "edited" });
+        });
+      }
+      transcript.text = transcript.segments.map(turn => turn.text).join(" ");
+      const notes = regenerate ? await summarizeCloudMeeting({ serviceURL: SPEECH_SERVICE, authorize, includeEvidence: true,
+        text: transcript.text, title: recording.title, attendees: recording.meeting.attendees }) : null;
+      await checkCurrent();
+      // A label-only correction does not change the words used to produce notes.
+      const unchangedText = transcript.segments.every((turn, index) => turn.text === view.transcript.segments[index].text);
+      const privateNotes = { owner, revision: crypto.randomUUID(), transcript,
+        summary: notes?.summary || (unchangedText ? view.summary : ""),
+        actions: notes?.action_items || (unchangedText ? view.actions : []) };
+      await store.updateRow(recording.id, { privateNotes });
+    });
+    if (notesView === view) await refreshMeetingNotes();
+  } catch (error) {
+    if (notesView === view) $("meeting-notes-status").textContent = error.message;
+  } finally {
+    view.busy = false;
+    if (view.generation === authGeneration && notesRecordingID === recording.id) {
+      for (const control of $("meeting-private").querySelectorAll("button, input")) control.disabled = false;
+      for (const field of view.inputs) field.disabled = false;
+    }
+  }
+}
+$("meeting-edit").onclick = () => {
+  if (notesView?.editing) return savePrivateNotes(notesView, false);
+  if (notesView) renderTurns(notesView, true);
+};
+$("meeting-regenerate").onclick = () => {
+  if (notesView?.editing) return refreshMeetingNotes();
+  if (notesView) return savePrivateNotes(notesView, true);
+};
+$("meeting-original").onclick = () => refreshMeetingNotes(notesView?.private);
+
+async function refreshMeetingNotes(showOriginal = false) {
+  const r = library.get(notesRecordingID), generation = authGeneration, owner = user?.uid;
+  if (!visibleToCurrentAccount(r)) return clearNotesView();
+  const [row, blob, json] = await Promise.all([store.getRow(r.id), store.getFile(r.id, C.File.transcriptText), store.getFile(r.id, C.File.transcriptJSON)]);
+  if (generation !== authGeneration || r.id !== notesRecordingID) return;
+  if (!visibleToCurrentAccount(row?.json)) return clearNotesView();
+  const isOwner = !!owner && r.meeting?.ownerUID === owner && row.json.meeting?.ownerUID === owner;
+  let original;
+  if (isOwner && json) {
+    try { original = JSON.parse(await json.text()); }
+    catch { /* A damaged structured transcript can still have a readable text download. */ }
+  }
+  const text = blob ? await blob.text() : "No transcript yet. The video is saved locally. Choose Transcribe to retry.";
+  if (generation !== authGeneration || r.id !== notesRecordingID || !row) return;
+  notesView = null;
   $("meeting-notes-title").textContent = r.title;
-  $("meeting-notes-status").textContent = transcriptionProgress.get(r.id) || row?.meetingError || ("Transcript: " + r.transcriptStatus);
+  $("meeting-notes-status").textContent = transcriptionProgress.get(r.id) || row.meetingError || ("Transcript: " + r.transcriptStatus);
   $("meeting-summary").textContent = r.summary || "Summary appears after transcription.";
-  $("meeting-transcript").textContent = blob ? await blob.text() : "No transcript yet. The video is saved locally; choose Transcribe to retry.";
+  $("meeting-transcript").textContent = text;
+  $("meeting-sources").replaceChildren();
+  $("meeting-speakers").replaceChildren();
+  $("meeting-private").hidden = true;
+  $("meeting-send-notion").hidden = false;
   const receipt = r.meeting?.deliveryReceipt;
   $("meeting-notion-status").textContent = receipt?.verified ? "Meeting notes saved. Summary email sent."
     : !r.meeting?.deliveryStatus ? "Older recordings keep their original delivery history. Automatic delivery applies to new meetings."
@@ -1718,12 +1986,25 @@ async function refreshMeetingNotes() {
   $("meeting-send-notion").textContent = "Deliver notes / retry";
   $("meeting-send-notion").disabled = !r.meeting?.deliveryStatus || r.transcriptStatus !== "ready" || !r.summary || notionJobs.has(r.id);
   $("meeting-download-transcript").disabled = !blob;
+  if (original?.segments?.length && r.transcriptStatus === "ready" && !transcriptionJobs.has(r.id) && !notionJobs.has(r.id)) {
+    const copy = row.privateNotes?.owner === owner && !showOriginal ? row.privateNotes : null;
+    $("meeting-private").hidden = false;
+    if (copy) {
+      $("meeting-summary").textContent = copy.summary || "Transcript saved. Regenerate the summary and action items from your edits.";
+      if (receipt?.verified) $("meeting-notion-status").textContent = "The original notes were sent. This private copy stays in this browser.";
+    }
+    notesView = { recording: r, generation, owner, private: !!copy, hasCopy: !!row.privateNotes,
+      version: row.transcriptVersion, revision: row.privateNotes?.revision,
+      summary: copy?.summary ?? r.summary, transcript: copy?.transcript || original, alternatives: row.alternatives, actions: copy?.actions || row.originalActions || [],
+      groups: original.segments.map(turn => JSON.stringify([turn.label_source, turn.speaker_label])) };
+    renderTurns(notesView);
+  }
 }
 $("meeting-notes-close").onclick = () => $("meeting-notes-dialog").close();
 $("meeting-retranscribe").textContent = "Transcribe with OpenAI";
 $("meeting-retranscribe").onclick = async () => {
   let r = library.get(notesRecordingID);
-  if (!r) return;
+  if (!visibleToCurrentAccount(r)) return;
   try {
     if (!r.meeting?.ownerUID) {
       const current = await session.session();
@@ -1745,8 +2026,12 @@ $("meeting-send-notion").onclick = async () => {
   catch (e) { $("meeting-notion-status").textContent = e.message; toast(e.message, true); }
 };
 $("meeting-download-transcript").onclick = async () => {
-  const blob = await store.getFile(notesRecordingID, C.File.transcriptText);
-  if (!blob) return;
+  const view = notesView, id = notesRecordingID, generation = authGeneration;
+  if (!visibleToCurrentAccount(library.get(id)) || (view && view.owner !== user?.uid)) return;
+  const blob = view?.private ? new Blob([C.transcriptText(view.transcript)], { type: "text/plain" })
+    : await store.getFile(id, C.File.transcriptText);
+  const row = await store.getRow(id);
+  if (!blob || generation !== authGeneration || id !== notesRecordingID || !visibleToCurrentAccount(row?.json)) return;
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "meeting-transcript.txt"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 };
@@ -1778,12 +2063,12 @@ function openShare(r) {
 }
 
 let playbackRequest = 0;
-async function openLocalPlayback(r) {
+async function openLocalPlayback(r, start = null) {
   const generation = authGeneration, request = ++playbackRequest;
   r = library.get(r.id);
   if (!r || !visibleToCurrentAccount(r)) return;
   let blob;
-  try { blob = await localVideo(r); }
+  try { blob = start == null ? await localVideo(r) : await store.getFile(r.id, C.File.video); }
   catch (e) {
     if (generation === authGeneration && request === playbackRequest) toast("Couldn't prepare local playback: " + e.message, true);
     return;
@@ -1793,14 +2078,17 @@ async function openLocalPlayback(r) {
   const dialog = $("play-dialog"), video = $("play-video"), status = $("play-status");
   const url = URL.createObjectURL(blob);
   $("play-title").textContent = r.title;
-  status.textContent = r.trim ? "Trimmed copy. Playback begins at the keyframe at or before your selected start." : "";
+  status.textContent = start !== null ? "Original recording at " + fmt(start) : r.trim ? "Trimmed copy. Playback begins at the keyframe at or before your selected start." : "";
   video.onerror = () => { status.textContent = "This browser couldn't play the video. Try downloading it."; };
   dialog.onclose = () => {
     video.pause(); video.removeAttribute("src"); video.load(); URL.revokeObjectURL(url);
+    $("play-title").textContent = status.textContent = "";
     video.onerror = null;
   };
   video.src = url;
+  if (start !== null) video.currentTime = start;
   dialog.showModal();
+  if (start !== null) video.play().catch(() => {});
 }
 
 async function openCuts(r) {
@@ -2031,10 +2319,9 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) previ
 async function resumeRecordings(ownerUid = null, generation = authGeneration) {
   const autoPublish = !publicSignup || !!ownerUid;
   const isCurrent = () => !publicSignup || !ownerUid || generation === authGeneration;
-  const include = r => !r.localImport && (!publicSignup || (
+  const include = r => !r.localImport && visibleToCurrentAccount(r) && (!publicSignup || (
     (r.id !== R.recording?.id || R.phase === "idle") &&
-    (r.recordingOwnerUID || r.meeting?.ownerUID || null) === ownerUid &&
-    visibleToCurrentAccount(r)
+    (r.recordingOwnerUID || r.meeting?.ownerUID || null) === ownerUid
   ));
   await publisher.recover({ include, isCurrent, autoPublish, expectedOwnerUID: ownerUid });
   if (!isCurrent()) return;

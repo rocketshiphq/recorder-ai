@@ -76,8 +76,8 @@ class SlackRecaps:
             raise error
         return result
 
-    def resolve_dm(self, email):
-        """Open or resume a DM for an exact active workspace email match."""
+    def _workspace_user(self, email):
+        """Only active members of this workspace with an exact email match."""
         try:
             result = self._call('users.lookupByEmail', params={'email': email})
         except SlackError as exc:
@@ -95,6 +95,20 @@ class SlackRecaps:
         user_id = user.get('id')
         if not _valid_id(user_id, _USER_ID):
             raise SlackError('invalid_user')
+        return user
+
+    def workspace_name(self, email):
+        """Read a member's profile name without opening a conversation."""
+        user = self._workspace_user(email)
+        name = user['profile'].get('real_name') if user else None
+        return name.strip() if isinstance(name, str) else None
+
+    def resolve_dm(self, email):
+        """Open or resume a DM for an exact active workspace email match."""
+        user = self._workspace_user(email)
+        if not user:
+            return None
+        user_id = user['id']
         result = self._call('conversations.open', payload={'users': user_id, 'return_im': True})
         channel = result.get('channel')
         if (not isinstance(channel, dict) or not _valid_id(channel.get('id'), _DM_ID)

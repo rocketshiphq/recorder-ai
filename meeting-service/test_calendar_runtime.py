@@ -2374,3 +2374,120 @@ def test_bot_first_ask_mode_and_explicit_choice_cover_matching_calendar_copies(l
     assert not changed["cloud_events"] and len(changed["events"]) == 2
     assert all(item["manual_desktop"] and item["desktop_entry_required"] for item in changed["events"])
     assert not t.test.calls
+
+
+@pytest.fixture
+def pending_video(setup, monkeypatch):
+    from google.cloud import storage
+    from unittest.mock import Mock
+    import calendar_runtime as runtime
+    client, store, claims, _, _ = setup
+    execution, owner = str(uuid.uuid4()), claims["sub"]
+    prefix = f"reel-meetings/bot/{runtime.digest(owner)}/{execution}/"
+    key = "executions/" + execution
+    record = {"execution_id": execution, "owner_id": owner, "owner_email": claims["email"],
+              "event_id": "event", "captions_generation": 0, "created_at": datetime.now(UTC).isoformat(),
+              "provider": "meet", "gce_team": True, "gce_pilot": True, "capture_video": True,
+              "callback_hash": runtime.digest("token"), "output_bucket": "private-test-bucket", "output_prefix": prefix,
+              "status": "completed", "sequence": 5, "audio_generation": 12, "processing_status": "delivered",
+              "artifacts": {"system-audio.wav": True, "transcript.txt": True}}
+    store.cas(key, record, 0)
+    video = Mock(generation=42, size=5, content_type="video/mp4",
+                 md5_hash=base64.b64encode(hashlib.md5(b"video").digest()).decode())
+    bucket = Mock()
+    bucket.blob.return_value = video
+    monkeypatch.setattr(storage, "Client", lambda: SimpleNamespace(bucket=lambda name: bucket))
+    body = {"execution_id": execution, "owner_id": owner, "size_bytes": 5, "md5": video.md5_hash}
+    return client, store, key, record, video, body
+
+
+def test_recovery_receipt_pins_video_without_replaying_notes(pending_video):
+    client, store, key, record, video, body = pending_video
+    headers = {"Authorization": "Bearer token"}
+    identity = {field: body[field] for field in ("execution_id", "owner_id")}
+    assert client.post("/internal/bot/video/authorize", json=identity, headers=headers).status_code == 204
+    assert store.load(key) == (record, 1)
+    video.reload.assert_not_called()
+    for _ in range(2):
+        assert client.post("/internal/bot/video", json=body, headers=headers).status_code == 204
+    saved, generation = store.load(key)
+    assert generation == 2
+    assert saved == {**record, "video_generation": 42, "artifacts": {**record["artifacts"], "recording.mp4": True}}
+    video.generation = 43
+    assert client.post("/internal/bot/video", json=body, headers=headers).status_code == 409
+    assert store.load(key) == (saved, generation)
+
+
+@pytest.mark.parametrize("changes", [
+    {"capture_video": False}, {"provider": "zoom"}, {"gce_team": False}, {"output_prefix": "other/"},
+    {"output_bucket": "other"}, {"status": "recording"}, {"status": "failed"},
+    {"created_at": (datetime.now(UTC) - timedelta(hours=30)).isoformat()},
+])
+def test_recovery_rejects_unapproved_or_ineligible_capture(pending_video, changes):
+    client, store, key, record, video, body = pending_video
+    store.cas(key, {**record, **changes}, 1)
+    for path in ("/internal/bot/video/authorize", "/internal/bot/video"):
+        assert client.post(path, json=body, headers={"Authorization": "Bearer token"}).status_code == 403
+    video.reload.assert_not_called()
+
+
+def test_recovery_rejects_wrong_owner_token_or_file(pending_video):
+    client, store, key, record, video, body = pending_video
+    for changes, token, expected in [({"owner_id": "other"}, "token", 403), ({}, "other", 403),
+                                    ({"md5": "A" * 22 + "=="}, "token", 409), ({"size_bytes": 4}, "token", 409),
+                                    ({"size_bytes": True}, "token", 400)]:
+        response = client.post("/internal/bot/video", json={**body, **changes},
+                               headers={"Authorization": "Bearer " + token})
+        assert response.status_code == expected
+    assert store.load(key) == (record, 1)
+
+
+def test_video_lookup_failure_keeps_audio_and_sweep_repairs_generation(pending_video, monkeypatch):
+    import calendar_runtime as runtime
+    client, store, key, record, video, body = pending_video
+    video.reload.side_effect = [TimeoutError(), None]
+    callback = {"execution_id": record["execution_id"], "owner_id": record["owner_id"],
+                "sequence": 5, "status": "completed", "artifacts": {
+                    name: {"gcs_uri": "gs://private-test-bucket/" + record["output_prefix"] + name}
+                    for name in ("system-audio.wav", "recording.mp4")}}
+    assert client.post("/internal/bot/status", json=callback, headers={"Authorization": "Bearer token"}).status_code == 200
+    current, _ = store.load(key)
+    assert current["video_lookup_pending"] and current["artifacts"] == record["artifacts"]
+    store.prefix = ""
+    store.bucket = SimpleNamespace(list_blobs=lambda **kwargs: [SimpleNamespace(name=key + ".json")])
+    assert runtime.reconcile_processing(store, SimpleNamespace(), clock=lambda: 0) == (0, 0)
+    saved, _ = store.load(key)
+    assert saved["video_generation"] == 42 and saved["artifacts"]["recording.mp4"] is True
+    assert "video_lookup_pending" not in saved
+    assert saved["processing_status"] == "delivered"
+
+
+def test_video_recovery_cannot_authorize_deleted_execution(pending_video):
+    client, store, key, _, video, body = pending_video
+    store.remove_private(key)
+    assert client.post("/internal/bot/video/authorize", json=body, headers={"Authorization": "Bearer token"}).status_code == 403
+    video.reload.assert_not_called()
+    assert store.load(key) == (None, 0)
+
+
+def test_organizer_opt_out_overrides_approved_shared_leader(setup, monkeypatch):
+    import calendar_runtime as runtime
+    owners, events, _, _, _ = shared_calendar(setup, monkeypatch, pilot="google_meet")
+    _, store, _, _, _ = setup
+    monkeypatch.setenv("BOT_GCE_TEAM_ENABLED", "1")
+    monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "example.com")
+    monkeypatch.setenv("REEL_MEETING_ALLOWED_DOMAIN", "example.com")
+    organizer, leader = owners[:2]
+    key = "calendar/" + runtime.digest(organizer)
+    state, generation = store.load(key)
+    guest, _ = store.load("calendar/" + runtime.digest(leader))
+    event, config = guest["events"][events[leader]], guest["config"]
+    monkeypatch.setenv("MEET_VIDEO_SCOPES", runtime.video_approval_key(leader, config))
+    assert runtime.video_approved(leader, config, event)
+    assert runtime.capture_meet_video(store, leader, config, event)
+    original = state["events"][events[organizer]]
+    assert runtime.shared_cloud_capture_key(original) == runtime.shared_cloud_capture_key(event)
+    original["video_disabled"] = True
+    store.cas(key, state, generation)
+    assert not runtime.capture_meet_video(store, leader, config, event)
+    assert runtime.capture_meet_video(store, leader, config, {**event, "ical_uid": "different"})

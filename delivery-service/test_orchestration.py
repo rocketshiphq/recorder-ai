@@ -857,6 +857,20 @@ class SharedNotesTests(OrchestrationTests):
         self.payload['segments'][0]['speaker_name'] = 'New label'
         self.assertEqual(self.post().status_code, 409)
 
+    def test_browser_display_labels_are_not_platform_identities(self):
+        self.payload['segments'] = [
+            {'text': 'First', 'start': 0, 'speaker_label': 'Rin', 'label_source': 'browser_caption'},
+            {'text': 'Next', 'start': 3, 'speaker_label': 'Speaker 1', 'label_source': 'audio'},
+            {'text': 'Other', 'start': 7, 'speaker_label': 'Rin', 'label_source': 'audio'},
+            {'text': 'Last', 'start': 9, 'speaker_label': 'Rin', 'label_source': 'edited'}]
+        response = self.post()
+        self.assertEqual(response.status_code, 200)
+        note_id = response.json['notes_url'].split('/')[-1]
+        note = self.get('/delivery/meetings/' + note_id).json['meeting']
+        self.assertEqual(note['transcript_text'], '[00:00:00] Rin (browser caption): First\n'
+                         '[00:00:03] Speaker 1: Next\n[00:00:07] Speaker unknown: Other\n'
+                         '[00:00:09] Speaker unknown: Last')
+
     def test_unavailable_speaker_status_labels_each_turn_unknown(self):
         self.payload['segments'] = [
             {'start':0, 'end':1, 'text':'First turn', 'speaker_attribution':'unavailable', 'speaker_coverage':0},

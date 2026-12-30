@@ -264,3 +264,47 @@ test('closing the workspace never reoffers a handled occurrence and expires at i
   await h.manager.publish(schedule(null, []));
   assert.equal(await h.manager.roomState(url, 5, undefined, true), null);
 });
+
+test('caption bridge pins a trusted recorder to one Meet tab and disconnects both ends', async () => {
+  const { bridgeMeetCaptions } = require('./background.js');
+  const recordURL = recordPage({ homepage_url: 'https://record.northwind.example' });
+  const recordingId = '65d98656-4b3f-4ba2-adc8-9a5733c796d5';
+  const start = { action: 'start', recordingId, roomCode: 'abc-defg-hij', startedAt: Date.now() };
+  const makePort = (sender = {}) => ({
+    name: 'REEL_MEET_CAPTIONS', sender: { id: 'extension', frameId: 0, tab: { id: 3 }, url: recordURL.href, ...sender },
+    onMessage: { addListener(fn) { this.receive = fn; } },
+    onDisconnect: { addListener(fn) { this.close = fn; } },
+    sent: [], postMessage(message) { this.sent.push(message); }, disconnect() { this.closed = true; },
+  });
+  const target = makePort();
+  const tabs = [{ id: 8, url: 'https://meet.google.com/meet/abc-defg-hij?authuser=2' },
+    { id: 9, url: 'https://meet.google.com/xyz-defg-hij' }];
+  const api = { runtime: { id: 'extension' }, tabs: { query: async () => tabs, connect(id, options) {
+    assert.equal(id, 8);
+    assert.deepEqual(options, { name: target.name, frameId: 0 });
+    return target;
+  } } };
+  for (const sender of [{ id: 'another' }, { frameId: 1 }, { url: 'https://other.example/record' },
+    { url: 'https://record.northwind.example/notetaker' }]) {
+    const denied = makePort(sender);
+    bridgeMeetCaptions(api, denied, recordURL);
+    assert.equal(denied.closed, true);
+  }
+  const recorder = makePort();
+  bridgeMeetCaptions(api, recorder, recordURL);
+  await recorder.onMessage.receive(start);
+  assert.deepEqual(target.sent, [start]);
+  target.onMessage.receive({ recordingId: 'other', action: 'stop', turns: [] });
+  assert.deepEqual(recorder.sent, []);
+  target.onMessage.receive({ recordingId, action: 'start', ok: true });
+  assert.equal(recorder.sent.length, 1);
+  await recorder.onMessage.receive({ action: 'stop', recordingId: 'other' });
+  assert.equal(target.sent.length, 1);
+  assert.equal(recorder.closed && target.closed, true);
+  tabs.push({ ...tabs[0], id: 10 });
+  const ambiguous = makePort();
+  bridgeMeetCaptions(api, ambiguous, recordURL);
+  await ambiguous.onMessage.receive(start);
+  assert.equal(ambiguous.closed, true);
+  assert.equal(target.sent.length, 1);
+});

@@ -276,3 +276,134 @@ test('admission failure in an attended room offers explicit local capture once a
     await dialog.waitFor({state:'detached'});
   } finally { await browser.close(); }
 });
+
+test('Meet caption capture excludes existing, paused, generic and unrelated text and coalesces revisions', async () => {
+  const { chromium } = await import(playwrightEntry);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://meet.google.com/**', route => route.fulfill({
+      contentType: 'text/html', body: `<button aria-label="Leave call">Leave</button>
+        <div role="region" aria-label="Captions"><div class="nMcdL"><span class="NWpY1d">Avery</span>
+          <div class="ygicle">Before consent</div></div></div>
+        <div class="nMcdL"><span class="NWpY1d">Casey</span><div class="ygicle">Chat</div></div>`,
+    }));
+    await page.goto('https://meet.google.com/abc-defg-hij');
+    await page.evaluate(value => {
+      window.chrome = { runtime: { id: 'extension', getManifest: () => value,
+        onConnect: { addListener(fn) { window.connect = fn; } } } };
+      window.openPort = () => {
+        const port = {
+          sender: { id: 'extension' }, name: 'REEL_MEET_CAPTIONS', results: [],
+          onMessage: { addListener(fn) { port.receive = fn; } },
+          onDisconnect: { addListener(fn) { port.close = fn; } },
+          postMessage(message) { this.results.push(structuredClone(message)); },
+          disconnect() { this.closed = true; },
+        };
+        window.connect(port);
+        return port;
+      };
+    }, configuredManifest);
+    for (const script of manifest.content_scripts[0].js) await page.addScriptTag({ path: path.join(extensionDir, script) });
+    const result = await page.evaluate(async () => {
+      let time = 1000;
+      performance.now = () => time;
+      const recordingId = crypto.randomUUID();
+      const start = { action: 'start', roomCode: 'abc-defg-hij', startedAt: Date.now() - 1000, recordingId };
+      const wrong = openPort();
+      wrong.receive({ ...start, roomCode: 'xyz-defg-hij' });
+      const port = openPort();
+      port.receive(start);
+      const busy = openPort();
+      const region = document.querySelector('[aria-label="Captions"]');
+      const insert = (speaker, line) => {
+        const row = region.firstElementChild.cloneNode(true);
+        row.querySelector('span').textContent = speaker;
+        row.querySelector('div').textContent = line;
+        region.append(row);
+        return row;
+      };
+      const command = action => port.receive({ action, recordingId });
+      const row = insert('Casey', 'We agreed');
+      insert('You', 'Unidentified');
+      await Promise.resolve();
+      row.querySelector('div').textContent = 'We agreed to share.';
+      await Promise.resolve();
+      command('pause');
+      const paused = insert('Avery', 'Private conversation');
+      time += 5000;
+      command('resume');
+      paused.querySelector('div').textContent += ' continued';
+      insert('Taylor', 'See you tomorrow.');
+      await Promise.resolve();
+      command('stop');
+      const discard = openPort();
+      discard.receive({ ...start, recordingId: 'second' });
+      insert('Taylor', 'Discard me');
+      await Promise.resolve();
+      discard.receive({ action: 'discard', recordingId: 'second' });
+      region.remove();
+      const disabled = openPort();
+      disabled.receive(start);
+      document.body.insertAdjacentHTML('beforeend', '<button aria-label="Turn off live captions">CC</button>');
+      const quiet = openPort();
+      quiet.receive(start);
+      const fresh = insert('Riley', 'First words');
+      region.replaceChildren(fresh);
+      document.body.append(region);
+      await Promise.resolve();
+      quiet.receive({ action: 'stop', recordingId });
+      return { wrong: wrong.closed, busy: busy.closed, results: port.results, discarded: discard.results.at(-1),
+        disabled: disabled.closed, quiet: quiet.results.at(-1) };
+    });
+    assert.equal(result.wrong && result.busy && result.disabled, true);
+    assert.deepEqual(result.quiet.turns.map(turn => turn.text), ['First words']);
+    assert.deepEqual(result.results.map(item => item.action), ['start', 'pause', 'resume', 'stop']);
+    const turns = result.results.at(-1).turns;
+    assert.deepEqual(turns.map(({ speaker_name, text }) => [speaker_name, text]),
+      [['Casey', 'We agreed to share.'], ['Taylor', 'See you tomorrow.']]);
+    assert.ok(turns.every(turn => turn.start >= 1 && turn.end > turn.start));
+    assert.ok(turns[1].start - turns[0].end < 0.1);
+    assert.deepEqual(result.discarded, { action: 'discard', recordingId: 'second', ok: true });
+  } finally { await browser.close(); }
+});
+
+test('caption relay requires the trusted recorder path, origin, source and active recording ID', async () => {
+  const { chromium } = await import(playwrightEntry);
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://record.northwind.example/**', route => route.fulfill({
+      contentType: 'text/html', body: '<title>Recorder</title>',
+    }));
+    for (const route of ['/notetaker', '/record', '/notetaker/record']) {
+      await page.goto(configuredManifest.homepage_url + route);
+      await page.evaluate(value => {
+        window.requests = [];
+        window.chrome = { runtime: { getManifest: () => value, connect: () => ({
+          onMessage: { addListener() {} }, onDisconnect: { addListener() {} },
+          postMessage(msg) { requests.push(msg); }, disconnect() { window.closedPort = true; },
+        }) } };
+      }, configuredManifest);
+      for (const script of ['organization.js', 'reel-relay.js']) await page.addScriptTag({ path: path.join(extensionDir, script) });
+      const result = await page.evaluate(() => {
+        const data = { type: 'REEL_MEET_CAPTIONS', recordingId: crypto.randomUUID(), action: 'start',
+          roomCode: 'abc-defg-hij', startedAt: Date.now(), extra: 'private' };
+        const send = fields => window.dispatchEvent(new MessageEvent('message', { source: window, origin: location.origin, data, ...fields }));
+        send({ origin: 'https://other.example' });
+        send({ source: null });
+        const before = requests.length;
+        send({});
+        send({ data: { ...data, action: 'stop', recordingId: crypto.randomUUID() } });
+        window.dispatchEvent(new Event('pagehide'));
+        return { before, requests, closed: window.closedPort };
+      });
+      assert.equal(result.before, 0);
+      assert.equal(result.requests.length, route === '/notetaker' ? 0 : 1);
+      if (result.requests.length) {
+        assert.equal(result.requests[0].extra, undefined);
+        assert.equal(result.closed, true);
+      }
+    }
+  } finally { await browser.close(); }
+});

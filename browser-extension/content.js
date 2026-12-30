@@ -119,3 +119,136 @@
     schedule();
   }, 1000);
 })();
+
+// The recorder must request this particular room and the user must already
+// have enabled Meet's own captions. No DOM collection runs on other providers.
+(() => {
+  if (!globalThis.ReelExtension.recordURL || location.origin !== 'https://meet.google.com') return;
+  const room = () => {
+    const meeting = globalThis.MeetingParser.parseMeetingURL(location.href);
+    return meeting?.provider === 'google-meet' && new URL(meeting.url).pathname.slice(1);
+  };
+  const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+  const region = () => {
+    const roots = [...document.querySelectorAll('div[role="region"][aria-label="Captions"]')].filter(visible);
+    return roots.length === 1 ? roots[0] : null;
+  };
+  const inCall = () => [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+    .some(button => visible(button) && /^(leave call|leave meeting|hang up)(\b|$)/i.test(button.ariaLabel));
+  let owner;
+  chrome.runtime.onConnect?.addListener(port => {
+    if (port.name !== 'REEL_MEET_CAPTIONS') return;
+    if (port.sender?.id !== chrome.runtime.id || owner) return port.disconnect();
+    let recordingId, code, clock, pausedAt, pausedMs = 0, root, heartbeat, expiry;
+    let rows = new WeakMap();
+    const turns = [];
+    let chars = 0;
+    const observer = new MutationObserver(scan);
+    function suspend() {
+      observer.disconnect();
+      root = null;
+      rows = new WeakMap();
+    }
+    function clear() {
+      suspend();
+      clearInterval(heartbeat);
+      clearTimeout(expiry);
+      window.removeEventListener('pagehide', disconnect);
+      turns.length = 0;
+      if (owner === port) owner = null;
+    }
+    function disconnect() {
+      clear();
+      port.disconnect();
+    }
+    function attach() {
+      if (!inCall() || room() !== code) return false;
+      root = region();
+      // A quiet call can have captions turned on before the first region exists.
+      if (!root && ![...document.querySelectorAll('button[aria-label="Turn off live captions"], [role="button"][aria-label="Turn off live captions"]')].some(visible)) return false;
+      // Ignore pre-existing lines and any revisions to them, including lines
+      // that appeared while the recording was paused.
+      for (const row of document.querySelectorAll('div[role="region"][aria-label="Captions"] div.nMcdL')) rows.set(row, null);
+      observer.observe(root || document.body, { childList: true, characterData: !!root, subtree: true });
+      return true;
+    }
+    function scan() {
+      if (room() !== code || !inCall()) return suspend();
+      if (!root) {
+        root = region();
+        if (!root) return;
+        observer.disconnect();
+        observer.observe(root, { childList: true, characterData: true, subtree: true });
+      } else if (!root.isConnected || region() !== root) return suspend();
+      const now = Math.round(performance.now() - clock - pausedMs) / 1000;
+      const candidates = root.querySelectorAll('div.nMcdL');
+      if (candidates.length > 128) return;
+      for (const row of candidates) {
+        const previous = rows.get(row);
+        if (previous === null || !visible(row)) continue;
+        const authors = row.querySelectorAll('span.NWpY1d');
+        const lines = row.querySelectorAll('div.ygicle');
+        if (authors.length !== 1 || lines.length !== 1) continue;
+        const name = authors[0].textContent.trim().replace(/\s+/gu, ' ');
+        const text = lines[0].textContent.trim().replace(/\s+/gu, ' ');
+        if (!name || name.length > 120 || /[<>\p{C}]/u.test(name) ||
+            /^(you|me|self|unknown|anonymous|guest|participant|speaker)( \d+)?$/i.test(name) ||
+            !text || text.length > 12000 || previous?.text === text) continue;
+        // Meet revises the end of a line in place. Preserve completed lines
+        // when it reuses that same element for another speaker or sentence.
+        const revise = previous && previous.speaker_name === name &&
+          (text.startsWith(previous.text) || (!/[.!?…]$/.test(previous.text) && now - previous.end < 3));
+        const nextChars = chars + name.length + text.length -
+          (revise ? previous.speaker_name.length + previous.text.length : 0);
+        if (nextChars > 150000 || (!revise && turns.length >= 1000)) return suspend();
+        chars = nextChars;
+        const turn = revise ? previous : { start: now, speaker_name: name };
+        // A final caption may appear in a single DOM update. Give it
+        // a nonzero interval even if there is never a revision.
+        turn.end = Math.max(now, turn.start + 0.001);
+        turn.text = text;
+        if (!revise) turns.push(turn);
+        rows.set(row, turn);
+      }
+    }
+    port.onDisconnect.addListener(clear);
+    port.onMessage.addListener(message => {
+      const { action } = message;
+      if (action === 'start' && !recordingId && !owner) {
+        recordingId = message.recordingId;
+        code = message.roomCode;
+        const elapsed = Date.now() - message.startedAt;
+        if (!recordingId || !Number.isFinite(elapsed) || elapsed < 0 || elapsed > 30000 || !attach()) return disconnect();
+        owner = port;
+        clock = performance.now() - elapsed;
+        window.addEventListener('pagehide', disconnect);
+        // MV3 workers can sleep after 30 seconds without messages.
+        heartbeat = setInterval(() => {
+          if (room() !== code) return disconnect();
+          if (root && (!root.isConnected || !inCall())) suspend();
+          port.postMessage({ action: 'heartbeat', recordingId });
+        }, 20000);
+        expiry = setTimeout(disconnect, 24 * 3600000);
+      } else if (owner !== port || message.recordingId !== recordingId || room() !== code) {
+        return disconnect();
+      } else if (action === 'pause' && pausedAt === undefined) {
+        pausedAt = performance.now();
+        suspend();
+      } else if (action === 'resume' && pausedAt !== undefined) {
+        pausedMs += performance.now() - pausedAt;
+        pausedAt = undefined;
+        if (!attach()) suspend();
+      } else if (action === 'stop' || action === 'discard') {
+        const result = { action, recordingId, ok: true };
+        if (action === 'stop') {
+          result.turns = turns;
+          if (new TextEncoder().encode(JSON.stringify(turns)).length > 1000000) result.turns = [];
+        }
+        port.postMessage(result);
+        clear();
+        return;
+      } else return disconnect();
+      port.postMessage({ action, recordingId, ok: true });
+    });
+  });
+})();

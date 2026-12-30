@@ -96,3 +96,52 @@ test("summary never silently truncates a long transcript or accepts a changed ow
   await assert.rejects(summarizeCloudMeeting({ serviceURL: "https://service.test", authorize: async () => ++auths === 1 ? "owner-token" : null,
     text: "Meeting text", fetchImpl: async () => Response.json({ summary: "Notes", engine: "OpenAI gpt-6.1-sol" }) }), /owner changed/);
 });
+
+test("only overlapping Meet captions accompany each timed chunk and only the previous speaker state is forwarded", async () => {
+  const pcm = new Float32Array(182 * CLOUD_SAMPLE_RATE), calls = [];
+  const old = globalThis.AudioContext;
+  globalThis.AudioContext = class {
+    async decodeAudioData() { return { duration: 182, sampleRate: CLOUD_SAMPLE_RATE, numberOfChannels: 1, length: pcm.length, getChannelData: () => pcm }; }
+    async close() {}
+  };
+  try {
+    const result = await transcribeCloudMeeting(new Blob(["fixture"]), {
+      serviceURL: "https://service.test", authorize: async () => "owner",
+      captions: [{ start: 169, end: 171, speaker_name: "Avery", text: "A bridge.", roomCode: "sensitive" },
+        { start: 174, end: 177, speaker_name: "Bailey", text: "All good." }],
+      fetchImpl: async (_, { body }) => {
+        calls.push(body);
+        const first = calls.length === 1;
+        return Response.json({ engine: "OpenAI gpt-transcribe", text: first ? "A bridge." : "Looks good.", speaker_state: "state-" + calls.length,
+          segments: first ? [{ start: 168, end: 170, text: "A bridge.", speaker_label: "Speaker 1", label_source: "audio" }] :
+            [{ start: 4, end: 7, text: "Looks good.", speaker_label: "Bailey", label_source: "browser_caption", caption_alternative: "All good." }] });
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(body => body.get("timed") === "true"));
+    assert.match(calls[0].get("turn_session"), /^[a-f0-9-]{36}$/);
+    assert.equal(calls[1].get("turn_session"), calls[0].get("turn_session"));
+    assert.equal(calls[0].get("more_chunks"), "true");
+    assert.equal(calls[1].get("more_chunks"), null);
+    assert.equal(calls[0].get("speaker_state"), null);
+    assert.equal(calls[1].get("speaker_state"), "state-1");
+    assert.deepEqual(JSON.parse(calls[0].get("captions")), [{ start: 169, end: 170, speaker_name: "Avery", text: "A bridge." }]);
+    assert.deepEqual(JSON.parse(calls[1].get("captions")), [{ start: 0, end: 1, speaker_name: "Avery", text: "A bridge." },
+      { start: 4, end: 7, speaker_name: "Bailey", text: "All good." }]);
+    assert.equal(result.timingGranularity, "turn");
+    assert.equal(result.text, "A bridge. Looks good.");
+    assert.equal(result.segments[1].start, 174);
+    assert.equal(result.segments[1].end, 177);
+    assert.equal(result.segments[1].caption_alternative, "All good.");
+    assert.equal(result.speaker_state, undefined);
+    const { transcriptText, actionTurnIndex } = await import("../../web/reel/core.js");
+    const download = transcriptText({ title: "Call", ...result });
+    assert.match(download, /\[2:48\] Speaker 1 \(audio estimate\): A bridge\./);
+    assert.match(download, /\[2:54\] Bailey \(Meet caption, unverified\): Looks good\./);
+    assert.doesNotMatch(download, /All good/);
+    assert.equal(actionTurnIndex(result.segments, "Looks good."), 1);
+    assert.equal(actionTurnIndex(result.segments, "bridge. Looks"), 0);
+    assert.equal(actionTurnIndex(result.segments, "All good."), -1);
+    assert.equal(actionTurnIndex([...result.segments, ...result.segments], "Looks good."), -1);
+  } finally { if (old === undefined) delete globalThis.AudioContext; else globalThis.AudioContext = old; }
+});

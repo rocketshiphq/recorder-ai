@@ -1175,6 +1175,16 @@ def format_transcript(segments):
                 and isinstance(name, str) and len(name) <= 120
                 and not any(category(char) in ('Cc', 'Cf', 'Zl', 'Zp') for char in name)):
             labels.append(name.strip())
+        elif (segment.get('speaker_source') == 'audio' and isinstance(name, str)
+              and re.fullmatch(r'Speaker [1-9]\d?', name)):
+            labels.append(name)
+        elif (segment.get('label_source') == 'audio' and isinstance(segment.get('speaker_label'), str)
+              and re.fullmatch(r'Speaker [1-9]\d?', segment['speaker_label'])):
+            labels.append(segment['speaker_label'])
+        elif (segment.get('label_source') == 'browser_caption' and isinstance(segment.get('speaker_label'), str)
+              and 0 < len(segment['speaker_label']) <= 120 and segment['speaker_label'].isprintable()
+              and not set('<>') & set(segment['speaker_label'])):
+            labels.append(segment['speaker_label'] + ' (browser caption)')
         else:
             labels.append('')
         start = segment.get('start')

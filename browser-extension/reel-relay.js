@@ -32,6 +32,53 @@
     });
   });
 
+  // One port per recording. Closing or navigating either document revokes the
+  // connection. No caption data is stored in the extension service worker.
+  if (window === window.top && globalThis.ReelExtension.isCaptionRecorder(location.href, recordURL)) {
+    let active;
+    const validPage = () => globalThis.ReelExtension.isCaptionRecorder(location.href, recordURL);
+    function close() {
+      active?.port.disconnect();
+      active = null;
+    }
+    window.addEventListener('pagehide', close);
+    window.addEventListener('message', ({ source, origin, data }) => {
+      if (!validPage()) { close(); return; }
+      if (source !== window || origin !== location.origin || data?.type !== 'REEL_MEET_CAPTIONS') return;
+      const { action, recordingId, roomCode, startedAt } = data;
+      if (typeof recordingId !== 'string' || !/^[a-f0-9-]{36}$/i.test(recordingId)) return;
+      const reply = (action, ok, turns) => {
+        if (validPage()) window.postMessage({
+          type: 'REEL_MEET_CAPTIONS_RESULT', recordingId, action, ok,
+          ...(ok && action === 'stop' ? { turns } : {}),
+        }, origin);
+      };
+      if (action === 'start') {
+        if (active || typeof roomCode !== 'string' || !/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(roomCode) ||
+            !Number.isFinite(startedAt) || Math.abs(Date.now() - startedAt) > 30000) return reply(action, false);
+        const port = chrome.runtime.connect({ name: 'REEL_MEET_CAPTIONS' });
+        active = { port, recordingId, action };
+        port.onDisconnect.addListener(() => {
+          if (active?.port !== port) return;
+          reply(active.action, false);
+          active = null;
+        });
+        port.onMessage.addListener(result => {
+          if (active?.port !== port || result.recordingId !== recordingId) return;
+          if (!validPage()) return close();
+          if (result.action === 'heartbeat') return;
+          reply(result.action, result.ok === true, result.turns);
+          if (!result.ok || result.action === 'stop' || result.action === 'discard') close();
+        });
+        port.postMessage({ action, recordingId, roomCode, startedAt });
+      } else if (['pause', 'resume', 'stop', 'discard'].includes(action)) {
+        if (active?.recordingId !== recordingId) return reply(action, false);
+        active.action = action;
+        active.port.postMessage({ action, recordingId });
+      }
+    });
+  }
+
   const captureURL = currentTabRecordPage(recordURL);
   if (location.href !== captureURL) return;
   const root = document.documentElement;

@@ -1,7 +1,7 @@
 """Attribute ASR words only where platform captions provide unambiguous evidence."""
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import groupby
 import math
 import re
@@ -81,6 +81,11 @@ def validate_caption_artifact(value, execution_id, provider, duration):
             if not _valid_display_field(turn['speaker_id'], 200):
                 raise ValueError('Invalid caption speaker ID')
             safe_turn['speaker_id'] = turn['speaker_id']
+        starts = turn.get('word_starts')
+        if (isinstance(starts, list) and len(starts) == len(caption.split())
+                and all(_valid_time(t, end) and t >= start for t in starts)
+                and all(a <= b for a,b in zip(starts,starts[1:]))):
+            safe_turn['word_starts'] = starts
         safe_turns.append(safe_turn)
         previous_start = start
 
@@ -197,6 +202,39 @@ def _overlapping_turns(turns):
     return conflicts
 
 
+def _overlapping_words(turns, words):
+    """A late correction to one word must not invalidate a whole long caption.
+
+    Use observed word intervals only when the tokens line up exactly. Otherwise
+    a conflict blocks the whole row, as it does for untimed captions.
+    """
+    intervals = []
+    for index in _overlapping_turns(turns):
+        turn = turns[index]
+        starts = turn.get('word_starts')
+        if not starts or len(starts) != len(turn['text'].split()):
+            intervals.append((turn, index, None))
+            continue
+        # Caption timestamps are per whitespace token. Hyphenated names and
+        # URLs can contain several searchable words in that same interval.
+        # The row's end can be a punctuation revision long after its last
+        # observed word. Do not extend the final word over later speakers.
+        offset = 0
+        for token, start, end in zip(turn['text'].split(), starts, starts[1:] + [starts[-1]]):
+            for _ in WORD.finditer(token):
+                intervals.append(({**turn, 'start': start, 'end': end}, index, offset))
+                offset += 1
+    intervals.sort(key=lambda row: row[0]['start'])
+    blocked = set()
+    for i in _overlapping_turns([row[0] for row in intervals]):
+        _, index, offset = intervals[i]
+        if offset is None:
+            blocked.update((index, pos) for pos in range(len(words[index])))
+        else:
+            blocked.add((index, offset))
+    return blocked
+
+
 def _index_anchors(groups):
     """Index every point in each token sequence once, discarding repeated anchors."""
     anchors = {}
@@ -209,27 +247,75 @@ def _index_anchors(groups):
 
 
 def _discard_reordered_matches(matches, conflict):
-    # Word positions that reverse caption order provide no reliable attribution.
-    # Check both directions to discard both ends of every inversion.
-    last = (-1, -1)
-    reordered = []
-    for group, positions in enumerate(matches):
-        for index, position in enumerate(positions):
-            if position is not None and position != conflict:
-                if position < last:
-                    reordered.append((group, index))
-                last = max(last, position)
-    following = None
-    for group in range(len(matches) - 1, -1, -1):
-        positions = matches[group]
-        for index in range(len(positions) - 1, -1, -1):
-            position = positions[index]
-            if position is not None and position != conflict:
-                if following is not None and position > following:
-                    reordered.append((group, index))
-                following = position if following is None else min(following, position)
-    for group, index in reordered:
-        matches[group][index] = None
+    """Keep only correspondences shared by every longest ordered alignment.
+
+    A single stale caption can cross hundreds of good matches. Reject that
+    outlier without picking either side of an equally plausible swap.
+    """
+    cells = [(row, index, pos) for row in matches for index, pos in enumerate(row)
+             if pos is not None and pos != conflict]
+    if not cells:
+        return
+
+    def ranks(positions):
+        # Length of the longest increasing subsequence ending at each word.
+        tails = []
+        for pos in positions:
+            rank = bisect_left(tails, pos)
+            if rank == len(tails):
+                tails.append(pos)
+            else:
+                tails[rank] = pos
+            yield rank + 1
+
+    forward = list(ranks(pos for _, _, pos in cells))
+    backward = list(ranks((-t, -w) for _, _, (t, w) in reversed(cells)))[::-1]
+    longest = max(forward)
+    options = Counter(a for a, b in zip(forward, backward) if a + b - 1 == longest)
+    for (row, index, _), a, b in zip(cells, forward, backward):
+        if a + b - 1 != longest or options[a] != 1:
+            row[index] = conflict
+
+
+def _extend_phrases(words, labels, matches, captions, overlaps):
+    """Recover repeated words only as exact continuations of a unique anchor.
+
+    Never cross a caption boundary, a disputed word or a disagreement between
+    the left and right anchors. An unmatched interruption stays anonymous.
+    """
+    proposed = [None] * len(words)
+    for step in (1, -1):
+        cursor = None
+        for index in (range(len(words)) if step == 1 else reversed(range(len(words)))):
+            if labels[index] is not None:
+                cursor = matches[index]
+                continue
+            if cursor is None:
+                continue
+            turn, pos = cursor
+            pos += step
+            cursor = None
+            if (matches[index] is not None or not 0 <= pos < len(captions[turn])
+                    or (turn, pos) in overlaps
+                    or _word_key(words[index].group()) != _word_key(captions[turn][pos].group())):
+                continue
+            cursor = (turn, pos)
+            proposed[index] = cursor if proposed[index] in (None, cursor) else False
+    for index, position in enumerate(proposed):
+        if position:
+            labels[index] = position[0]
+
+
+def _keep_words_whole(text, words, labels):
+    # Regex tokens may divide a single word, e.g. a URL or a hyphenated name.
+    # Do not split that word across speakers or label just one of its pieces.
+    first = 0
+    for end in range(1, len(words) + 1):
+        if end < len(words) and not re.search(r'\s', text[words[end-1].end():words[end].start()]):
+            continue
+        if end - first > 1 and len(set(labels[first:end])) > 1:
+            labels[first:end] = [None] * (end - first)
+        first = end
 
 
 def _split_segment(segment, words, labels, turns):
@@ -240,6 +326,9 @@ def _split_segment(segment, words, labels, turns):
         count = sum(1 for _ in group)
         next_word = last_word + count
         next_char = words[next_word].start() if next_word < len(words) else len(text)
+        if next_word < len(words):
+            while next_char and not text[next_char - 1].isspace():
+                next_char -= 1
         next_time = end if next_word == len(words) else start + (end - start) * next_word / len(words)
         part = {**segment, 'start': last_time, 'end': next_time, 'text': text[last_char:next_char]}
         if label is not None:
@@ -253,7 +342,6 @@ def _split_segment(segment, words, labels, turns):
 
 
 CAPTION_LED_MIN_WORDS = 40
-CAPTION_LED_RATIO = 0.8
 CAPTION_TURN_GAP = 20
 CAPTION_PART_CHARS = 4_000
 
@@ -299,7 +387,11 @@ def _without_repeats(turn, words, said):
         pieces.append(turn['text'][start_char:end_char].strip())
         index = end
     text = ' '.join(piece for piece in pieces if piece)
-    return {**turn, 'text': text}, [word for word, gone in zip(words, covered) if not gone]
+    trimmed = {**turn, 'text': text}
+    starts = trimmed.pop('word_starts', [])
+    if len(starts) == len(words) and all(len(WORD.findall(token)) == 1 for token in turn['text'].split()):
+        trimmed['word_starts'] = [stamp for stamp, gone in zip(starts, covered) if not gone]
+    return trimmed, [word for word, gone in zip(words, covered) if not gone]
 
 
 def _unique_caption_rows(turns):
@@ -313,15 +405,15 @@ def _unique_caption_rows(turns):
         # Compare with every row as originally shown, not as trimmed, so a later
         # copy of a row that was itself trimmed is still recognised.
         recent = [(start, raw) for start, speaker, raw in heard
-                  if speaker == turn['speaker_name'] and turn['start'] - start <= CAPTION_REPEAT_WINDOW]
-        heard.append((turn['start'], turn['speaker_name'], words))
+                  if speaker == _identity(turn) and turn['start'] - start <= CAPTION_REPEAT_WINDOW]
+        heard.append((turn['start'], _identity(turn), words))
         if any(_contains(raw, words) for _, raw in recent):
             continue
         duplicate = False
         for earlier in reversed(kept):
             if turn['start'] - earlier['row']['start'] > CAPTION_REPEAT_WINDOW:
                 break
-            if earlier['row']['speaker_name'] != turn['speaker_name']:
+            if _identity(earlier['row']) != _identity(turn):
                 continue
             if _contains(earlier['words'], words):
                 # Already said: a repeat or an earlier, shorter view of the same line.
@@ -331,8 +423,20 @@ def _unique_caption_rows(turns):
             if _contains(words, earlier['words']) or words[:CAPTION_OVERLAP_WORDS * 2] == earlier['words'][:CAPTION_OVERLAP_WORDS * 2]:
                 # The same line, grown longer: keep the fuller text where it first appeared.
                 grew_live = turn['start'] - earlier['row']['end'] <= CAPTION_TURN_GAP
-                earlier['row'] = {**earlier['row'], 'text': turn['text'],
-                                  'end': max(earlier['row']['end'], turn['end']) if grew_live else earlier['row']['end']}
+                prior = earlier['row']
+                earlier['row'] = {**prior, 'text': turn['text'],
+                                  'end': max(prior['end'], turn['end']) if grew_live else prior['end']}
+                earlier['row'].pop('word_starts', None)
+                if grew_live and turn.get('word_starts'):
+                    # Replayed prefixes carry the time they reappeared. Keep
+                    # their earlier observation when Meet appends a new tail.
+                    stamps = list(turn['word_starts'])
+                    for i, (old, new, stamp) in enumerate(zip(prior['text'].split(), turn['text'].split(),
+                                                              prior.get('word_starts', []))):
+                        if _words(old) != _words(new):
+                            break
+                        stamps[i] = min(stamp, stamps[i])
+                    earlier['row']['word_starts'] = stamps
                 earlier['words'] = words
                 duplicate = True
                 break
@@ -348,55 +452,76 @@ def _unique_caption_rows(turns):
     return [entry['row'] for entry in kept]
 
 
-def _caption_led_parts(turns):
+def _caption_led_parts(turns, *, deduplicated=False):
     """One part per run of caption rows from the same speaker, in spoken order.
 
     The platform shows a display name on every caption row, so each part carries
     the name the meeting itself showed for those words. Nothing is inferred.
     """
     parts = []
-    for turn in _unique_caption_rows(turns):
+    for turn in (turns if deduplicated else _unique_caption_rows(turns)):
         text = ' '.join(turn['text'].split())
         if not text:
             continue
+        starts = turn.get('word_starts', [])
+        if len(starts) != len(text.split()):
+            starts = []
         last = parts[-1] if parts else None
         if (last and last['speaker_name'] == turn['speaker_name'] and last.get('speaker_id') == turn.get('speaker_id')
                 and turn['start'] - last['end'] <= CAPTION_TURN_GAP
                 and len(last['text']) + len(text) < CAPTION_PART_CHARS):
+            if starts and last.get('word_starts'):
+                last['word_starts'].extend(max(t, last['end']) for t in starts)
+            else:
+                last.pop('word_starts', None)
             last['text'] += ' ' + text
             last['end'] = max(last['end'], turn['end'])
             continue
         # Caption rows keep being revised after the next speaker starts, so a
         # row's end can pass the next start. Parts must not overlap.
+        if last and turn['end'] <= last['end'] and last['start'] < turn['start']:
+            # A late revision to the previous speaker must not erase the entire
+            # next turn. Use the observed handoff and interpolate stale cues.
+            last['end'] = turn['start']
+            if last.get('word_starts') and last['word_starts'][-1] >= last['end']:
+                last.pop('word_starts')
         start = max(turn['start'], last['end']) if last else turn['start']
         part = {'start': start, 'end': max(start, turn['end']), 'text': text,
                 'speaker_name': turn['speaker_name'], 'speaker_source': turn['source'],
                 'speaker_match': 'caption_text_match'}
+        if starts:
+            part['word_starts'] = [max(t, start) for t in starts]
         if 'speaker_id' in turn:
             part['speaker_id'] = turn['speaker_id']
         parts.append(part)
     return parts
 
 
-def _caption_led(result, caption_artifact, asr_word_count):
-    """Use the platform's own captions as the transcript when they are the fuller record.
+def _caption_led(result, caption_artifact, turns):
+    """Keep native timing when captions agree, or recover a tiny ASR fragment.
 
-    Chunked ASR has no word timings, so names can only be attached where its
-    wording happens to match the captions exactly. When the captions hold at
-    least as much of the conversation, they are the transcript, each line
-    already attributed by the platform.
+    A word count cannot establish coverage. Even a longer caption feed can
+    omit a whole speaker or replace a negation with unrelated words.
     """
-    turns = caption_artifact['turns']
-    # Compare like with like: repeated caption rows would make the captions look fuller than they are.
-    caption_words = sum(len(WORD.findall(turn['text'])) for turn in _unique_caption_rows(turns))
-    # A caption row is a sentence or two. Anything far longer is not caption evidence.
-    if (caption_words < max(CAPTION_LED_MIN_WORDS, CAPTION_LED_RATIO * asr_word_count)
-            or any(len(turn['text']) > CAPTION_PART_CHARS for turn in turns)):
+    if any(len(turn['text']) > CAPTION_PART_CHARS for turn in caption_artifact['turns']):
         return None
-    parts = _caption_led_parts(turns)
+    parts = _caption_led_parts(turns, deduplicated=True)
     text = '\n'.join(part['text'] for part in parts)
     if not parts or len(parts) > MAX_SEGMENTS or len(text) > MAX_TRANSCRIPT_CHARS:
         return None
+    caption_words = _words(text)
+    if len(caption_words) < CAPTION_LED_MIN_WORDS:
+        return None
+    spoken = _words(result['text'])
+    # Recover a single short fragment only when the platform captured
+    # substantially more. Otherwise keep every ASR word in its original order.
+    fragment = (len(result['segments']) == 1 and len(spoken) < CAPTION_LED_MIN_WORDS
+                and len(caption_words) >= 4 * len(spoken))
+    if not fragment and spoken != caption_words:
+        return None
+    timing = [part.pop('word_starts', []) for part in parts]
+    if any(timing):
+        result = {**result, 'word_starts': timing}
     return {**result, 'segments': parts, 'text': text, 'speaker_coverage': 1.0,
             'speaker_attribution': 'platform_captions' if caption_artifact['status'] == 'captured' else 'partial'}
 
@@ -404,8 +529,8 @@ def _caption_led(result, caption_artifact, asr_word_count):
 def align_speakers(segments, caption_artifact):
     """Attribute the transcript from platform captions.
 
-    Captions that hold the fuller record become the transcript. Otherwise ASR
-    chunks are split at exact caption matches and the plain transcript is kept.
+    Keep complete ASR chunks when captions disagree, splitting only at
+    unambiguous caption matches.
     """
     result = {'schema_version': 2, 'model': 'OpenAI', 'speaker_attribution': 'unavailable',
               'speaker_timing': 'approximate', 'speaker_coverage': 0.0, 'segments': segments,
@@ -413,24 +538,27 @@ def align_speakers(segments, caption_artifact):
     if (not caption_artifact or caption_artifact['status'] == 'unavailable'
             or not caption_artifact['turns'] or len(result['text']) > MAX_TRANSCRIPT_CHARS):
         return result
-    led = _caption_led(result, caption_artifact, sum(len(WORD.findall(segment['text'])) for segment in segments))
+    turns = _unique_caption_rows(caption_artifact['turns'])
+    led = _caption_led(result, caption_artifact, turns)
     if led:
         return led
 
-    turns = caption_artifact['turns']
-    overlaps = _overlapping_turns(turns)
+    caption_words = [list(WORD.finditer(turn['text'])) for turn in turns]
+    overlaps = _overlapping_words(turns, caption_words)
     asr_words = [list(WORD.finditer(segment['text'])) for segment in segments]
     asr_anchors = _index_anchors(asr_words)
-    caption_anchors = _index_anchors(WORD.finditer(turn['text']) for turn in turns)
+    caption_anchors = _index_anchors(caption_words)
     matches = [[None] * len(words) for words in asr_words]
     conflict = (-1, -1)
     candidates = []
     for anchor, caption in caption_anchors.items():
         asr = asr_anchors.get(anchor)
-        if asr is None or caption is None or caption[0] in overlaps:
+        if asr is None or caption is None:
             continue
         group, start = asr
         turn_index, caption_start = caption
+        if any((turn_index, caption_start + offset) in overlaps for offset in range(ANCHOR_WORDS)):
+            continue
         segment, turn = segments[group], turns[turn_index]
         if (turn['end'] < segment['start'] - CAPTION_TOLERANCE
                 or turn['start'] > segment['end'] + CAPTION_TOLERANCE):
@@ -450,7 +578,9 @@ def align_speakers(segments, caption_artifact):
 
     parts = []
     named = 0
-    for segment, words, word_labels in zip(segments, asr_words, labels):
+    for segment, words, word_labels, positions in zip(segments, asr_words, labels, matches):
+        _extend_phrases(words, word_labels, positions, caption_words, overlaps)
+        _keep_words_whole(segment['text'], words, word_labels)
         attributed = sum(label is not None for label in word_labels)
         if attributed:
             parts.extend(_split_segment(segment, words, word_labels, turns))
@@ -492,6 +622,8 @@ def transcript_text(segments):
                     and segment.get('speaker_match') == 'caption_text_match'):
                 speaker = segment.get('speaker_roster_name') or speaker
             label = speaker if status != 'unavailable' and speaker else 'Speaker unknown'
+            if segment.get('speaker_source') == 'audio' and re.fullmatch(r'Speaker [1-9]\d?', speaker or ''):
+                label = speaker
             text = f'{label}: {text}'
         return f'{timestamp} {text}' if timestamp else text
 

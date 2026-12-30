@@ -342,3 +342,79 @@ def test_an_explicit_request_naming_an_invited_person_sets_the_owner():
     assert _grounded_owner('harper', 'Harper will not test the registration experience', text + ' Harper will not test the registration experience',
                            context, 'test the registration experience') == ''
 
+
+
+@pytest.mark.parametrize('replacement', ['', 'In the meantime we can keep talking about our new marketing plans for the next several months'])
+def test_caption_word_count_cannot_hide_a_missing_speaker_or_change_the_transcript(replacement):
+    # The sidecar exceeds the old 80% threshold even if it omits a complete turn.
+    absent = 'An uncaptioned guest explained the nightly approval workflow.'
+    text = ' '.join([LONG_AVA, absent, LONG_BEN])
+    result = align(text, caption(1, 15, LONG_AVA, 'Ava'),
+                   caption(30, 60, (replacement + ' ' + LONG_BEN).strip(), 'Ben'))
+    parts = result['segments']
+    assert result['text'] == text == ''.join(part['text'] for part in parts)
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in parts] == [
+        ('Ava', LONG_AVA), (None, absent), ('Ben', LONG_BEN)]
+    assert result['speaker_attribution'] == 'partial' and result['speaker_coverage'] < 1
+
+
+def test_similar_length_captions_cannot_reverse_the_meaning_of_a_commitment():
+    speech = f'{LONG_AVA}. I will not purchase the plan. {LONG_BEN}'
+    result = align(speech, caption(2, 55, speech.replace('will not', 'will now'), 'Ava'))
+    assert result['text'] == speech == ''.join(p['text'] for p in result['segments'])
+    assert any('not' in p['text'].split() and 'speaker_name' not in p for p in result['segments'])
+
+
+def test_partial_alignment_excludes_overlapping_words_and_stale_snapshot_repeats():
+    text = 'The report is final. Wait now a minute. We can publish tomorrow.'
+    result = align(text,
+                   caption(1, 6, 'The report is final. Wait now', 'Ava', word_starts=[1, 2, 3, 4, 5, 6]),
+                   caption(5, 12, 'a minute. We can publish tomorrow.', 'Ben', word_starts=[5, 5.5, 6.1, 7, 8, 9]),
+                   caption(60, 60, 'The report is final. Wait now', 'Ava'),
+                   caption(60, 60, 'a minute. We can publish tomorrow.', 'Ben'))
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in result['segments']] == [
+        ('Ava', 'The report is final.'), (None, 'Wait now a minute.'), ('Ben', 'We can publish tomorrow.')]
+
+
+def test_ambiguous_caption_speaker_ids_cannot_be_deduplicated_into_one_label():
+    result = align('Please check these numbers.',
+                   caption(1, 4, 'Please check these numbers.', 'Ava', speaker_id='person-1'),
+                   caption(5, 8, 'Please check these numbers.', 'Ava', speaker_id='person-2'))
+    assert result['speaker_attribution'] == 'unavailable'
+
+
+def test_exact_anchor_can_recover_adjacent_repeated_words_but_not_cross_a_missing_phrase():
+    text = 'Every week we review the dashboard. Missing detail. Every week we review the charts.'
+    result = align(text, caption(1, 4, 'Every week we review the dashboard.', 'Ava'),
+                   caption(8, 10, 'Every week we review the charts.', 'Ben'))
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in result['segments']] == [
+        ('Ava', 'Every week we review the dashboard.'), (None, 'Missing detail.'),
+        ('Ben', 'Every week we review the charts.')]
+
+
+def test_hyphenated_terms_and_quotes_stay_intact_at_a_speaker_boundary():
+    text = 'Please send the follow-up. “Great draft today!”'
+    result = align(text, caption(1, 4, 'Please send the follow', 'Ava'),
+                   caption(5, 9, 'Great draft today!', 'Ben'))
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in result['segments']] == [
+        ('Ava', 'Please send the'), (None, 'follow-up.'), ('Ben', '“Great draft today!”')]
+    assert text.split() == [word for p in result['segments'] for word in p['text'].split()]
+
+
+def test_single_stale_caption_does_not_hide_an_entire_ordered_passage():
+    asr = f'Brief delayed note. {LONG_AVA}. {LONG_BEN}'
+    result = align(asr, caption(2, 30, LONG_AVA, 'Ava'), caption(31, 60, LONG_BEN, 'Ben'),
+                   caption(61, 62, 'Brief delayed note.', 'Cleo'))
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in result['segments']] == [
+        (None, 'Brief delayed note.'), ('Ava', LONG_AVA + '.'), ('Ben', LONG_BEN)]
+
+
+def test_revised_caption_keeps_observed_prefix_and_a_late_end_does_not_block_the_next_speaker():
+    asr = 'I will send the update. One added detail. Please share the draft.'
+    result = align(asr,
+                   caption(1, 6, 'I will send the update.', 'Ava', word_starts=[1, 2, 3, 4, 5]),
+                   caption(6, 25, 'I will send the update. One added detail.', 'Ava',
+                           word_starts=[6, 6, 6, 6, 6, 7, 8, 9]),
+                   caption(11, 15, 'Please share the draft.', 'Ben', word_starts=[11, 12, 13, 14]))
+    assert [p['speaker_name'] for p in result['segments']] == ['Ava', 'Ben']
+    assert result['speaker_coverage'] == 1

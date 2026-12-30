@@ -6,11 +6,17 @@ When signed in to Reel in the browser, Notetaker and the manual meeting recorder
 
 ## Install from a Reel deployment
 
-The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.7.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
+The extension download is built for each configured deployment. Render the organization configuration, then deploy the generated web tree with the Firebase Hosting target mapped to the site's public domain. The renderer writes `web/downloads/reel-meeting-prompt-0.2.8.zip`, linked from both `/record` and `/notetaker`. The ZIP contains the configured extension manifest, including that deployment's `webBase`, and should be distributed only with its matching deployment.
 
 To install, download and unzip the archive, open `chrome://extensions` or `edge://extensions`, enable Developer mode, choose **Load unpacked**, and select the extracted folder. To update an existing install, replace the extension folder with the new archive and use **Reload** on the browser's extensions page.
 
-The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.7.zip`.
+The public source checkout does not contain a preconfigured ZIP: each organization generates its own package locally. The renderer's versioned archive is part of `web/`, so the standard Firebase Hosting deploy publishes the public/team deployment download at `/downloads/reel-meeting-prompt-0.2.8.zip`.
+
+## Include Google Meet captions in a browser meeting recording
+
+After getting participant permission, join the call and turn on live captions in Meet. In the configured web recorder, opt in for this recording and enter the Meet link or room code. Keep exactly one tab open for that room until you stop recording. The extension reads only new named lines from the English **Captions** region. It does not enable captions, read chat or participant lists, or infer names from attendees. Missing, ambiguous or changed controls can leave some or all speakers unidentified.
+
+The extension buffers up to 1,000 turns and 150,000 characters in memory. Pausing suspends observation. Stopping returns the bounded observations to the requesting recorder for transcript processing. Cancelling or losing the connection drops the buffer. The extension does not write captions to browser storage or send them over the network.
 
 ## Record from the toolbar
 

@@ -1,10 +1,13 @@
 """One private payload, one guest attempt, one owner-scoped artifact set."""
 import array
 import asyncio
+import base64
+import hashlib
 import json
 from http.client import HTTPSConnection
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -84,6 +87,56 @@ def stop_process(process, *, timeout=20):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
+
+
+def video_spool():
+    # The Chrome profile lives on the persistent disk. Keep recordings outside
+    # the profile and the versioned application directory across upgrades.
+    return Path(os.environ['BOT_GOOGLE_CHROME_PROFILE_DIR']).parent / '.reel-pending-video'
+
+
+def check_video_spool(directory):
+    if directory.is_symlink() or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+        raise PermissionError('unsafe_video_spool')
+
+
+def stage_video(payload, video):
+    directory = video_spool()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    check_video_spool(directory)
+    owner = hashlib.sha256(payload['owner_id'].encode()).hexdigest()
+    pending = directory / f"{owner}-{payload['execution_id']}.mp4"
+    # A same-disk hard link avoids doubling the peak space needed for a long meeting.
+    if video.stat().st_dev == directory.stat().st_dev:
+        with video.open('rb') as source:
+            os.fchmod(source.fileno(), 0o600)
+            os.fsync(source.fileno())
+        os.link(video, pending)
+    else:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.partial-', delete=False) as temp:
+            try:
+                with video.open('rb') as source:
+                    shutil.copyfileobj(source, temp)
+                temp.flush()
+                os.fsync(temp.fileno())
+                os.link(temp.name, pending)
+            finally:
+                os.unlink(temp.name)
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return pending
+
+
+def read_payload(bucket, name):
+    blob = bucket.blob(name)
+    blob.reload(timeout=30)
+    if not blob.size or blob.size > 65536:
+        raise ValueError('invalid_payload_size')
+    return validate_payload(json.loads(blob.download_as_bytes(timeout=30, if_generation_match=blob.generation)),
+                            os.environ['BOT_CALLBACK_ORIGIN'])
 
 
 class Run:
@@ -224,7 +277,54 @@ class Run:
                 except Exception:
                     pass
 
+    def upload_video(self, video):
+        blob = self.bucket.blob(self.p['output_prefix'] + 'recording.mp4')
+        blob.upload_from_filename(str(video), content_type='video/mp4', if_generation_match=0,
+                                  timeout=60, retry=None)
+        self.artifacts['recording.mp4'] = {
+            'gcs_uri': 'gs://' + self.p['output_bucket'] + '/' + blob.name,
+            'size_bytes': video.stat().st_size, 'content_type': 'video/mp4',
+        }
+
+    def recover_video(self, pending):
+        from google.api_core.exceptions import PreconditionFailed
+        video_url = self.p['callback_url'].removesuffix('/status') + '/video'
+        headers = {'Authorization': 'Bearer ' + self.p['callback_token'], 'Content-Type': 'application/json'}
+        identity = {'execution_id': self.p['execution_id'], 'owner_id': self.p['owner_id']}
+        # The original payload can outlive a revoked or deleted execution.
+        authorize = Request(video_url + '/authorize', data=json.dumps(identity).encode(), headers=headers)
+        with urlopen(authorize, timeout=15) as response:
+            if response.status != 204:
+                raise RuntimeError('video_recovery_denied')
+        try:
+            self.upload_video(pending)
+        except PreconditionFailed:
+            # A lost response can leave a complete, immutable object. The VM
+            # cannot read it. Require a checksum match from the meeting service.
+            pass
+        digest = hashlib.md5()
+        with pending.open('rb') as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(chunk)
+        checksum = base64.b64encode(digest.digest()).decode('ascii')
+        body = json.dumps({**identity, 'size_bytes': pending.stat().st_size, 'md5': checksum}).encode()
+        request = Request(video_url, data=body, headers=headers)
+        with urlopen(request, timeout=15) as response:
+            if response.status != 204:
+                raise RuntimeError('video_recovery_unconfirmed')
+        pending.unlink()
+
     def upload(self, root):
+        video = root / 'recording.mp4'
+        pending = None
+        capture_video = self.p.get('capture_video') is True and self.p.get('provider') == 'meet'
+        if capture_video and self.p.get('gce_pilot') is True:
+            try:
+                if video.is_file() and video.stat().st_size:
+                    pending = stage_video(self.p, video)
+            except Exception:
+                print(json.dumps({'execution_id': self.p['execution_id'],
+                                  'status': 'video_staging_failed'}), flush=True)
         types = {'system-audio.wav': 'audio/wav',
                  'transcript.json': 'application/json', 'transcript.txt': 'text/plain',
                  'summary.json': 'application/json'}
@@ -250,13 +350,12 @@ class Run:
             except Exception:
                 pass
         # A video failure must never invalidate a healthy audio recording or notes.
-        video = root / 'recording.mp4'
-        if self.p.get('capture_video') is True and video.is_file() and video.stat().st_size:
+        if capture_video:
             try:
-                blob = self.bucket.blob(self.p['output_prefix'] + video.name)
-                blob.upload_from_filename(str(video), content_type='video/mp4', if_generation_match=0, timeout=300)
-                self.artifacts[video.name] = {'gcs_uri': 'gs://' + self.p['output_bucket'] + '/' + blob.name,
-                                            'size_bytes': video.stat().st_size, 'content_type': 'video/mp4'}
+                if video.is_file() and video.stat().st_size:
+                    self.upload_video(pending or video)
+                    if pending:
+                        pending.unlink()
             except Exception:
                 print(json.dumps({'execution_id': self.p['execution_id'], 'status': 'video_upload_failed'}), flush=True)
         return self.artifacts
@@ -484,7 +583,7 @@ async def execute(run, root):
 
         if video_capture:
             video, video_capture = video_capture, None
-            if not await video.finish():
+            if not await video.finish(trim_idle=reason in {'meeting_silent', 'room_empty'}):
                 print(json.dumps({'execution_id': run.p['execution_id'], 'status': 'video_unavailable'}), flush=True)
 
     try:
@@ -699,12 +798,7 @@ def main():
         if uri.scheme != 'gs' or not uri.netloc or not uri.path.strip('/') or uri.query or uri.fragment:
             raise ValueError('invalid_payload_uri')
         client = storage.Client()
-        blob = client.bucket(uri.netloc).blob(uri.path.lstrip('/'))
-        blob.reload(timeout=30)
-        if not blob.size or blob.size > 65536:
-            raise ValueError('invalid_payload_size')
-        p = validate_payload(json.loads(blob.download_as_bytes(timeout=30, if_generation_match=blob.generation)),
-                             os.environ['BOT_CALLBACK_ORIGIN'])
+        p = read_payload(client.bucket(uri.netloc), uri.path.lstrip('/'))
         gce_worker = os.environ.get('BOT_GCE_PILOT_WORKER') == '1'
         if gce_worker and (
                 p.get('gce_pilot') is not True or uri.netloc != os.environ['BOT_BUCKET']

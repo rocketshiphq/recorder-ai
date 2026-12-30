@@ -608,6 +608,8 @@ class CalendarMeetings:
                 changed = not old or old.get("calendar_excluded") or any(old.get(key) != new.get(key) for key in
                     ("start", "end", "join_url", "attendees", "ical_uid", "organizer_email", "participant_roster"))
                 if changed:
+                    if old and old.get("video_disabled"):
+                        new["video_disabled"] = True
                     if old and old.get("manual_desktop"):
                         new.update(status="awaiting_consent", manual_desktop=True)
                     else:

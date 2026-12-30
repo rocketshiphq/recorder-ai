@@ -342,10 +342,11 @@ export function uploadStateLabel(u) {
 export function mayHaveRemote(u) { return u === "uploaded" || u === "uploading" || (typeof u === "object" && u && u.failed != null); }
 
 export function canViewLocalRecording(recording, uid, restrictAccount) {
-  if (recording?.localImport) return Boolean(uid && recording.recordingOwnerUID === uid);
-  if (recording?.tabCapture && recording.recordingOwnerUID) return recording.recordingOwnerUID === uid;
-  return !restrictAccount || Boolean(recording && [recording.recordingOwnerUID, recording.meeting?.ownerUID]
-    .every(owner => !owner || owner === uid));
+  if (!recording) return false;
+  if (recording.localImport && !recording.recordingOwnerUID) return false;
+  if (!restrictAccount && !isMeeting(recording) && !recording.localImport && !recording.tabCapture) return true;
+  // Private meetings stay bound to the same account on team deployments too.
+  return [recording.recordingOwnerUID, recording.meeting?.ownerUID].every(owner => !owner || owner === uid);
 }
 
 /** Carry persisted publisher and private meeting ownership across a stale local update. */
@@ -882,7 +883,25 @@ export function transcriptTimestamp(seconds) {
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/** Locate an exact, unique action quote. Avoid guessing between repeated utterances. */
+export function actionTurnIndex(segments, evidence) {
+  const normalize = s => s.trim().replace(/\s+/g, " ");
+  if (typeof evidence !== "string" || !evidence.trim()) return -1;
+  const quote = normalize(evidence), lines = segments.map(s => normalize(s.text));
+  const transcript = lines.join(" "), offset = transcript.indexOf(quote);
+  if (offset < 0 || offset !== transcript.lastIndexOf(quote)) return -1;
+  let end = 0;
+  return lines.findIndex(line => (end += line.length + 1) > offset);
+}
+
+export function transcriptSpeaker(turn) {
+  if (!turn.speaker_label) return "";
+  const source = { browser_caption: "Meet caption, unverified", audio: "audio estimate", edited: "edited" }[turn.label_source];
+  return turn.speaker_label + (source ? " (" + source + ")" : "");
+}
+
 export function transcriptText(t) {
-  const timingNotice = t.timingGranularity === "chunk" ? "Times are approximate audio-chunk boundaries, not word timestamps.\n\n" : "";
-  return t.title + "\n\n" + timingNotice + t.segments.map((s) => `[${transcriptTimestamp(s.start)}] ${s.text}`).join("\n") + "\n";
+  const timingNotice = t.timingGranularity === "chunk" ? "Times are approximate audio-chunk boundaries, not word timestamps.\n\n"
+    : t.timingGranularity === "turn" ? "Speaker turns and timestamps are estimates.\n\n" : "";
+  return t.title + "\n\n" + timingNotice + t.segments.map((s) => `[${transcriptTimestamp(s.start)}] ${s.speaker_label ? transcriptSpeaker(s) + ": " : ""}${s.text}`).join("\n") + "\n";
 }

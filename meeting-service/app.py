@@ -844,17 +844,19 @@ def create_app(auth_verifier=None, store=None, sink_factory=None, speech_transpo
     def add_cors(response):
         origin = request.headers.get("Origin", "")
         protected_route = request.path.startswith("/protected-share/")
-        if protected_route or request.endpoint == "private_meeting":
+        if protected_route or request.path.startswith("/clips/") or request.endpoint == "private_meeting":
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
         if cors():
+            if request.path.startswith("/clips/"):
+                response.headers["Access-Control-Expose-Headers"] = "Accept-Ranges, Content-Range, ETag"
             if protected_route:
                 response.headers["Access-Control-Allow-Credentials"] = "true"
                 response.headers["Access-Control-Expose-Headers"] = "Accept-Ranges, Content-Range, ETag"
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Vary"] = "Origin"
             response.headers["Access-Control-Allow-Headers"] = (
-                "Authorization, Content-Type, Range, If-Range" if protected_route else "Authorization, Content-Type"
+                "Authorization, Content-Type, Range, If-Range" if protected_route or request.path.startswith("/clips/") else "Authorization, Content-Type"
             )
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
         return response

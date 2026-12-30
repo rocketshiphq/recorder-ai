@@ -38,6 +38,7 @@ class CaptionBufferTests(unittest.TestCase):
         self.assertEqual([turn['speaker_name'] for turn in turns],
                          ['Jordan Green', "Jordan's Presentation", 'Jordan Green'])
         self.assertEqual([(turn['start'], turn['end']) for turn in turns], [(1, 2.2), (1.8, 2), (2.3, 3)])
+        self.assertEqual(turns[0]['word_starts'], [1, 1.5, 2, 2.1])
         self.assertEqual(turns[0]['source'], 'google_meet_caption')
         self.assertNotIn('speaker_id', turns[0])
 

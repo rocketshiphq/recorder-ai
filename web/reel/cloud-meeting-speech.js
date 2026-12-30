@@ -77,10 +77,49 @@ async function requestJSON(fetchImpl, url, body, authorize) {
   return response.json();
 }
 
-export async function transcribeCloudMeeting(blob, { serviceURL, authorize, fetchImpl = fetch, title = "", keywords = [], previousText = "", onProgress = () => {} }) {
+// Caption names are display hints. Only the transcript spoken in the recording
+// goes to the summarizer. Never pass a room URL, relay ID or extension metadata.
+function captionsForChunk(captions, chunk) {
+  const turns = [];
+  for (const turn of captions) {
+    if (!Number.isFinite(turn?.start) || !Number.isFinite(turn.end) || turn.end <= turn.start ||
+        turn.start >= chunk.end || turn.end <= chunk.start || typeof turn.text !== "string" ||
+        typeof turn.speaker_name !== "string" || !turn.text.trim() || !turn.speaker_name.trim()) continue;
+    turns.push({ start: Math.max(0, turn.start - chunk.start), end: Math.min(chunk.end, turn.end) - chunk.start,
+      text: turn.text, speaker_name: turn.speaker_name });
+  }
+  if (!turns.length || turns.length > 1000) return null;
+  const json = JSON.stringify(turns);
+  return new Blob([json]).size <= 350_000 ? json : null;
+}
+
+function timedTurns(result, chunk) {
+  if (!Array.isArray(result.segments) || !result.segments.length) return null;
+  const turns = [];
+  for (const item of result.segments) {
+    if (!Number.isFinite(item?.start) || !Number.isFinite(item.end) || item.start < 0 ||
+        item.end <= item.start || item.end > chunk.end - chunk.start + 0.01 ||
+        typeof item.text !== "string" || !item.text.trim() || item.start + chunk.start < (turns.at(-1)?.start ?? 0)) return null;
+    const turn = { start: chunk.start + item.start, end: Math.min(chunk.end, chunk.start + item.end), text: item.text.trim() };
+    if (typeof item.speaker_label === "string" && item.speaker_label.trim() && !/[<>\x00-\x1f\x7f]/.test(item.speaker_label) &&
+        (item.label_source === "browser_caption" || (item.label_source === "audio" && /^Speaker [1-9]\d*$/.test(item.speaker_label)))) {
+      turn.speaker_label = item.speaker_label.trim();
+      turn.label_source = item.label_source;
+    }
+    if (typeof item.caption_alternative === "string" && item.caption_alternative.trim()) turn.caption_alternative = item.caption_alternative;
+    turns.push(turn);
+  }
+  // A partial timing response must never discard words in the transcript.
+  const compact = text => text.replace(/\s+/g, "");
+  return compact(turns.map(turn => turn.text).join("")) === compact(result.text) ? turns : null;
+}
+
+export async function transcribeCloudMeeting(blob, { serviceURL, authorize, fetchImpl = fetch, title = "", keywords = [], captions = [], previousText = "", onProgress = () => {} }) {
   if (typeof authorize !== "function") throw new Error("Meeting owner authorization is required.");
   const pcm = await decodePCM(blob), chunks = chunkPCM(pcm);
   const fullText = [], segments = [], languages = [];
+  const turnSession = crypto.randomUUID();
+  let speakerState, timingGranularity = "turn";
   let previous = String(previousText).slice(0, 1000);
   for (let index = 0; index < chunks.length; index++) {
     const chunk = chunks[index];
@@ -90,24 +129,41 @@ export async function transcribeCloudMeeting(blob, { serviceURL, authorize, fetc
     if (wav.size > CLOUD_MAX_BYTES) throw new Error("A meeting audio chunk exceeds the 20 MB upload limit.");
     form.set("audio", wav, "meeting.wav");
     form.set("language", "en"); form.set("title", String(title).slice(0, 200));
+    form.set("timed", "true");
+    form.set("turn_session", turnSession);
+    if (index + 1 < chunks.length) form.set("more_chunks", "true");
+    if (speakerState) form.set("speaker_state", speakerState);
+    const evidence = captionsForChunk(captions, chunk);
+    if (evidence) form.set("captions", evidence);
     if (Array.isArray(keywords) && keywords.length) form.set("keywords", JSON.stringify(keywords.slice(0, 50).map((x) => String(x).slice(0, 80))));
     if (previous) form.set("previous_text", previous.slice(0, 1000));
     const result = await requestJSON(fetchImpl, serviceURL.replace(/\/$/, "") + "/transcription", { headers: {}, body: form }, authorize);
     if (typeof result.text !== "string" || result.engine !== "OpenAI gpt-transcribe") throw new Error("Meeting transcription returned an invalid response.");
     const text = result.text.trim();
-    if (text) { fullText.push(text); segments.push({ start: chunk.start, end: chunk.end, text }); previous = text.slice(-1000); }
+    speakerState = typeof result.speaker_state === "string" ? result.speaker_state : undefined;
+    if (text) {
+      fullText.push(text);
+      const turns = timedTurns(result, chunk);
+      if (turns) segments.push(...turns);
+      else {
+        segments.push({ start: chunk.start, end: chunk.end, text });
+        timingGranularity = "chunk";
+      }
+      previous = text.slice(-1000);
+    }
     if (Array.isArray(result.languages)) languages.push(...result.languages);
   }
   return { text: fullText.join(" "), segments, language: languages[0]?.code || "en", engine: "OpenAI gpt-transcribe",
-    durationSeconds: pcm.length / CLOUD_SAMPLE_RATE, timingGranularity: "chunk" };
+    durationSeconds: pcm.length / CLOUD_SAMPLE_RATE, timingGranularity };
 }
 
-export async function summarizeCloudMeeting({ serviceURL, authorize, fetchImpl = fetch, text, title = "", attendees = [] }) {
+export async function summarizeCloudMeeting({ serviceURL, authorize, fetchImpl = fetch, text, title = "", attendees = [], includeEvidence = false }) {
   if (typeof authorize !== "function") throw new Error("Meeting owner authorization is required.");
   if (typeof text !== "string" || text.length > 200_000) throw new Error("The full transcript exceeds the supported summary size; no partial summary was sent.");
   const response = await requestJSON(fetchImpl, serviceURL.replace(/\/$/, "") + "/summary", {
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, title: String(title).slice(0, 200), attendees: attendees.filter((x) => typeof x === "string") }),
+    body: JSON.stringify({ text, title: String(title).slice(0, 200), attendees: attendees.filter((x) => typeof x === "string"),
+      ...(includeEvidence ? { include_evidence: true } : {}) }),
   }, authorize);
   if (typeof response.summary !== "string" || !response.summary.trim() || response.engine !== "OpenAI gpt-6.1-sol") throw new Error("Meeting summary returned an invalid response.");
   return { ...response, summaryEngine: response.engine };

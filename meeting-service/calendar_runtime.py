@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from flask import jsonify, redirect, request
-from google.api_core.exceptions import PreconditionFailed, ServerError, TooManyRequests
+from google.api_core.exceptions import NotFound, PreconditionFailed, ServerError, TooManyRequests
 from google.auth.exceptions import TransportError
 from requests.exceptions import ConnectionError, Timeout
 
@@ -193,7 +193,7 @@ def video_approval_key(owner, config):
 
 
 def video_approved(owner, config, event):
-    if (not gce_team_enabled() or not is_internal_email(owner) or not config.get("enabled")
+    if (event.get("video_disabled") or not gce_team_enabled() or not is_internal_email(owner) or not config.get("enabled")
             or config.get("consent_mode") != "approved" or event.get("calendar_id") in (None, "browser")
             or event.get("calendar_id") not in config.get("calendar_ids", ())
             or not cloud_entry_allowed(event, owner, config)
@@ -204,23 +204,29 @@ def video_approved(owner, config, event):
 
 def capture_meet_video(store, owner, config, event, **load_options):
     """A shared Meet has one recorder. Honor the organizer's exact approved occurrence too."""
-    if video_approved(owner, config, event):
-        return True
-    organizer = event.get("organizer_email")
-    if (not os.getenv("MEET_VIDEO_SCOPES") or not organizer or organizer == owner
-            or not is_internal_email(organizer) or not shared_cloud_capture_key(event)):
+    if event.get("video_disabled"):
         return False
+    leader_approved = video_approved(owner, config, event)
+    organizer = event.get("organizer_email")
+    shared = shared_cloud_capture_key(event)
+    if (not os.getenv("MEET_VIDEO_SCOPES") or not organizer or organizer == owner
+            or not is_internal_email(organizer) or not shared):
+        return leader_approved
     try:
         state, _ = getattr(store, "load_fresh", store.load)("calendar/" + digest(organizer), **load_options)
         other = (state or {}).get("config") or {}
+        occurrences = [e for e in (state or {}).get("events", {}).values() if shared_cloud_capture_key(e) == shared]
+        if any(e.get("video_disabled") for e in occurrences):
+            return False
+        if leader_approved:
+            return True
         if video_approval_key(organizer, other) not in os.environ["MEET_VIDEO_SCOPES"].split(","):
             return False
         return any(e.get("status") in {"scheduled", "dispatching", "requesting_entry", "awaiting_admission",
                                        "joined", "recording"}
                    and not e.get("calendar_excluded") and not e.get("manual_desktop")
                    and video_approved(organizer, other, e)
-                   and shared_cloud_capture_key(e) == shared_cloud_capture_key(event)
-                   for e in state.get("events", {}).values())
+                   for e in occurrences)
     except Exception:
         # A secondary calendar lookup must never break an authorized audio capture.
         return False
@@ -708,10 +714,41 @@ def processing_allowed(record):
                            or (record.get("status") == "failed" and record.get("recover_partial") is True)))
 
 
+def approved_video(record, execution):
+    return (record.get("capture_video") is True and record.get("provider") == "meet"
+            and record.get("gce_team") is True and record.get("gce_pilot") is True
+            and record.get("execution_id") == execution and record.get("output_bucket") == os.getenv("BOT_BUCKET")
+            and record.get("output_prefix") == "reel-meetings/bot/" + digest(record["owner_id"]) + "/" + execution + "/")
+
+
+def bind_video_generation(record, *, timeout=10, receipt=None):
+    from google.cloud import storage
+    video = storage.Client().bucket(record["output_bucket"]).blob(record["output_prefix"] + "recording.mp4")
+    video.reload(timeout=timeout, retry=None)
+    if not video.generation or not video.size or video.content_type != "video/mp4":
+        raise ValueError("Video unavailable")
+    if receipt and (receipt["size_bytes"] != video.size or receipt["md5"] != video.md5_hash):
+        raise ValueError("Video receipt mismatch")
+    generation = int(video.generation)
+    if record.get("video_generation") and record["video_generation"] != generation:
+        raise ValueError("Video generation changed")
+    record["video_generation"] = generation
+    record.setdefault("artifacts", {})["recording.mp4"] = True
+    record.pop("video_lookup_pending", None)
+
+
 def enqueue_processing(store, execution, scheduler, *, bounded=False, now=None):
     key = "executions/" + execution
     options = {"timeout": 1} if bounded else {}
     record, generation = store.load(key, **options)
+    if (bounded and record and record.get("video_lookup_pending") is True
+            and approved_video(record, execution) and processing_allowed(record)):
+        try:
+            bind_video_generation(record, timeout=1)
+            store.cas(key, record, generation, **options)
+        except Exception:
+            # A video lookup or CAS race must never delay the audio outbox.
+            pass
     slack_retry = bool(record and record.get("processing_status") == "delivered" and record.get("slack_retry_pending"))
     copy_retry = bool(record and record.get("attendee_copy_pending"))
     if (not processing_allowed(record) or not record.get("processing_enqueue_needed")
@@ -1083,6 +1120,33 @@ def org_auto_enroll_domain():
     return domain if domain and wanted == domain and not public_account_access() else ""
 
 
+def _workspace_attendee_names(missing, known):
+    """Read opted-in workspace spelling hints. Never open a conversation."""
+    if (os.getenv("MEETING_SLACK_ROSTER_FALLBACK", "").lower() != "true"
+            or not missing or len(missing) > 25):
+        return {}
+    from collections import Counter
+    from speaker_alignment import _valid_display_field, roster_name_key
+    try:
+        from canonical_delivery.app import configured_slack_recaps
+        slack = configured_slack_recaps()
+        if not slack:
+            return {}
+        deadline = time.monotonic() + 15
+        profiles = {}
+        for email in missing:
+            if time.monotonic() >= deadline:
+                return {}  # An incomplete pass may miss a duplicate name.
+            name = slack.workspace_name(email)
+            if _valid_display_field(name, 80) and roster_name_key(name):
+                profiles[email] = name
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Workspace name lookup unavailable (%s, HTTP %s)", *cloud_error_status(exc))
+        return {}
+    counts = Counter(roster_name_key(name) for name in [*known, *profiles.values()])
+    return {email: name for email, name in profiles.items() if counts[roster_name_key(name)] == 1}
+
+
 def directory_attendee_names(record, event, attendee_names):
     """Best-effort display names for missing, internal, calendar-backed invitees."""
     admin = os.getenv("MEETING_DIRECTORY_ADMIN", "").strip().lower()
@@ -1102,7 +1166,7 @@ def directory_attendee_names(record, event, attendee_names):
     if not missing or len(missing) > 100:
         return None
 
-    matches = {}
+    matches, excluded = {}, set()
     try:
         import httplib2
         from google_auth_httplib2 import AuthorizedHttp, Request
@@ -1118,7 +1182,11 @@ def directory_attendee_names(record, event, attendee_names):
         directory = build("admin", "directory_v1", http=with_auth, static_discovery=True, cache_discovery=False)
 
         def collect(email, user, error):
-            if error or not isinstance(user, dict) or user.get("suspended") or user.get("archived"):
+            if error:
+                return
+            # Never override an explicit suspension or conflicting directory identity.
+            excluded.add(email)
+            if not isinstance(user, dict) or user.get("suspended") or user.get("archived"):
                 return
             primary = user.get("primaryEmail")
             aliases = user.get("aliases", [])
@@ -1127,6 +1195,7 @@ def directory_attendee_names(record, event, attendee_names):
                 return
             if email not in {address.lower() for address in [primary, *aliases, *extra_aliases] if is_internal_email(address)}:
                 return
+            excluded.discard(email)
             name_fields = user.get("name")
             if not isinstance(name_fields, dict):
                 return
@@ -1142,6 +1211,8 @@ def directory_attendee_names(record, event, attendee_names):
         batch.execute()
     except Exception as exc:
         logging.getLogger(__name__).warning("Directory name lookup unavailable (%s, HTTP %s)", *cloud_error_status(exc))
+    unmatched = [email for email in missing if email not in matches and email not in excluded]
+    matches.update(_workspace_attendee_names(unmatched, [*(attendee_names or {}).values(), *matches.values()]))
     return matches
 
 
@@ -1415,8 +1486,9 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                         "delivered": f"Meeting notes for this invitation are available in {notes_location()}.",
                     }.get((record or {}).get("processing_status"),
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
-            if public.get("status") == "scheduled" and video_approved(claims["email"], config, event):
-                public["capture_video"] = True
+            if public.get("status") == "scheduled" and video_approved(claims["email"], config, {**event, "video_disabled": False}):
+                public["can_choose_video"] = True
+                public["capture_video"] = not event.get("video_disabled")
             if record and record.get("capture_video"):
                 public["capture_video"] = True
             capture_health(public, record, datetime.now(UTC))
@@ -1445,6 +1517,10 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                     or record.get("output_prefix") != expected_prefix):
                 raise CalendarMeetingError("Meeting capture is unavailable")
         return record
+
+    from meeting_playback import install_playback_routes
+    install_playback_routes(app, calendar_claims, store_for_request, owner_state, event_execution,
+                            delivery_note_id, video_approved, lambda: request.headers.get("Origin", "") in trusted_origins())
 
     def payload():
         value = request.get_json(silent=True)
@@ -2367,6 +2443,39 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             app.logger.warning("Meet overflow occupancy could not be recorded")
         return "", 204
 
+    @app.post("/internal/bot/video/authorize")
+    @app.post("/internal/bot/video")
+    def recovered_video():
+        data = payload()
+        execution = data.get("execution_id")
+        try:
+            if str(uuid.UUID(execution)) != execution:
+                raise ValueError
+        except (ValueError, AttributeError, TypeError):
+            return "", 403
+        store = store_for_request()
+        key = "executions/" + execution
+        record, generation = store.load(key)
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (not record or not token or not hmac.compare_digest(digest(token), record.get("callback_hash", ""))
+                or data.get("owner_id") != record.get("owner_id") or not approved_video(record, execution)
+                or not processing_allowed(record)
+                or datetime.now(UTC) - datetime.fromisoformat(record["created_at"]) > timedelta(hours=28)):
+            return "", 403
+        if request.path == "/internal/bot/video/authorize":
+            return "", 204
+        if (type(data.get("size_bytes")) is not int or data["size_bytes"] <= 0
+                or not isinstance(data.get("md5"), str) or not re.fullmatch(r"[A-Za-z0-9+/]{22}==", data["md5"])):
+            return "", 400
+        already_bound = bool(record.get("video_generation") and record.get("artifacts", {}).get("recording.mp4"))
+        try:
+            bind_video_generation(record, receipt=data)
+        except (NotFound, ValueError):
+            return "", 409
+        if not already_bound:
+            store.cas(key, record, generation)
+        return "", 204
+
     @app.post("/internal/bot/status")
     def bot_status():
         data = payload()
@@ -2434,16 +2543,15 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
             expected = "gs://" + record.get("output_bucket", "") + "/" + record.get("output_prefix", "")
             reported = {name: True for name, item in data["artifacts"].items()
                         if name in RECOVERY_ASSETS and isinstance(item, dict) and item.get("gcs_uri") == expected + name}
-            if record.get("capture_video") and reported.get("recording.mp4") and not record.get("video_generation"):
-                try:
-                    from google.cloud import storage
-                    video = storage.Client().bucket(record["output_bucket"]).blob(record["output_prefix"] + "recording.mp4")
-                    video.reload(timeout=10)
-                    if not video.generation or not video.size or video.content_type != "video/mp4":
-                        raise ValueError("Video unavailable")
-                    record["video_generation"] = int(video.generation)
-                except Exception:
-                    reported.pop("recording.mp4", None)
+            if reported.get("recording.mp4"):
+                if not approved_video(record, execution):
+                    reported.pop("recording.mp4")
+                elif not record.get("video_generation"):
+                    try:
+                        bind_video_generation(record)
+                    except Exception:
+                        reported.pop("recording.mp4")
+                        record["video_lookup_pending"] = True
             record.setdefault("artifacts", {}).update(reported)
         if status == "failed":
             record["failure"] = "Meeting entry or capture could not be confirmed"

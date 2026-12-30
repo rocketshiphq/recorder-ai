@@ -103,7 +103,7 @@ class PilotQueueTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             env = {'BOT_GCE_TEAM_ENABLED': '1', 'BOT_GCE_IDLE_SECONDS': '60',
                    'BOT_GCE_PILOT_HOST_LOCK': str(Path(directory) / 'lock'),
-                   'BOT_GOOGLE_CHROME_PROFILE_DIR': directory,
+                   'BOT_GOOGLE_CHROME_PROFILE_DIR': str(Path(directory) / 'profile'),
                    'BOT_GOOGLE_ACCOUNT_EMAIL': 'worker@cedar.example',
                    'BOT_GCE_PILOT_BUCKET': 'queue', 'BOT_BUCKET': 'artifacts'}
             with (patch.dict(os.environ, env, clear=True),
@@ -173,3 +173,84 @@ class PilotQueueTests(unittest.TestCase):
                     callback.assert_called_once_with('failed', detail='meet_worker_queue_expired')
                 else:
                     callback.assert_not_called()
+
+    def test_video_retry_survives_worker_exit_and_lost_upload_response(self):
+        from google.api_core.exceptions import PreconditionFailed
+        from base64 import b64encode
+        from hashlib import md5
+        import shutil
+
+        owner = sha256(b'synthetic-owner').hexdigest()
+        prefix = f'reel-meetings/bot/{owner}/{self.execution}/'
+        origin = 'https://meetings.cedar.example'
+        payload = {
+            'execution_id': self.execution, 'owner_id': 'synthetic-owner', 'gce_pilot': True,
+            'provider': 'meet', 'meeting_url': 'https://meet.google.com/abc-defg-hij',
+            'consent': {'confirmed': True, 'video': True}, 'capture_video': True,
+            'callback_url': origin + '/internal/bot/status', 'callback_token': 'x' * 32,
+            'output_bucket': 'bot-output', 'output_prefix': prefix, 'display_name': 'Notetaker',
+            'entry_deadline': self.data['entry_deadline'],
+        }
+        output = Mock()
+        output.name = payload['output_bucket']
+        client = Mock()
+        client.bucket.return_value = output
+        video = Mock(name='video')
+        video.name = prefix + 'recording.mp4'
+        video.upload_from_filename.side_effect = [IOError(), PreconditionFailed('already exists'),
+                                                 PreconditionFailed('already exists')]
+        source = Mock(size=100, generation=55)
+        source.download_as_bytes.return_value = json.dumps(payload).encode()
+        lock = Mock()
+        lock.exists.return_value = True
+        blobs = {prefix + 'payload.json': source, prefix + 'execution.lock': lock,
+                 video.name: video, prefix + 'system-audio.wav': Mock()}
+        blobs[prefix + 'system-audio.wav'].name = prefix + 'system-audio.wav'
+        output.blob.side_effect = blobs.__getitem__
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {
+                'BOT_CALLBACK_ORIGIN': origin, 'BOT_GOOGLE_CHROME_PROFILE_DIR': directory + '/profile'
+        }), patch.object(gce_queue, 'STOPPING', False), patch.object(gce_queue, 'run_worker') as launch:
+            root = Path(directory) / 'scratch'
+            root.mkdir()
+            (root / 'system-audio.wav').write_bytes(b'audio')
+            (root / 'recording.mp4').write_bytes(b'video')
+            result = bot_worker.Run(payload, client).upload(root)
+            self.assertEqual(list(result), ['system-audio.wav'])
+            shutil.rmtree(root)
+            pending, = bot_worker.video_spool().iterdir()
+            self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(pending.read_bytes(), b'video')
+            gce_queue.retry_videos(client, output, {'b' * 64})
+            self.assertEqual(video.upload_from_filename.call_count, 1)
+            source.download_as_bytes.return_value = json.dumps({**payload, 'consent': {'confirmed': True}}).encode()
+            gce_queue.retry_videos(client, output, {owner})
+            self.assertEqual(video.upload_from_filename.call_count, 1)
+            source.download_as_bytes.return_value = json.dumps(payload).encode()
+            with patch.object(bot_worker, 'urlopen') as send:
+                for status in [403, 404, 500]:
+                    send.return_value.__enter__.return_value.status = status
+                    gce_queue.retry_videos(client, output, {owner})
+                    self.assertTrue(pending.exists())
+                    self.assertEqual(video.upload_from_filename.call_count, 1)
+                    self.assertEqual(send.call_args.args[0].full_url, origin + '/internal/bot/video/authorize')
+                send.side_effect = TimeoutError()
+                gce_queue.retry_videos(client, output, {owner})
+                self.assertEqual(video.upload_from_filename.call_count, 1)
+                send.side_effect = None
+                send.return_value.__enter__.return_value.status = 204
+                send.return_value.__enter__.side_effect = [SimpleNamespace(status=204), SimpleNamespace(status=409)]
+                gce_queue.retry_videos(client, output, {owner})
+                self.assertTrue(pending.exists())
+                send.return_value.__enter__.side_effect = None
+                gce_queue.retry_videos(client, output, {owner})
+                self.assertFalse(pending.exists())
+                request = send.call_args.args[0]
+                self.assertEqual(request.full_url, origin + '/internal/bot/video')
+                self.assertEqual(json.loads(request.data), {
+                    'owner_id': payload['owner_id'], 'execution_id': self.execution, 'size_bytes': 5,
+                    'md5': b64encode(md5(b'video').digest()).decode(),
+                })
+            self.assertEqual(video.upload_from_filename.call_count, 3)
+            self.assertEqual(video.upload_from_filename.call_args.kwargs['if_generation_match'], 0)
+            blobs[prefix + 'system-audio.wav'].upload_from_filename.assert_called_once()
+            launch.assert_not_called()

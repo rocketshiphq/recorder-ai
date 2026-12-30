@@ -28,6 +28,22 @@ class SlackRecapTests(unittest.TestCase):
         self.request = patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_workspace_name_is_read_only_and_does_not_use_handles_or_unverified_emails(self):
+        user = {'id': USER, 'profile': {'email': EMAIL.upper(), 'real_name': ' Sam Taylor '}}
+        self.request.side_effect = [
+            response({'ok': True, 'user': value}) for value in (
+                user, {**user, 'deleted': True}, {**user, 'is_restricted': True},
+                {**user, 'profile': {'email': 'else@example.org', 'real_name': 'Sam Taylor'}},
+                {**user, 'profile': {'email': EMAIL, 'display_name': 'Sam Taylor'}},
+            )
+        ] + [response({'ok': False, 'error': 'users_not_found'})]
+        self.assertEqual(self.slack.workspace_name(EMAIL), 'Sam Taylor')
+        for _ in range(5):
+            self.assertIsNone(self.slack.workspace_name(EMAIL))
+        self.assertEqual(self.request.call_count, 6)
+        for call in self.request.call_args_list:
+            self.assertEqual(call.args, ('GET', 'https://slack.com/api/users.lookupByEmail'))
+
     def test_resolve_requires_exact_active_user_and_verified_one_to_one_channel(self):
         self.request.side_effect = [
             response({'ok': True, 'user': {'id': USER, 'profile': {'email': EMAIL.upper()}}}),

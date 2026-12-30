@@ -107,3 +107,31 @@ The worker writes transcript files before changing status, checks object generat
 ### Direct bot invitations
 
 Set `BOT_GOOGLE_ACCOUNT_EMAIL` to the dedicated bot address and list opted-in calendar owners in `MEETING_INDEPENDENT_BOT_OWNERS` (comma separated). When an owner declines but the bot is separately invited and has not declined, the cloud bot can still request admission. This requires standing recording approval on the selected calendar and a supported meeting link. The scheduler checks the current invitation again before dispatch. This exception never authorizes desktop entry.
+
+### Reviewing a recorded meeting
+
+For an approved, scheduled Google Meet, the calendar owner can switch that occurrence to audio only before dispatch. This setting cannot authorize a new calendar or a recording that lacks consent.
+
+Open a meeting and choose Play video or Play audio. Select a transcript passage to seek or select text to create a separate clip (0.25–300 seconds, up to 64 MiB). Live caption revisions provide approximate word timing. Older transcripts use estimates within each passage. Skip silence uses quiet intervals measured from new recordings and transcript gaps for older meetings. Neither changes the saved media.
+
+Bookmarks are private. Timestamped comments are visible to people with access to the recording. Owners can grant or revoke full recording and clip access separately. Recipients must sign in with an allowed verified account. Copying a link does not grant access. Revocation stops new access through that link. Previously issued media URLs can last five minutes, and existing downloads and Drive permissions are independent.
+
+Deploy the meeting API before the player and capture workers. Include player dependencies in hosting builds (web/meeting-player.js and library.css). Proxies with a fixed module list can bundle the player into library.js. Clip creation needs FFmpeg and FFprobe, signed read access to the original generation and private object storage under the receipt prefix.
+
+### Reviewing transcript wording and speakers
+
+The owner can compare a caption discrepancy, correct a turn, rename a speaker throughout the recording, and regenerate a private recap. The original recording, original transcript, shared copies and delivered recap stay intact. Action links need a unique supporting quote. Without observed word times they seek to the passage start. A display name supplied by the browser or edited by an owner cannot establish a verified task owner or grant access.
+
+The authenticated browser meeting path can request approximate timed turns with `timed=true`. With the optional extension, enable captions in the selected Meet and opt into caption capture for that recording. Browser caption labels are display hints. The microphone and remote audio may be mixed. Without captions, local speaker grouping estimates speaker changes from the audio. Overlaps, short replies and noisy speech can remain unknown. It does not identify a person by their voice.
+
+For the Linux amd64 Python 3.11 image, build with `--build-arg INSTALL_TURN_MODELS=true` and set `MEETING_TURN_MODELS=/opt/meeting-turns` at runtime to enable offline analysis. The installer checks the hashes of the sherpa-onnx releases of pyannote segmentation 3.0, 3D-Speaker CAM++ and NeMo English Conformer CTC small. The second recognition pass is used only for timing. No additional service receives audio. Without the models, timing falls back to caption observations and text length.
+
+For multi-instance browser transcription, mount a dedicated Fernet key as `MEETING_TURN_SESSION_KEY`. Otherwise each process has an ephemeral key. Only intermediate requests return an encrypted continuation scoped to the authenticated user and the random recording session. It expires after 30 minutes. The browser keeps this in memory, and no voice vectors go into saved recordings, transcripts or notes. Changing instances without a shared key or resuming after expiry can interrupt speaker numbering.
+
+Set `MEETING_VOCABULARY` privately to a JSON array of up to 20 recognition hints (80 characters each). Terms are sent to the existing speech provider for every recording in this deployment. Use the browser's per-recording terms for sensitive names. Hints can improve recognition but never trigger automatic replacement. `REEL_PRIVATE_RECAP_ALLOWED_DOMAIN` can match the configured organization domain to enable private regeneration on a separate meeting service for owners already authorized to use the organization's speech service. It does not enable other speech routes.
+
+### Incomplete Google Meet captions
+
+Ordinary recordings retain the speech transcript when the caption words differ. Named turns need supporting caption matches. A single very short recognition fragment can still use a substantially fuller caption feed. When local turn models are installed, audio timing keeps partial transcripts synchronized without stretching the last sentence through a silent ending.
+
+For an internal deployment with an existing Slack recap bot, set `MEETING_SLACK_ROSTER_FALLBACK=true` to look up missing calendar invitee names by exact workspace email after the directory lookup. Only eligible internal invitees are checked. This read-only lookup never opens a DM. Speaker credits and tentative suggestions alone never assign a personal task or grant recording access.

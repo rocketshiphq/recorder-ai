@@ -212,7 +212,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
       <div class="mc-connect" data-connect></div>
       <div class="mc-settings" data-settings></div>
       <div class="mc-events" data-events></div>
-      <details class="mc-note" data-extension-note><summary>Detect meetings in Chrome or Edge</summary><p><a href="${esc(WEB_BASE)}/downloads/reel-meeting-prompt-0.2.7.zip" download>Download the meeting prompt extension</a>. Unzip it, open chrome://extensions or edge://extensions, turn on Developer mode, choose Load unpacked, and select the unzipped folder. On a meeting preview page, choose Ask to join, then confirm recording permission.</p></details>
+      <details class="mc-note" data-extension-note><summary>Detect meetings in Chrome or Edge</summary><p><a href="${esc(WEB_BASE)}/downloads/reel-meeting-prompt-0.2.8.zip" download>Download the meeting prompt extension</a>. Unzip it, open chrome://extensions or edge://extensions, turn on Developer mode, choose Load unpacked, and select the unzipped folder. On a meeting preview page, choose Ask to join, then confirm recording permission.</p></details>
       <p class="mc-note" data-cloud-note>The cloud note taker can work while this computer is closed after you grant standing consent. Google Calendar is the only server calendar supported here. Outlook and Apple Calendar connections are available through Reel for Mac.</p>
     </section>`;
 
@@ -387,7 +387,7 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
     const now = Date.now();
     rows = rows.map(event => ({ ...event, consent_mode: event.consent_mode ?? state.config?.consent_mode }));
     if (compact) rows = rows.filter((event) => event.status !== "cancelled" && Date.parse(event.start) > now - 14 * 864e5
-      && Date.parse(event.start) <= now).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+      && (Date.parse(event.start) <= now || event.can_choose_video)).sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
     if (!rows.length) {
       const emptyText = state.dueLoading ? "Loading your meetings…" : !hasCapabilities || (publicSignup && !connected) ? "" : "No calendar meetings to show. Sync to refresh.";
       q("[data-events]").innerHTML = emptyText ? `<p class="mc-empty">${emptyText}</p>` : "";
@@ -412,22 +412,27 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
           : eventDesktop && !["completed","failed","cancelled","declined"].includes(event.status) && !isMac ? `<a href="${manualCapture()}">Record in browser</a>` : "";
         const action = recoveryAction(event, {mac: isMac, windows: isWindows});
         const localAction = action ? `<a class="mc-primary" href="${esc(action.url)}">${esc(action.label)}</a>` : "";
+        const videoChoice = event.can_choose_video && event.status === "scheduled"
+          ? `<button type="button" data-action="${event.capture_video ? "audio-only" : "include-video"}" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>${event.capture_video ? "Switch to audio only" : "Include video"}</button>` : "";
         const copyStatus = [
+          videoChoice ? (event.capture_video ? "Video and audio scheduled." : "Audio only scheduled.") : "",
           event.video_missing ? "Audio saved. The requested video is unavailable." : "",
           recordingCopyStatus(event.attendee_copy),
         ].filter(Boolean).join(" ");
         const detailText = stopExplanation(event, now) || (event.notion_status === "calendar_selection_required" ? event.detail : "");
         const alert = captureAlert(event, now);
         const detail = detailText ? `<span class="mc-status${alert ? " mc-status-failed" : ""}"${alert ? ' role="alert"' : ""}>${esc(detailText)}</span>` : "";
-        return `<li class="mc-event" data-event-id="${esc(event.id)}" tabindex="-1"><div class="mc-event-copy"><strong>${esc(event.title || "Untitled meeting")}</strong><time>${esc(dateText(event.start))}</time><span class="mc-status mc-status-${esc(alert ? "failed" : event.status || "unknown")}">${esc(meetingStatus(event, now))}</span>${detail}${copyStatus ? `<span class="mc-status">${esc(copyStatus)}</span>` : ""}${recoveryStatus ? `<span class="mc-status">${esc(recoveryStatus)}</span>` : ""}<div class="mc-actions">${downloads}${recovery}${notion}${localAction}${desktopJoin}</div></div>${actionable ? `<div class="mc-event-actions"><label class="mc-check"><input type="checkbox" data-attest="${esc(event.id)}"> I confirm participants agreed to recording</label><button type="button" data-action="approve" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Approve and join</button><button type="button" data-action="decline" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Decline</button></div>` : ""}</li>`;
+        return `<li class="mc-event" data-event-id="${esc(event.id)}" tabindex="-1"><div class="mc-event-copy"><strong>${esc(event.title || "Untitled meeting")}</strong><time>${esc(dateText(event.start))}</time><span class="mc-status mc-status-${esc(alert ? "failed" : event.status || "unknown")}">${esc(meetingStatus(event, now))}</span>${detail}${copyStatus ? `<span class="mc-status">${esc(copyStatus)}</span>` : ""}${recoveryStatus ? `<span class="mc-status">${esc(recoveryStatus)}</span>` : ""}<div class="mc-actions">${videoChoice}${downloads}${recovery}${notion}${localAction}${desktopJoin}</div></div>${actionable ? `<div class="mc-event-actions"><label class="mc-check"><input type="checkbox" data-attest="${esc(event.id)}"> I confirm participants agreed to recording</label><button type="button" data-action="approve" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Approve and join</button><button type="button" data-action="decline" data-id="${esc(event.id)}" ${state.busy ? "disabled" : ""}>Decline</button></div>` : ""}</li>`;
       };
       const alerts = compact ? rows.filter(event => captureAlert(event, now) && (Date.parse(event.end) > now || event.status === "recording")) : [];
-      const recent = rows.filter(event => !alerts.includes(event));
+      const upcoming = compact ? rows.filter(event => event.can_choose_video && Date.parse(event.start) > now && !alerts.includes(event)).reverse() : [];
+      const recent = rows.filter(event => !alerts.includes(event) && !upcoming.includes(event));
       const list = events => `<ul class="mc-list">${events.map(renderEvent).join("")}</ul>`;
       const activeAlerts = alerts.length ? `<h3>Meetings needing attention</h3>${list(alerts)}` : "";
+      const videoSettings = upcoming.length ? `<h3>Upcoming recordings</h3>${list(upcoming)}` : "";
       const foldedRecent = recent.length ? `<details class="mc-recent"><summary>Recordings from the last two weeks (${recent.length}): downloads, Notion and recovery</summary>${list(recent)}</details>` : "";
       const recentMeetings = compact ? foldedRecent : `<h3>Meetings</h3>${list(recent)}`;
-      q("[data-events]").innerHTML = `${activeAlerts}${recentMeetings}${state.cursor ? `<button type="button" data-action="earlier-recordings" ${state.busy ? "disabled" : ""}>Earlier recordings</button>` : ""}`;
+      q("[data-events]").innerHTML = `${activeAlerts}${videoSettings}${recentMeetings}${state.cursor ? `<button type="button" data-action="earlier-recordings" ${state.busy ? "disabled" : ""}>Earlier recordings</button>` : ""}`;
     }
 
     const browserHost = q("[data-browser]");
@@ -577,6 +582,8 @@ export function mountMeetingCalendar({ container, session, onError, onSelectionC
         state.picker = null;
       } else if (action === "sync") {
         await request("/calendar/sync", "POST", {}, uid);
+      } else if (action === "audio-only" || action === "include-video") {
+        await request(`/calendar/meetings/${encodeURIComponent(eventId)}/video-preference`, "POST", {enabled: action === "include-video"}, uid);
       } else if (action === "approve") {
         if (!meetingAttested) throw new Error("Confirm participant consent before approving this meeting.");
         await request(`/calendar/meetings/${encodeURIComponent(eventId)}/approve`, "POST", { participant_consent_attested: true }, uid);

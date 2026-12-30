@@ -99,9 +99,21 @@ button:focus-visible,a:focus-visible,summary:focus-visible,select:focus-visible 
 #meeting-setup[hidden], #ordinary-settings[hidden] { display: none; }
 
 #meeting-setup input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: 5px; }
-#meeting-notes-dialog { width: min(760px, 90vw); max-height: 85vh; overflow: auto; }
+#meeting-notes-dialog { width: min(760px, 90vw); max-height: 85vh; overflow: auto; overflow-wrap: anywhere; box-sizing: border-box; }
 .meeting-transcript { white-space: pre-wrap; max-height: 40vh; overflow: auto; font: inherit; padding: 12px; background: var(--reel-surface-subtle); }
 #meeting-summary { white-space: pre-wrap; }
+#meeting-notes-dialog .dialog-actions { flex-wrap: wrap; margin-block: 12px; }
+#meeting-transcript small { font-size: 14px; }
+#meeting-transcript p { margin: 0 0 14px; }
+#meeting-transcript button { font: 14px var(--reel-font-mono); padding: 3px 6px; }
+#meeting-transcript textarea { display: block; box-sizing: border-box; margin-top: 6px; }
+#meeting-speakers:not(:empty) { margin-bottom: 12px; }
+#meeting-speakers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 8px; }
+#meeting-speakers input, #meeting-setup input:not([type=checkbox]) {
+  font: inherit; font-size: 14px; padding: 8px; min-width: 0; color: var(--reel-text);
+  background: var(--reel-canvas); border: 1px solid var(--reel-boundary); border-radius: 8px;
+}
+#meeting-notes-dialog :is(input, textarea):focus-visible, #meeting-setup input:focus-visible { outline: 3px solid var(--reel-focus); outline-offset: 3px; }
 
 /* The desktop Tab launcher shares the recorder's device settings and saved clips. */
 .tab-launch body { background: var(--reel-surface); }

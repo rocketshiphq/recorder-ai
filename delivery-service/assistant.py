@@ -90,11 +90,21 @@ def format_summary(notes, labels):
                        for index, (heading, lines) in enumerate(sections) if any(lines))
 
 
+def _assistant_transcript(note):
+    """Browser captions and voice groups are for display, never proof of identity."""
+    segments = note.get('segments') or []
+    if any(isinstance(turn, dict) and (turn.get('label_source') or turn.get('speaker_source') == 'audio')
+           for turn in segments):
+        return '\n'.join('Speaker unknown: ' + ' '.join(str(turn.get('text', '')).split())
+                         for turn in segments if isinstance(turn, dict))
+    return note.get('transcript_text') or ''
+
+
 def regenerate_summary(note, template='standard', language='', my_notes='', transport=None, meeting_owner=''):
     """A fresh summary from the transcript, shaped by a template, optionally in another language."""
     if template not in TEMPLATES or language not in LANGUAGES:
         raise AssistantError('Choose a listed template and language', 400)
-    transcript = note.get('transcript_text') or ''
+    transcript = _assistant_transcript(note)
     if not isinstance(transcript, str) or not transcript.strip():
         raise AssistantError('This meeting has no transcript to summarise', 400)
     if not isinstance(my_notes, str) or len(my_notes) > MAX_NOTES_CHARS:
@@ -174,7 +184,7 @@ def answer_question(question, notes, transport=None, asked_by=''):
     for note in notes:
         entry = {'meeting_id': note['id'], 'title': note.get('title', ''), 'date': note.get('started_at', ''),
                  'attendees': note.get('attendees', []), 'summary': note.get('summary', '')}
-        transcript = note.get('transcript_text') or ''
+        transcript = _assistant_transcript(note)
         room = budget - len(entry['summary']) - 400
         if transcript and room > 2000:
             entry['transcript'] = transcript[:min(len(transcript), room // max(1, len(notes) - len(context)))]

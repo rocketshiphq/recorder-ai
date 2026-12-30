@@ -727,3 +727,46 @@ def test_attendance_reconciliation_runs_when_there_is_no_transcript_and_uses_pro
     current, _ = store.load(key)
     assert not current['attendee_copy_pending'] and current['attendee_copy']['delivered_count'] == 2
     assert not deliveries and len(requests) == 1
+
+
+def test_audio_turns_are_display_only_no_raw_state_or_comparison_in_delivery(setup, monkeypatch):
+    import meeting_turns
+    monkeypatch.setenv('MEETING_TURN_MODELS', 'test')
+    monkeypatch.setattr(meeting_turns, 'timed_transcript', lambda data, text, duration, **kw: (
+        [{'text': text, 'speaker_label': 'Speaker 1', 'start': 0, 'end': duration,
+          'label_source': 'audio', 'caption_alternative': 'private'}], 'sensitive-vector'))
+    _, bucket, record, _, _, deliveries = setup
+    for _ in range(4):
+        run(setup)
+    turn = deliveries[0][0]['segments'][0]
+    assert turn['speaker_source'] == 'audio' and turn['speaker_name'] == 'Speaker 1'
+    assert 'speaker_match' not in turn and 'caption_alternative' not in turn
+    assert 'sensitive-vector' not in str(bucket.objects)
+
+
+def test_spoken_section_uses_pcm_end_and_preserves_last_quiet_sample(monkeypatch):
+    import meeting_turns
+    monkeypatch.setenv('MEETING_TURN_MODELS', 'test')
+    monkeypatch.setattr(meeting_turns, 'audio_word_starts', lambda wav, text, duration: [0.2, 0.7])
+    for sample in (b'\x01\0', b'\0\x01'):
+        pcm = b'\0\0' * 15999 + sample + b'\0\0' * 16000 * 95
+        assert processing.speech_section(1, pcm, b'', 'Still speaking', True) == {
+            'start': 300, 'end': 302, 'text': 'Still speaking', 'timing': [300.2, 300.7]}
+    monkeypatch.setattr(meeting_turns, 'audio_word_starts', lambda *args: 1 / 0)
+    assert processing.speech_section(0, b'\1\0' * 32000, b'', 'Keep this', True) == {
+        'start': 0, 'end': 2, 'text': 'Keep this'}
+
+
+def test_partial_captions_retain_acoustic_timing_without_bridging_silent_chunks():
+    sections = [{'start': 0, 'end': 30, 'text': 'First second third.', 'timing': [11.5, 13.2, 27]},
+                {'start': 600, 'end': 620, 'text': 'Back now.', 'timing': [618.5, 619]}]
+    doc = {'speaker_attribution': 'partial', 'segments': [
+        {'text': 'First second ', 'speaker_name': 'Avery Stone'}, {'text': 'third.'}, {'text': 'Back now.'}]}
+    processing.apply_word_timing(doc, sections)
+    assert [(s['start'], s['end']) for s in doc['segments']] == [(11.5, 27), (27, 30), (618.5, 620)]
+    assert doc['word_starts'] == [[11.5, 13.2], [27], [618.5, 619]]
+    assert 'speaker_name' not in doc['segments'][1]
+    for text in ['The wrong text', 'First second third. Back later.']:
+        other = {'speaker_attribution': 'partial', 'segments': [{'text': text}]}
+        processing.apply_word_timing(other, sections)
+        assert 'word_starts' not in other

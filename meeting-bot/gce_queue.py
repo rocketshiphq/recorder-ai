@@ -1,4 +1,5 @@
 """Serial GCE consumer for metadata-only Meet dispatch markers."""
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
@@ -13,9 +14,13 @@ from pathlib import Path
 from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import storage
 from policy import AUTH_HANDOFF
+from worker import Run, check_video_spool, read_payload, video_spool
 
 MARKER_NAME = re.compile(r'ready/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.json')
 OWNER_HASH = re.compile(r'[0-9a-f]{64}')
+
+PENDING_VIDEO = re.compile(r'([0-9a-f]{64})-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.mp4')
+VIDEO_RETENTION_SECONDS = 24 * 60 * 60
 
 STOPPING = False
 handed_off = {}
@@ -129,6 +134,42 @@ def poll_queue(client, queue, output, owner_hashes):
     return not seen
 
 
+def retry_videos(client, output, owner_hashes):
+    """Retry only verified, consented files from this host, without reopening Meet."""
+    directory = video_spool()
+    if not directory.exists():
+        return
+    check_video_spool(directory)
+    for pending in sorted(directory.iterdir()):
+        if STOPPING:
+            return
+        if pending.is_symlink() or not pending.is_file():
+            continue
+        match = PENDING_VIDEO.fullmatch(pending.name)
+        if not match and not pending.name.startswith('.partial-'):
+            continue
+        if time.time() - pending.stat().st_mtime > VIDEO_RETENTION_SECONDS:
+            pending.unlink()
+            print('Expired private video staging file removed', flush=True)
+            continue
+        if not match:
+            continue
+        owner, execution = match.groups()
+        if owner_hashes is not None and owner not in owner_hashes:
+            continue
+        prefix = f'reel-meetings/bot/{owner}/{execution}/'
+        try:
+            payload = read_payload(output, prefix + 'payload.json')
+            if (payload.get('capture_video') is not True or payload.get('gce_pilot') is not True
+                    or payload['output_bucket'] != output.name or payload['output_prefix'] != prefix
+                    or not output.blob(prefix + 'execution.lock').exists(timeout=8)):
+                raise ValueError('invalid_video_recovery')
+            Run(payload, client).recover_video(pending)
+            print(json.dumps({'execution_id': execution, 'status': 'video_recovered'}), flush=True)
+        except Exception:
+            print(json.dumps({'execution_id': execution, 'status': 'video_recovery_pending'}), flush=True)
+
+
 def poweroff_idle_host():
     try:
         subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/systemctl', 'poweroff', '--no-block'],
@@ -160,7 +201,10 @@ def main():
     idle_since = None
     # Interactive Chrome setup must use this same lock. Keep it separate
     # from the profile's own directory lock held by the worker.
-    with host_lock.open('a') as lock:
+    retry = None
+    retry_at = 0
+    # Media transfers must never block the next room's entry deadline.
+    with host_lock.open('a') as lock, ThreadPoolExecutor(max_workers=1) as uploads:
         while not STOPPING:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -170,6 +214,15 @@ def main():
                 continue
             try:
                 empty = poll_queue(client, queue, output, owner_hashes)
+                if retry and retry.done():
+                    finished, retry = retry, None
+                    retry_at = time.monotonic() + 60
+                    finished.result()
+                spool = video_spool()
+                if retry is None and spool.exists() and time.monotonic() >= retry_at and any(spool.iterdir()):
+                    retry = uploads.submit(retry_videos, client, output, owner_hashes)
+                if retry or (spool.exists() and any(spool.glob('*.mp4'))):
+                    empty = False
                 if idle_seconds and empty and not STOPPING:
                     now = time.monotonic()
                     if idle_since is None:

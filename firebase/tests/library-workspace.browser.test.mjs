@@ -113,7 +113,7 @@ test('Library calendar stays in the workspace and clears on sign out', async () 
     await sync.click();
     await page.waitForTimeout(100);
     assert.equal(syncRequests, 1);
-    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.7.zip');
+    assert.equal(await page.locator('[data-extension-note] a').getAttribute('href'), 'https://example.test/downloads/reel-meeting-prompt-0.2.8.zip');
     await page.locator('#sign-out').click();
     assert.equal(await page.locator('#meeting-calendar-panel').isHidden(), true);
     assert.match(await page.locator('#status').textContent(), /Sign in/);
@@ -393,18 +393,25 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     const consentEvent = { ...liveMeeting, id: consentId, title: 'Live cloud call', status: 'awaiting_consent', capture_provider: 'cloud' };
     const futureConsent = { ...consentEvent, id: 'd'.repeat(64), title: 'Future cloud call', start: soon.toISOString() };
     const desktopConsent = { ...consentEvent, id: '1'.repeat(64), title: 'Live desktop call', capture_provider: 'desktop' };
-    const joins = [], approvals = [];
+    const joins = [], approvals = [], videoSettings = [];
+    const scheduled = { ...liveMeeting, start:soon.toISOString(), id:'8'.repeat(64), title:'Scheduled call', status:'scheduled',
+      capture_provider:'cloud', can_choose_video:true, capture_video:true };
     let unavailable = true;
     await page.route('https://meetings.example.test/**', route => {
       const url = new URL(route.request().url());
       if (url.pathname === '/calendar/meetings' && unavailable) return route.fulfill({status:503});
+      if (url.pathname === `/calendar/meetings/${scheduled.id}/video-preference`) {
+        videoSettings.push(route.request().postDataJSON());
+        scheduled.capture_video = videoSettings.at(-1).enabled;
+        return route.fulfill({json:{enabled:scheduled.capture_video}});
+      }
       if (url.pathname === `/calendar/meetings/${eventId}/join`) { joins.push(route.request().headers().authorization); return route.fulfill({json:{url:'https://meet.example.test/abc'}}); }
       if (url.pathname === `/calendar/meetings/${consentId}/approve`) {
         approvals.push({method:route.request().method(), token:route.request().headers().authorization, body:route.request().postDataJSON()});
         return route.fulfill({json:{status:'dispatching'}});
       }
       return route.fulfill({json:{meetings:[{id:eventId,title:'Client sync',start:soon.toISOString(),end:later.toISOString(),status:'scheduled',attendees:['avery@northwind.example'],response:'tentative'},...recoveryFixtures, ...healthFixtures, consentEvent, futureConsent, desktopConsent],
-        events:[consentEvent, futureConsent, desktopConsent, ...healthFixtures], config:{enabled:true,calendar_ids:['primary'],consent_mode:'ask'}, capabilities:{calendar:true,provider:'desktop',cloud_providers:['google_meet']}, consent_mode:'ask'}});
+        events:[scheduled, consentEvent, futureConsent, desktopConsent, ...healthFixtures], config:{enabled:true,calendar_ids:['primary'],consent_mode:'ask'}, capabilities:{calendar:true,provider:'desktop',cloud_providers:['google_meet']}, consent_mode:'ask'}});
     });
     const note = {id:'reel_'+'a'.repeat(64),title:'Peak weekly',started_at:'2026-11-25T10:00:00Z',attendees:['avery@northwind.example'],summary:'Outcome\nBudgets hold.',duration_seconds:1800};
     const asked = [];
@@ -494,6 +501,10 @@ test('Notetaker joins an upcoming call on request and answers questions with sou
     const privateRow = page.locator(`[data-event-id="${'7'.repeat(64)}"]`);
     await privateRow.getByRole('button', {name:'Download partial transcript'}).waitFor();
     assert.equal(await privateRow.getByRole('button', {name:'Download partial notes'}).count(), 1);
+    const videoChoice = page.locator(`[data-event-id="${scheduled.id}"]`);
+    await videoChoice.getByRole('button', {name:'Switch to audio only'}).click();
+    await videoChoice.getByRole('button', {name:'Include video'}).waitFor();
+    assert.deepEqual(videoSettings, [{enabled:false}]);
     await page.locator('#nav-meetings').click();
 
     const addNotetaker = page.locator('.nt-upcoming').filter({hasText:'Live cloud call'}).getByRole('link', {name:'Add Notetaker'});
@@ -995,4 +1006,175 @@ test('standalone viewer paints supplied transcript before modules and reuses its
     resume();
     await play.waitFor({ state: 'visible', timeout: 5000 });
   } finally { await browser.close(); }
+});
+
+test('Meeting playback seeks, skips silence and shares recordings and clips with signed-in accounts', async () => {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const browser = await chromium.launch({ headless:true, executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const base = `http://127.0.0.1:${server.address().port}/reel/notetaker`;
+    const id = 'reel_' + 'a'.repeat(64), event = 'e'.repeat(64), share = 'b'.repeat(64), clipID = 'c'.repeat(64);
+    const segments = [
+      {start:0, end:2, text:'Hello world', speaker_name:'Speaker 1', speaker_turn_count:2, caption_alternative:'Hello all', words:[{start:0,end:0.8,text:'Hello'},{start:0.8,end:2,text:'world'}]},
+      {start:5, end:7, text:'Next passage', speaker_name:'Speaker 1', speaker_turn_count:2},
+    ];
+    const playback = { title:'Synthetic meeting', event_id:event, video_available:true, audio_available:true,
+      revision:'r1', edits:{}, can_regenerate:true, original_actions:[{task:'Review passage', evidence:'Next passage', start:5}],
+      segments, silences:[{start:2,end:5}], can_share:true, share_id:share, shares:[], comments:[], bookmarks:[] };
+    const clip = { id:clipID, start:0, end:2, kind:'audio', recipients:[] };
+    const writes = [];
+    let signedURLs = 0;
+    await page.route('**/reel/firebase.js*', route => route.fulfill({contentType:'text/javascript',body:`
+      export const FB_CDN='https://sdk.example.test/', CLOUD_CONFIG={firestoreDatabase:'reel'}, EMU=false;
+      const user={uid:'owner',email:'owner@northwind.example',emailVerified:true,getIdToken:async()=> 'token'};
+      const auth={currentUser:user}; const am={signOut:async()=>window.changeAccount(null)};
+      export const loadAuth=async()=>({auth,am}); export const observeReelAccount=(_am,_auth,cb)=>{
+        window.changeAccount=u=>{auth.currentUser=u;cb(u,u)}; window.changeAccount(sessionStorage.signedOut ? null : user);
+      };
+      export const sessionSnapshot=u=>u&&({uid:u.uid,email:u.email,getIdToken:()=>u.getIdToken()});
+    `}));
+    await page.route('https://delivery.example.test/**', route => route.fulfill({json:{meeting:{id, title:playback.title, segments, summary:'Outcome\nNotes\n\nAction items\n• Owner unconfirmed: Review passage'}}}));
+    // Eight seconds of synthetic PCM silence, served as a playable media fixture.
+    const wav = Buffer.alloc(44 + 8 * 8000 * 2);
+    wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+    wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(wav.length - 44, 40);
+    await page.route('https://storage.googleapis.com/**', route => {
+      const range = route.request().headers().range;
+      const start = Number(range?.match(/bytes=(\d+)/)?.[1] || 0);
+      return route.fulfill({ status:206, body:wav.subarray(start), contentType:'audio/wav',
+        headers:{'Accept-Ranges':'bytes','Content-Range':`bytes ${start}-${wav.length-1}/${wav.length}`} });
+    });
+    await page.route('https://meetings.example.test/**', route => {
+      const req = route.request(), path = new URL(req.url()).pathname;
+      assert.equal(req.headers().authorization, 'Bearer token');
+      const data = req.postDataJSON();
+      if (data) writes.push({path,data});
+      if (path.endsWith('/playback')) {
+        if (data?.action === 'comment') playback.comments.push({...data,id:'comment',by:'owner@northwind.example'});
+        if (data?.action === 'bookmark') playback.bookmarks.push({...data,id:'bookmark'});
+        if (data?.action === 'share') playback.shares.push(data.email);
+        if (path.includes('/shared/')) return route.fulfill({json:{playback:{title:playback.title, segments:segments.map(({start,end,text}) => ({start,end,text})), can_share:false,video_available:true}}});
+        if (data?.action === 'correct_turn') {
+          assert.deepEqual(data,{action:'correct_turn',revision:'r1',index:0,text:'Hello team',speaker_name:'Morgan',all_turns:true});
+          playback.revision = 'r2';
+          playback.edits = {0:{text:data.text,speaker_name:data.speaker_name},1:{speaker_name:data.speaker_name}};
+        }
+        if (data?.action === 'regenerate_recap') {
+          assert.equal(data.revision,'r2');
+          playback.revision = 'r3';
+          playback.private_recap = {summary:'Updated private notes',action_items:[{task:'Review passage',evidence:'Next passage',start:5}]};
+        }
+        if (data?.action === 'reset_transcript') {
+          assert.equal(data.revision,'r3');
+          playback.revision = 'r4'; playback.edits = {}; playback.private_recap = null;
+        }
+        return route.fulfill({json:{playback}});
+      }
+      if (path.includes('/artifacts/')) return route.fulfill({json:{url:'https://storage.googleapis.com/example.test/media?version=' + ++signedURLs, expires_in:300}});
+      if (path.endsWith('/clips')) return route.fulfill({json:data ? {clip} : {clips:[]}});
+      if (path === '/clips/' + clipID + '/share') { assert.equal(data.action, 'share'); clip.recipients = [data.email]; return route.fulfill({json:{clip}}); }
+      if (path === '/clips/' + clipID) return route.fulfill({json:{clip}});
+      if (path === '/clips/' + clipID + '/media') return route.fulfill({body:wav,contentType:'audio/wav'});
+      return route.fulfill({status:404});
+    });
+    await page.goto(base + '#meetings/' + id);
+    await page.getByRole('button', {name:'Play video'}).click();
+    const player = page.locator('.mp-dialog');
+    const media = player.locator('video');
+    await player.getByLabel('Playback speed').selectOption('1.5');
+    assert.equal(await media.evaluate(m => m.playbackRate), 1.5);
+    await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
+    await player.getByRole('button',{name:'world'}).click();
+    await media.evaluate(m => {m.pause(); m.currentTime = 1;});
+    await player.locator('.mp-captions .mp-active').filter({hasText:'world'}).waitFor();
+    await player.getByRole('button',{name:'Captions'}).click();
+    assert.equal(await player.locator('.mp-captions').isHidden(),true);
+    await player.getByLabel('Skip silence').check();
+    await media.evaluate(m => {m.currentTime = 2.5; return m.play();});
+    await page.waitForFunction(() => document.querySelector('video').currentTime >= 5);
+    await media.evaluate(m => m.pause());
+    await player.getByRole('button',{name:'Bookmark'}).click();
+    await player.getByText('Bookmark',{exact:true}).nth(1).waitFor();
+    await player.getByLabel('Comment at the current time').fill('Review this');
+    await player.getByRole('button',{name:'Comment',exact:true}).click();
+    await player.getByText(/Review this/).waitFor();
+    assert.ok(writes[0].data.at_ms >= 5000);
+    await media.evaluate(m => {
+      const now = Date.now();
+      Date.now = () => now + 300000;
+      m.dispatchEvent(new Event('error'));
+      Date.now = () => now;
+    });
+    await page.waitForFunction(() => document.querySelector('video').currentTime >= 5 && document.querySelector('video').readyState >= 2);
+    assert.equal(signedURLs,2);
+    assert.equal(await media.evaluate(m => m.playbackRate),1.5);
+    await player.getByText('Share recording',{exact:true}).click();
+    await player.getByLabel('Share recording recipient').fill('reader@northwind.example');
+    await player.getByRole('button',{name:'Grant access'}).click();
+    await player.getByText('reader@northwind.example').waitFor();
+    assert.equal(await player.getByLabel('Share recording link').inputValue(), base + '?sharedMeeting=' + share);
+    await player.getByRole('button',{name:'Hello'}).focus();
+    await page.keyboard.press('Shift+ArrowRight');
+    await player.getByRole('button',{name:'Create clip'}).click();
+    assert.deepEqual(writes.at(-1),{path:'/calendar/meetings/' + event + '/clips',data:{start:0,end:2}});
+    const section = player.locator('details').filter({hasText:'Clip ·'});
+    await section.getByRole('textbox',{name:/recipient/}).fill('reader@northwind.example');
+    await section.getByRole('button',{name:'Grant access'}).click();
+    await section.getByText('reader@northwind.example').waitFor();
+    assert.equal(await section.getByRole('textbox',{name:/link/}).inputValue(),base + '?clip=' + clipID);
+    await player.getByText('Compare wording').click();
+    await player.getByText('Hello all').waitFor();
+    await player.getByRole('button',{name:'Edit turn at 0:00'}).click();
+    await player.getByLabel('Speaker name').fill('Morgan');
+    await player.getByLabel('Rename across all 2 turns for this speaker').check();
+    await player.getByLabel('Transcript text').fill('Hello team');
+    await player.getByRole('button',{name:'Save correction'}).click();
+    await player.getByRole('button',{name:'View original'}).waitFor();
+    assert.equal(await player.getByText('Morgan',{exact:true}).count(),2);
+    await player.getByRole('button',{name:'View original'}).click();
+    await player.getByRole('button',{name:'world'}).waitFor();
+    await player.getByRole('button',{name:'View corrections'}).click();
+    await player.getByRole('button',{name:'team',exact:true}).waitFor();
+    await player.getByRole('button',{name:'Regenerate private recap'}).click();
+    await player.getByText('Updated private notes').waitFor();
+    await player.getByRole('button',{name:'Play evidence at 0:05'}).click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime >= 5);
+    await media.evaluate(m => m.pause());
+    await page.setViewportSize({width:390,height:844});
+    await player.getByRole('button',{name:'Edit turn at 0:05'}).click();
+    assert.equal(await player.evaluate(d => d.scrollWidth <= d.clientWidth),true);
+    assert.equal(await player.locator('.mp-passages').evaluate(d => d.scrollWidth <= d.clientWidth),true);
+    await player.getByRole('button',{name:'Cancel'}).click();
+    page.once('dialog', dialog => dialog.accept());
+    await player.getByRole('button',{name:'Reset to original'}).click();
+    await player.getByRole('button',{name:'world'}).waitFor();
+    assert.equal(await player.getByText('Updated private notes').count(),0);
+    await page.keyboard.press('Escape');
+    await player.waitFor({state:'detached'});
+    await page.getByRole('tab',{name:'Action items (1)'}).click();
+    await page.getByRole('button',{name:'Play commitment at 0:05'}).click();
+    await page.waitForFunction(() => document.querySelector('video')?.currentTime >= 5);
+    await page.keyboard.press('Escape');
+    await player.waitFor({state:'detached'});
+    await page.getByRole('tab',{name:'Transcript'}).click();
+    await page.getByRole('button',{name:'Review and correct transcript privately'}).click();
+    await player.getByRole('button',{name:'Edit turn at 0:05'}).waitFor();
+    assert.equal(await media.evaluate(m => m.paused),true);
+    await page.goto(base + '?sharedMeeting=' + share);
+    await page.locator('.mp-shared video').waitFor();
+    assert.equal(await page.getByText('Share recording').count(),0);
+    assert.equal(await page.getByRole('button',{name:/Edit turn|Regenerate private/}).count(),0);
+    await page.goto(base + '?clip=' + clipID);
+    await page.locator('.mp-shared audio').waitFor();
+    await page.locator('#sign-out').click();
+    assert.equal(await page.locator('.mp-shared audio').count(),0);
+    await page.evaluate(() => {sessionStorage.signedOut = 'true';});
+    await page.goto(base + '?sharedMeeting=' + share);
+    await page.getByText(/Sign in to see your meeting notes/).waitFor();
+    assert.equal(await page.locator('.mp-shared').count(),0);
+  } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
 });

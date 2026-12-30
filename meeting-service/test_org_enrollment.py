@@ -1,4 +1,6 @@
 import json
+import sys
+import types
 
 import pytest
 
@@ -53,6 +55,13 @@ def org(monkeypatch):
     monkeypatch.setenv("REEL_ORGANIZATION_DOMAIN", "northwind.example")
     monkeypatch.setenv("MEETING_ORG_AUTO_ENROLL", "northwind.example")
     monkeypatch.delenv("REEL_PUBLIC_ACCOUNTS", raising=False)
+    monkeypatch.delenv("MEETING_SLACK_ROSTER_FALLBACK", raising=False)
+
+
+def workspace_reader(monkeypatch, lookup):
+    app = types.ModuleType("canonical_delivery.app")
+    app.configured_slack_recaps = lambda: types.SimpleNamespace(workspace_name=lookup)
+    monkeypatch.setitem(sys.modules, "canonical_delivery.app", app)
 
 
 def key(email):
@@ -143,6 +152,12 @@ def test_directory_names_batch_requests_only_missing_internal_invitees(org, monk
     assert calendar_runtime.directory_attendee_names(record, event, names) == {a: "Avery Stone", b: "Bo Novak"}
     assert calls == [a, b, c, d, e]
     assert names == {owner.upper(): "Calendar Owner"}
+    slack_calls = []
+    monkeypatch.setenv("MEETING_SLACK_ROSTER_FALLBACK", "true")
+    workspace_reader(monkeypatch, lambda email: slack_calls.append(email) or "Casey Lee")
+    assert calendar_runtime.directory_attendee_names(record, event, names) == {
+        a: "Avery Stone", b: "Bo Novak", c: "Casey Lee"}
+    assert slack_calls == [c]
 
 
 def test_directory_names_are_optional_without_config_or_on_provider_failure(org, monkeypatch):
@@ -163,6 +178,59 @@ def test_directory_names_are_optional_without_config_or_on_provider_failure(org,
     assert calendar_runtime.directory_attendee_names(record, {**event, "attendees": []}, None) is None
     monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
     assert calendar_runtime.directory_attendee_names(record, event, None) is None
+
+
+def test_workspace_names_read_only_for_missing_internal_invitees(org, monkeypatch):
+    owner = "owner@northwind.example"
+    a, b, c, d, e = [f"{letter}@northwind.example" for letter in "abcde"]
+    roster = [owner, a, b, c, d, e, "outside@example.com"]
+    record = {"provider": "meet", "owner_email": owner, "attendees": roster + ["extra@northwind.example"]}
+    event = {"calendar_id": "primary", "provider_event_id": "event", "participant_roster": roster}
+    known = {owner: "Owner Name"}
+    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", owner)
+    monkeypatch.setattr(calendar_runtime.GoogleCalendarFactory, "_credentials",
+                        staticmethod(lambda _: (_ for _ in ()).throw(TimeoutError())))
+    calls = []
+    profiles = {a: "Avery Stone", b: "Bo", c: "Casey Lee", d: "casey lee", e: "Owner Name"}
+    def lookup(email):
+        calls.append(email)
+        return profiles[email]
+
+    workspace_reader(monkeypatch, lookup)
+    assert calendar_runtime.directory_attendee_names(record, event, known) == {}
+    assert calls == []
+    monkeypatch.setenv("MEETING_SLACK_ROSTER_FALLBACK", "true")
+    assert calendar_runtime.directory_attendee_names(record, event, known) == {a: "Avery Stone"}
+    assert calls == [a, b, c, d, e]
+    assert known == {owner: "Owner Name"}
+    assert calendar_runtime.directory_attendee_names(record, {**event, "calendar_id": "browser"}, known) is None
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    assert calendar_runtime.directory_attendee_names(record, event, known) is None
+    assert calls == [a, b, c, d, e]
+
+
+@pytest.mark.parametrize("reason", ["limit", "budget", "failure"])
+def test_workspace_names_stop_on_failure_or_budget(org, monkeypatch, reason, caplog):
+    owner = "owner@northwind.example"
+    roster = [f"user{i}@northwind.example" for i in range(26 if reason == "limit" else 3)]
+    record = {"provider": "meet", "owner_email": owner, "attendees": roster}
+    event = {"calendar_id": "primary", "provider_event_id": "event", "attendees": roster}
+    monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", owner)
+    monkeypatch.setenv("MEETING_SLACK_ROSTER_FALLBACK", "true")
+    monkeypatch.setattr(calendar_runtime.GoogleCalendarFactory, "_credentials",
+                        staticmethod(lambda _: (_ for _ in ()).throw(TimeoutError())))
+    calls = []
+    def lookup(email):
+        calls.append(email)
+        if reason == "failure":
+            raise RuntimeError("private details " + email)
+        return "Example User"
+    workspace_reader(monkeypatch, lookup)
+    if reason == "budget":
+        monkeypatch.setattr(calendar_runtime, "time", types.SimpleNamespace(monotonic=lambda: 20 * len(calls)))
+    assert calendar_runtime.directory_attendee_names(record, event, None) == {}
+    assert calls == ([] if reason == "limit" else [roster[0]])
+    assert "private details" not in caplog.text and roster[0] not in caplog.text
 
 
 def test_only_the_verified_company_address_can_use_an_enrolled_id(org):
