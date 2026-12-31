@@ -471,9 +471,16 @@ def process_step(store, execution, scheduler, *, clock=time.time):
                 text = transcript['text']
                 speaker_context = ({'speaker_turns': transcript['segments']}
                     if transcript.get('speaker_attribution') in ('platform_captions', 'partial') else {})
-                summary = immutable_json(bucket, prefix + 'processing/summary.json', lambda: summarize_text(
-                    text, record['title'][:200], record['attendees'], attendee_names=attendee_names,
-                    default_owner=owner_display_name(owner, attendee_names), **speaker_context))
+                def build_summary():
+                    # A cached summary never needs to reopen the caption artifact.
+                    if speaker_context and record.get('provider') == 'meet':
+                        captions = caption_context(bucket, record, size / 32000)
+                        if captions:
+                            speaker_context['meet_captions'] = captions['turns']
+                    return summarize_text(text, record['title'][:200], record['attendees'],
+                        attendee_names=attendee_names, default_owner=owner_display_name(owner, attendee_names),
+                        **speaker_context)
+                summary = immutable_json(bucket, prefix + 'processing/summary.json', build_summary)
                 # Old immutable summaries lack this decision; hold them for review.
                 from speech import acknowledgement_only
                 record['has_meeting_content'] = (False if acknowledgement_only(text) else

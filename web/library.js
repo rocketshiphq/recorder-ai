@@ -827,32 +827,74 @@ function transcriptBlocks(recorded) {
   const notice = typeof note.transcript_text === "string" && note.transcript_text.match(/^Speaker identification [^\n]+/);
   if (notice) wrap.append(node("p", "nt-read", notice[0]));
   const unavailable = note.segments[0]?.speaker_attribution === "unavailable";
-  for (const segment of note.segments) {
-    const block = node("div", "nt-turn nt-timed");
+  const turns = note.segments.map(segment => {
     const speaker = !unavailable && ["google_meet_caption", "teams_caption"].includes(segment.speaker_source)
       && segment.speaker_match === "caption_text_match" && typeof segment.speaker_name === "string"
       && segment.speaker_name.length <= 120 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(segment.speaker_name)
       ? segment.speaker_name.trim() : "";
-    const content = node("div", "");
     const anonymous = segment.speaker_source === "audio" && /^Speaker [1-9]\d*$/.test(segment.speaker_name) ? segment.speaker_name : "";
     const label = typeof segment.speaker_label === "string" && segment.speaker_label.length <= 120 &&
       !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(segment.speaker_label) ? segment.speaker_label.trim() : "";
     const browser = segment.label_source === "browser_caption" && label ? label + " (browser caption)" :
       segment.label_source === "audio" && /^Speaker [1-9]\d?$/.test(label) ? label : "";
-    content.append(node("strong", "nt-turn-head", speaker || anonymous || browser || "Speaker unknown"), node("p", "", segment.text || ""));
-    const stamp = node("span", "nt-stamp", Number.isFinite(segment.start) ? duration(segment.start) : "");
-    if (recorded && Number.isFinite(segment.start) && segment.start >= 0) {
+    return { segment, label: speaker || anonymous || browser };
+  });
+  let hasGaps = false;
+  const contiguous = (a, b) => Number.isFinite(a.end) && Number.isFinite(b.start)
+    && b.start >= a.start && Math.abs(b.start - a.end) <= 0.5;
+  for (let i = 0; i < turns.length; i++) {
+    const first = turns[i];
+    const group = [first];
+    // Keep a short unmatched phrase inline only between matching speaker turns.
+    // Preserve every source segment, including its playback time and attribution.
+    while (first.label && i + 2 < turns.length) {
+      const previous = turns[i].segment;
+      const gap = turns[i + 1], next = turns[i + 2];
+      if (gap.label || first.label !== next.label
+          || first.segment.speaker_id !== next.segment.speaker_id
+          || first.segment.speaker_source !== next.segment.speaker_source
+          || first.segment.label_source !== next.segment.label_source
+          || !contiguous(previous, gap.segment) || !contiguous(gap.segment, next.segment)
+          || gap.segment.end - gap.segment.start > 10 || next.segment.start - first.segment.start > 90) break;
+      group.push(gap, next);
+      i += 2;
+    }
+    const block = node("div", "nt-turn nt-timed");
+    const stamp = node("span", "nt-stamp", Number.isFinite(first.segment.start) ? duration(first.segment.start) : "");
+    const playable = start => recorded && Number.isFinite(start) && start >= 0;
+    if (playable(first.segment.start)) {
       const seek = node("button", "mp-time", stamp.textContent);
       seek.type = "button";
       seek.setAttribute("aria-label", "Play from " + stamp.textContent);
-      seek.onclick = () => openMeetingPlayer(recorded, segment.start);
+      seek.onclick = () => openMeetingPlayer(recorded, first.segment.start);
       stamp.replaceChildren(seek);
-      content.lastChild.onclick = () => { if (window.getSelection().isCollapsed) seek.onclick(); };
-      content.lastChild.classList.add("mp-seek");
+    }
+    const content = node("div", "");
+    const line = node("p", "");
+    content.append(node("strong", "nt-turn-head", first.label || "Speaker unknown"), line);
+    for (const { segment, label } of group) {
+      const mixed = group.length > 1;
+      const part = mixed ? node("span", "", (segment.text || "").trim()) : line;
+      if (mixed) {
+        if (line.childNodes.length) line.append(" ");
+        line.append(part);
+        part.dataset.stamp = duration(segment.start);
+        if (!label) {
+          hasGaps = true;
+          part.className = "nt-unattributed";
+          part.title = "Speaker unverified";
+          part.setAttribute("aria-description", "Speaker unverified");
+        }
+      } else part.textContent = segment.text || "";
+      if (playable(segment.start)) {
+        part.classList.add("mp-seek");
+        part.onclick = () => { if (window.getSelection().isCollapsed) openMeetingPlayer(recorded, segment.start); };
+      }
     }
     block.append(stamp, content);
     wrap.append(block);
   }
+  if (hasGaps) wrap.prepend(node("p", "nt-read", "Dotted underlines mark words whose speaker could not be verified."));
   return wrap;
 }
 async function copyText(button, text) {
@@ -1164,7 +1206,7 @@ function transcriptLinks(transcript, jump) {
     const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
     return words.slice(5).map((_, i) => words.slice(i, i + 6).join(" "));
   }
-  for (const passage of transcript.querySelectorAll(".nt-turn p")) {
+  for (const passage of transcript.querySelectorAll(".nt-turn p:not(:has([data-stamp])), .nt-turn [data-stamp]")) {
     for (const phrase of new Set(windows(passage.textContent))) {
       phrases.set(phrase, phrases.has(phrase) ? null : passage);
     }
@@ -1173,7 +1215,7 @@ function transcriptLinks(transcript, jump) {
     const hits = new Set(windows(text).map(key => phrases.get(key)).filter(Boolean));
     if (hits.size !== 1) return;
     const [passage] = hits;
-    const stamp = passage.closest(".nt-turn").querySelector(".nt-stamp")?.textContent;
+    const stamp = passage.dataset.stamp || passage.closest(".nt-turn").querySelector(".nt-stamp")?.textContent;
     const link = node("button", "nt-text-button nt-source", stamp || "View passage");
     link.type = "button";
     link.setAttribute("aria-label", stamp ? "Show transcript at " + stamp : "Show matching transcript passage");

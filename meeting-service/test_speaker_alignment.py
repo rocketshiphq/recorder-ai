@@ -418,3 +418,15 @@ def test_revised_caption_keeps_observed_prefix_and_a_late_end_does_not_block_the
                    caption(11, 15, 'Please share the draft.', 'Ben', word_starts=[11, 12, 13, 14]))
     assert [p['speaker_name'] for p in result['segments']] == ['Ava', 'Ben']
     assert result['speaker_coverage'] == 1
+
+
+def test_delayed_revision_does_not_hide_an_intervening_exact_caption():
+    text = 'Review the draft. I will send the revised plan today. Add a note.'
+    first = caption(1, 23, 'Review the draft. Add a note.', 'Ava', word_starts=[1, 2, 3, 20, 21, 22])
+    middle = caption(5, 12, 'I will send the revised plan today.', 'Ben', word_starts=[5, 6, 7, 8, 9, 10, 11])
+    result = align(text, first, middle)
+    assert [(p.get('speaker_name'), p['text'].strip()) for p in result['segments']] == [
+        ('Ava', 'Review the draft.'), ('Ben', 'I will send the revised plan today.'), (None, 'Add a note.')]
+    overlap = {**middle, 'start': 3, 'word_starts': [3, 4, 5, 6, 7, 8, 9]}
+    disputed = align(text, first, overlap)
+    assert any(not p.get('speaker_name') and 'draft' in p['text'] for p in disputed['segments'])

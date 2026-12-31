@@ -266,7 +266,12 @@ test('a host with one address per product keeps each page on its own address', a
     const detail = { ...phoneNote, summary: 'Outcome\nThe renewal is moving ahead.\n\nKey points\n• Budget: A pause was recommended for the winter pilot.\n\nDecisions\n• Renew for one year.\n\nAction items\n• ' + task + '\n• Alex: Update the plan.\n• Owner unconfirmed: Confirm the venue.\n\nOpen questions\n• Is hiring approved?',
       transcript_text: 'Speaker identification is partial. Names are platform display labels. Timings are approximate.\n\nAlex: Send the signed contract to finance today.\nSpeaker unknown: The venue is still undecided.',
       segments: [{start: 65, text: 'Send the signed contract to finance today.', speaker_name: 'Alex', speaker_source: 'google_meet_caption', speaker_match: 'caption_text_match', speaker_attribution: 'partial'},
-        {start: 91, text: 'The venue is still undecided.'}], workspace: { access: 'recipient', can_edit: true, tasks: {} } };
+        {start: 91, end: 92, text: 'The venue is still undecided.'},
+        {start: 95, end: 100, text: 'We can deliver', speaker_name: 'Alex', speaker_source: 'teams_caption', speaker_match: 'caption_text_match'},
+        {start: 100, end: 102, text: 'those samples'},
+        {start: 102, end: 105, text: 'early next week.', speaker_name: 'Alex', speaker_source: 'teams_caption', speaker_match: 'caption_text_match'},
+        {start: 105, end: 108, text: 'What time?'},
+        {start: 108, end: 110, text: 'After lunch.', speaker_name: 'Sam', speaker_source: 'teams_caption', speaker_match: 'caption_text_match'}], workspace: { access: 'recipient', can_edit: true, tasks: {} } };
     const endpoint = 'https://delivery.example.test/delivery/meetings/' + phoneNote.id;
     await page.route(endpoint, route => route.fulfill({ json: { meeting: detail } }));
     await page.route(endpoint + '/tasks', route => {
@@ -286,8 +291,11 @@ test('a host with one address per product keeps each page on its own address', a
     assert.equal(await recap.locator('.nt-source').count(), 1);
     await recap.getByRole('button', { name: 'Show transcript at 1:05' }).click();
     assert.equal(await page.locator('.nt-turn p:focus').textContent(), detail.segments[0].text);
-    assert.deepEqual(await page.locator('.nt-turn .nt-stamp').allTextContents(), ['1:05', '1:31']);
-    assert.deepEqual(await page.locator('.nt-turn strong').allTextContents(), ['Alex', 'Speaker unknown']);
+    assert.deepEqual(await page.locator('.nt-turn .nt-stamp').allTextContents(), ['1:05', '1:31', '1:35', '1:45', '1:48']);
+    assert.deepEqual(await page.locator('.nt-turn strong').allTextContents(), ['Alex', 'Speaker unknown', 'Alex', 'Speaker unknown', 'Sam']);
+    assert.equal(await page.locator('.nt-turn p').nth(2).textContent(), 'We can deliver those samples early next week.');
+    assert.equal(await page.locator('.nt-unattributed').textContent(), 'those samples');
+    assert.equal(await page.locator('.nt-unattributed').getAttribute('data-stamp'), '1:40');
     await page.getByRole('tab', { name: 'Action items (3)' }).click();
     assert.equal(await page.locator('#note-task-0').isChecked(), true);
     await page.getByRole('tab', { name: 'Summary' }).click();

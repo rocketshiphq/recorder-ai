@@ -98,7 +98,9 @@ def test_enrolment_is_off_unless_configured(monkeypatch):
     assert calendar_runtime.enroll_organization(Store(), Factory(reachable={"a@northwind.example"})) == []
 
 
-def test_directory_names_batch_requests_only_missing_internal_invitees(org, monkeypatch):
+@pytest.mark.parametrize("grant", ["readonly", "existing"])
+def test_directory_names_batch_requests_only_missing_internal_invitees(org, monkeypatch, grant):
+    monkeypatch.setenv("MEETING_DIRECTORY_EXISTING_USER_GRANT", "1" if grant == "existing" else "0")
     from googleapiclient import discovery
 
     monkeypatch.setenv("MEETING_DIRECTORY_ADMIN", "admin@northwind.example")
@@ -120,7 +122,8 @@ def test_directory_names_batch_requests_only_missing_internal_invitees(org, monk
             assert request.http.timeout == 6
 
     def credentials(scopes):
-        assert scopes == ["https://www.googleapis.com/auth/admin.directory.user.readonly"]
+        expected = "admin.directory.user.readonly" if grant == "readonly" else "admin.directory.user"
+        assert scopes == ["https://www.googleapis.com/auth/" + expected]
         return Credentials()
 
     class Directory:

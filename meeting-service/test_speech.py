@@ -723,3 +723,66 @@ def test_speaker_credit_keeps_same_identity_across_an_unlabelled_suffix(unverifi
     assert '(spoken by Avery Stone)' in unverified_meet_notes(text, 'Finish the review', turns=turns)
     turns[-1]['speaker_id'] = 'two'
     assert '(spoken by' not in unverified_meet_notes(text, 'Finish the review', turns=turns)
+
+
+def test_split_promise_needs_timed_caption_and_corroborated_verb(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    quote = "draft the maintenance checklist for our next release"
+    text = "As I mentioned, I will " + quote + "."
+    turns = [speaker_turn("As I mentioned, I will", start=0), speaker_turn(quote + ".", "Avery Stone", 10)]
+    caption = dict(start=10, end=16, source="google_meet_caption", speaker_name="Avery Stone",
+                   text="I'll " + quote + ". Private caption suffix.")
+    action = dict(task="Prepare the checklist.", evidence=quote, owner="", due="")
+    names = {"a@example.com": "Avery Stone", "b@example.com": "Bo Novak"}
+
+    def process(captions, roster=names):
+        def reply(request):
+            assert b'Private caption suffix' not in request.content
+            result = provider_notes(action_items=[action])
+            return httpx.Response(200, json={'status': 'completed', 'output': [{'type': 'message', 'content': [
+                {'type': 'output_text', 'text': json.dumps(result)}]}]})
+        notes = summarize_text(text, attendees=list(roster), attendee_names=roster, speaker_turns=turns,
+                               meet_captions=captions, default_owner='', transport=httpx.MockTransport(reply))
+        assert not notes['action_items'][0]['owner']
+        return notes['summary']
+
+    assert '(spoken by Avery Stone)' in process([caption])
+    for evidence in ([], [dict(caption, start=30, end=35)], [dict(caption, source="teams_caption")],
+                     [dict(caption, text="I'll review the maintenance checklist for our next release.")],
+                     [dict(caption, text="I'll draft the maintenance checklist if our next release.")],
+                     [caption, dict(caption, speaker_name='Bo Novak')], [caption, dict(caption, speaker_id='other')]):
+        assert 'spoken by' not in process(evidence)
+    assert 'spoken by' not in process([caption], {key: 'Avery Stone' for key in names})
+    turns[0] = speaker_turn('As I mentioned, I will', 'Bo Novak')
+    assert 'spoken by' not in process([caption])
+
+
+def test_timed_promise_is_a_suggestion_only_with_matching_invitee_and_action(monkeypatch):
+    monkeypatch.setenv('OPENAI_API_KEY', 'synthetic')
+    text = "When I return, I'll send you the inventory report for both warehouses."
+    turns = [speaker_turn("When I return, I'll send you", "Avery Stone"),
+             speaker_turn("the", start=10), speaker_turn("inventory report for both warehouses.", "Avery Stone", 20)]
+    caption = dict(start=0, end=24, source="google_meet_caption", speaker_name="Avery Stone",
+                   text="When I return, I will send you their inventory report for both warehouses.")
+
+    def recap(task, prefix='', proposed='', evidence=None):
+        action = dict(task=task, evidence=text, owner=proposed, due="After returning")
+        result = provider_notes(action_items=[action])
+        response = {'status': 'completed', 'output': [{'type': 'message', 'content': [
+            {'type': 'output_text', 'text': json.dumps(result)}]}]}
+        notes = summarize_text(prefix + text, attendees=['a@example.com'], attendee_names={'a@example.com': 'Avery Stone'},
+            speaker_turns=[{**turns[0], 'text': prefix + turns[0]['text']}, *turns[1:]],
+            meet_captions=[caption] if evidence is None else evidence, default_owner='',
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=response)))
+        assert not notes['action_items'][0]['owner']
+        return notes['summary']
+
+    task = 'Send the inventory report.'
+    assert 'Suggested · Avery Stone' in recap(task)
+    assert 'Suggested' not in recap(task, prefix='If approved, ')
+    assert 'Suggested' not in recap(task, proposed='Other Person')
+    assert 'Suggested' not in recap(task, evidence=[])
+    different = dict(caption, text=text.replace('inventory', 'financial'))
+    assert 'Suggested' not in recap(task, evidence=[different])
+    assert 'Suggested' not in recap('Send you the draft.')
+    assert 'Suggested' not in recap('Review the inventory report.')

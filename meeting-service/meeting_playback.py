@@ -229,6 +229,7 @@ def install_playback_routes(
     event_execution,
     note_id_for,
     video_approved,
+    save_video_preference,
     cors,
 ):
     def owned(claims, event_id):
@@ -428,9 +429,8 @@ def install_playback_routes(
             abort(409)
         if not video_approved(email, state["config"], {**event, "video_disabled": False}):
             abort(403)
-        event["video_disabled"] = not data["enabled"]
         try:
-            store_for_request().cas("calendar/" + digest(email), state, gen)
+            save_video_preference(store_for_request(), email, state, gen, event, data["enabled"])
         except PreconditionFailed:
             abort(409)
         return jsonify(enabled=data["enabled"])

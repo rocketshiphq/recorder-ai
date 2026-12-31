@@ -131,7 +131,8 @@ def test_removed_calendar_holds_recaps_without_discarding_capture_or_retry_step(
     assert run(setup) == 'delivered' and len(deliveries) == 1
 
 
-def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, monkeypatch):
+@pytest.mark.parametrize('changed', [False, True])
+def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, monkeypatch, changed):
     import speech
     store, bucket, record, _, _, deliveries = setup
     key = 'executions/' + record['execution_id']
@@ -147,6 +148,7 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     summary_turns = []
     def summarize(text, *args, **kwargs):
         assert text == 'A clear decision'
+        assert kwargs.get('meet_captions') == (None if changed else artifact['turns'])
         summary_turns.extend(kwargs['speaker_turns'])
         return {'summary': 'The decision', 'has_meeting_content': True}
     monkeypatch.setattr(speech, 'summarize_text', summarize)
@@ -157,7 +159,8 @@ def test_caption_labels_survive_saved_transcript_summary_and_delivery(setup, mon
     assert transcript['segments'][0]['speaker_roster_name'] == 'Avery Stone'
     assert bucket.objects[record['output_prefix'] + 'transcript.txt'][0].endswith(b'\n\n[00:00:00] Avery Stone: A clear decision')
     # Later revisions or a caption upload cannot rewrite an immutable transcript.
-    bucket.objects[name] = (b'{}', 5)
+    if changed:
+        bucket.objects[name] = (json.dumps(artifact).encode(), 5)
     assert run(setup) == 'processing'
     assert run(setup) == 'delivered'
     assert summary_turns == transcript['segments'] == deliveries[0][0]['segments']

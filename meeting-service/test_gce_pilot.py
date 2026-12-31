@@ -630,3 +630,97 @@ def test_shared_meet_matches_approved_organizer_only_for_same_occurrence(team, m
         state["events"][team.event["id"]]["status"] = status
         team.store.cas(team.key, state, generation)
         assert runtime.capture_meet_video(runtime._RequestReadCache(team.store), guest, config, team.event) is (status != "cancelled")
+
+
+def test_team_video_default_uses_current_calendar_approval_and_rechecks_at_admission(team, monkeypatch):
+    monkeypatch.delenv("MEET_VIDEO_SCOPES", raising=False)
+    monkeypatch.setenv("MEET_TEAM_VIDEO_DEFAULT", "1")
+    config = team.store.load(team.key)[0]["config"]
+    assert runtime.video_approved(team.owner, config, team.event)
+    for changed in ({"enabled": False}, {"consent_mode": "ask"}, {"scope_revision": "changed"},
+                    {"calendar_ids": ["other"]}):
+        assert not runtime.capture_meet_video(team.store, team.owner, {**config, **changed}, team.event)
+    for changed in ({"video_disabled": True}, {"calendar_id": "browser"}, {"response": "declined"},
+                    {"manual_desktop": True}, {"calendar_excluded": True}, {"status": "cancelled"},
+                    {"join_url": "https://teams.microsoft.com/meet/12345"}):
+        assert not runtime.capture_meet_video(team.store, team.owner, config, {**team.event, **changed})
+    assert not runtime.capture_meet_video(team.store, "guest@external.example", config, team.event)
+    monkeypatch.setenv("REEL_ACCOUNT_ACCESS", "public")
+    assert not runtime.capture_meet_video(team.store, team.owner, config, team.event)
+    monkeypatch.delenv("REEL_ACCOUNT_ACCESS")
+    team.dispatch(team.owner, team.event)
+    payload = team.calls[0][2]
+    assert payload["capture_video"] and payload["consent"]["video"]
+    assert payload["display_name"] == "Notetaker AI - recording audio and video"
+    execution = payload["execution_id"]
+    record = team.store.load("executions/" + execution)[0]
+    cache = runtime._RequestReadCache(team.store)
+    assert runtime.current_gce_entry_target(cache, record, execution)
+    state, generation = team.store.load(team.key)
+    state["events"][team.event["id"]]["video_disabled"] = True
+    team.store.cas(team.key, state, generation)
+    assert runtime.current_gce_entry_target(cache, record, execution) is None
+
+
+def test_team_video_default_respects_other_invitees_even_if_organizer_dispatches(team, monkeypatch):
+    monkeypatch.setenv("MEET_TEAM_VIDEO_DEFAULT", "1")
+    monkeypatch.delenv("MEET_VIDEO_SCOPES", raising=False)
+    config = team.store.load(team.key)[0]["config"]
+    guest = "other@example.com"
+    event = {**team.event, "participant_roster": [team.owner, guest, "guest@external.example"]}
+    key = team.save(guest, "other-uid", {**event, "participant_roster": [guest, team.owner]})
+    cache = runtime._RequestReadCache(team.store)
+    assert runtime.capture_meet_video(cache, team.owner, config, event)
+
+    def choose(who, calendar_key, enabled):
+        state, generation = team.store.load(calendar_key)
+        runtime.save_video_preference(cache, who, state, generation, state["events"][event["id"]], enabled)
+
+    choose(guest, key, False)
+    assert not runtime.capture_meet_video(cache, team.owner, config, event)
+    assert runtime.capture_meet_video(cache, team.owner, config, {**event, "start": "2035-01-01T12:00:00Z"})
+    choose(team.owner, team.key, False)
+    choose(guest, key, True)
+    assert not runtime.capture_meet_video(cache, team.owner, config, event)
+    choose(team.owner, team.key, True)
+    assert runtime.capture_meet_video(cache, team.owner, config, event)
+
+
+def test_peer_opt_out_rechecked_at_admission_and_busy_room_preserved_on_read_error(team, monkeypatch):
+    monkeypatch.setenv("MEET_TEAM_VIDEO_DEFAULT", "1")
+    team.dispatch(team.owner, team.event)
+    execution = team.calls[0][2]["execution_id"]
+    record = team.store.load("executions/" + execution)[0]
+    cache = runtime._RequestReadCache(team.store)
+    assert runtime.current_gce_entry_target(cache, record, execution)
+    key = runtime.video_preference_key(team.event)
+    team.store.cas(key, {"audio_only": [runtime.digest("other@example.com")]}, 0)
+    assert runtime.current_gce_entry_target(cache, record, execution) is None
+    original = cache.load_fresh
+
+    def interrupted(name, **kwargs):
+        if name == key:
+            raise TimeoutError()
+        return original(name, **kwargs)
+
+    monkeypatch.setattr(cache, "load_fresh", interrupted)
+    assert runtime.current_gce_entry_target(cache, record, execution) is None
+    assert runtime.current_gce_entry_target(cache, record, execution, active=True)
+
+
+def test_stale_video_enable_cannot_remove_a_newer_audio_only_choice(team, monkeypatch):
+    key = runtime.video_preference_key(team.event)
+    state, generation = team.store.load(team.key)
+    event = state["events"][team.event["id"]]
+    original = team.store.cas
+
+    def concurrent_choice(name, value, gen, **kwargs):
+        result = original(name, value, gen, **kwargs)
+        if name == team.key:
+            original(key, {"audio_only": [runtime.digest(team.owner)]}, 0)
+        return result
+
+    monkeypatch.setattr(team.store, "cas", concurrent_choice)
+    with pytest.raises(RuntimeError, match="generation precondition"):
+        runtime.save_video_preference(team.store, team.owner, state, generation, event, True)
+    assert team.store.load(key)[0]["audio_only"] == [runtime.digest(team.owner)]

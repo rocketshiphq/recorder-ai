@@ -187,7 +187,7 @@ def gce_team_enabled():
 
 
 def video_approval_key(owner, config):
-    # A calendar change invalidates video approval independently of audio consent.
+    # In per-selection mode a calendar change invalidates this grant.
     return digest(json.dumps([owner.lower(), config.get("scope_revision", "legacy"),
                               sorted(config.get("calendar_ids", []))], separators=(",", ":")))
 
@@ -199,29 +199,72 @@ def video_approved(owner, config, event):
             or not cloud_entry_allowed(event, owner, config)
             or urlsplit(event.get("join_url") or "").hostname != "meet.google.com"):
         return False
-    return video_approval_key(owner, config) in os.environ.get("MEET_VIDEO_SCOPES", "").split(",")
+    if (event.get("calendar_excluded") or event.get("manual_desktop") or event.get("status") == "cancelled"
+            or ("automatic_approval_scope" in event
+                and event["automatic_approval_scope"] != config.get("scope_revision", "legacy"))):
+        return False
+    return (os.getenv("MEET_TEAM_VIDEO_DEFAULT") == "1"
+            or video_approval_key(owner, config) in os.getenv("MEET_VIDEO_SCOPES", "").split(","))
+
+
+def video_preference_key(event):
+    """One negative preference per occurrence, even if invitees see different rosters."""
+    if not all(event.get(k) for k in ("ical_uid", "organizer_email", "start")):
+        return ""
+    original = event.get("desktop_occurrence_start") or event["start"]
+    when = datetime.fromisoformat(original.replace("Z", "+00:00")).astimezone(UTC).isoformat()
+    return "video-preference/" + digest(json.dumps([event["ical_uid"], event["organizer_email"].lower(), when]))
+
+
+def save_video_preference(store, email, state, generation, event, enabled):
+    """Fail towards audio only if either conditional write is interrupted."""
+    key = video_preference_key(event)
+
+    # Read both generations before writing. A stale enable must never clear
+    # a more recent audio-only choice, even from the same account.
+    choices, gen = store.load(key) if key else (None, 0)
+    disabled = set((choices or {}).get("audio_only", []))
+    if key and not enabled:
+        disabled.add(digest(email))
+        store.cas(key, {"audio_only": sorted(disabled)}, gen)
+    event["video_disabled"] = not enabled
+    store.cas("calendar/" + digest(email), state, generation)
+    if key and enabled:
+        disabled.discard(digest(email))
+        store.cas(key, {"audio_only": sorted(disabled)}, gen)
 
 
 def capture_meet_video(store, owner, config, event, **load_options):
     """A shared Meet has one recorder. Honor the organizer's exact approved occurrence too."""
-    if event.get("video_disabled"):
+    if event.get("video_disabled") or not gce_team_enabled() or not is_internal_email(owner):
         return False
     leader_approved = video_approved(owner, config, event)
+    team_default = os.getenv("MEET_TEAM_VIDEO_DEFAULT") == "1"
+    key = video_preference_key(event)
+    if team_default and not leader_approved:
+        return False
+    if key:
+        try:
+            choices, _ = getattr(store, "load_fresh", store.load)(key, **load_options)
+            if (choices or {}).get("audio_only"):
+                return False
+        except Exception:
+            return False
     organizer = event.get("organizer_email")
     shared = shared_cloud_capture_key(event)
-    if (not os.getenv("MEET_VIDEO_SCOPES") or not organizer or organizer == owner
+    if (not (team_default or os.getenv("MEET_VIDEO_SCOPES")) or not organizer or organizer == owner
             or not is_internal_email(organizer) or not shared):
         return leader_approved
     try:
         state, _ = getattr(store, "load_fresh", store.load)("calendar/" + digest(organizer), **load_options)
         other = (state or {}).get("config") or {}
-        occurrences = [e for e in (state or {}).get("events", {}).values() if shared_cloud_capture_key(e) == shared]
-        if any(e.get("video_disabled") for e in occurrences):
+        occurrences = [e for e in (state or {}).get("events", {}).values() if e.get("ical_uid") == event["ical_uid"]
+                       and shared_cloud_capture_key(e) == shared]
+        if any(e.get("video_disabled") and video_preference_key(e) == key
+               for e in (state or {}).get("events", {}).values()):
             return False
         if leader_approved:
             return True
-        if video_approval_key(organizer, other) not in os.environ["MEET_VIDEO_SCOPES"].split(","):
-            return False
         return any(e.get("status") in {"scheduled", "dispatching", "requesting_entry", "awaiting_admission",
                                        "joined", "recording"}
                    and not e.get("calendar_excluded") and not e.get("manual_desktop")
@@ -306,7 +349,9 @@ def current_gce_entry_target(store, record, execution, *, active=False, **load_o
         target = gce_team_target(owner, record["provider"], calendar_backed)
     else:
         target = gce_pilot_target(owner, record["provider"], record["event_id"])
-    if record.get("capture_video") and not capture_meet_video(store, owner, config, event, **load_options):
+    # Occupancy is not an admission decision. Never free a live worker because
+    # a preference read failed or another guest changed a future setting.
+    if not active and record.get("capture_video") and not capture_meet_video(store, owner, config, event, **load_options):
         return None
     if not target or list(target) != record.get("gce_pilot_target"):
         return None
@@ -1173,8 +1218,13 @@ def directory_attendee_names(record, event, attendee_names):
         from googleapiclient.discovery import build
         from speaker_alignment import _valid_display_field
 
+        # Some internal installations already delegate the Directory user
+        # scope to this principal. Never escalate after a failed refresh.
+        scope = "admin.directory.user.readonly"
+        if os.getenv("MEETING_DIRECTORY_EXISTING_USER_GRANT") == "1":
+            scope = "admin.directory.user"
         credentials = GoogleCalendarFactory._credentials(
-            ["https://www.googleapis.com/auth/admin.directory.user.readonly"]).with_subject(admin)
+            ["https://www.googleapis.com/auth/" + scope]).with_subject(admin)
         transport = httplib2.Http(timeout=6)
         # Refresh through the same timeout-bounded transport before the batch.
         credentials.refresh(Request(transport))
@@ -1397,6 +1447,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                            + [e["shared_claim"] for e in visible if not e.get("execution_id") and e.get("shared_claim")])
         claims_found = [records.get(e["shared_claim"]) for e in visible if not e.get("execution_id") and e.get("shared_claim")]
         records.update(prefetch(["executions/" + c["execution_id"] for c in claims_found if c and c.get("execution_id")]))
+        preferences = prefetch([video_preference_key(e) for e in visible if e.get("status") == "scheduled"
+                                and video_approved(claims["email"], config, {**e, "video_disabled": False})])
         load = lambda key: (records[key], 0) if key in records else store_for_request().load(key)
         result = []
         for event in visible:
@@ -1488,7 +1540,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
                           "Meeting capture is complete for this invitation. Notes are being prepared.")
             if public.get("status") == "scheduled" and video_approved(claims["email"], config, {**event, "video_disabled": False}):
                 public["can_choose_video"] = True
-                public["capture_video"] = not event.get("video_disabled")
+                shared = preferences.get(video_preference_key(event)) or {}
+                public["capture_video"] = not event.get("video_disabled") and not shared.get("audio_only")
             if record and record.get("capture_video"):
                 public["capture_video"] = True
             capture_health(public, record, datetime.now(UTC))
@@ -1520,7 +1573,8 @@ def install_calendar_routes(app, claims_for_request, store_for_request, deliver_
 
     from meeting_playback import install_playback_routes
     install_playback_routes(app, calendar_claims, store_for_request, owner_state, event_execution,
-                            delivery_note_id, video_approved, lambda: request.headers.get("Origin", "") in trusted_origins())
+                            delivery_note_id, video_approved, save_video_preference,
+                            lambda: request.headers.get("Origin", "") in trusted_origins())
 
     def payload():
         value = request.get_json(silent=True)

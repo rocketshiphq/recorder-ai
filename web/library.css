@@ -288,6 +288,7 @@ html[data-product="notetaker"] .page-content { max-width: 980px; }
 .nt-turn { margin: 0 0 18px; }
 .nt-turn-head { display: flex; align-items: baseline; gap: 10px; margin: 0 0 3px; font-size: 13px; }
 .nt-stamp { font-family: var(--reel-font-mono); color: var(--reel-text-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.nt-unattributed { text-decoration: underline dotted; text-underline-offset: .2em; }
 .nt-turn p { margin: 0 0 6px; }
 .nt-plain { white-space: pre-wrap; }
 @media(max-width:720px) {

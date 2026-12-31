@@ -221,6 +221,11 @@ def _overlapping_words(turns, words):
         # observed word. Do not extend the final word over later speakers.
         offset = 0
         for token, start, end in zip(turn['text'].split(), starts, starts[1:] + [starts[-1]]):
+            # A delayed caption revision can arrive many seconds after its
+            # preceding word. Treat that word as a point observation rather
+            # than projecting it across an intervening speaker's entire turn.
+            if end - start > 3:
+                end = start
             for _ in WORD.finditer(token):
                 intervals.append(({**turn, 'start': start, 'end': end}, index, offset))
                 offset += 1

@@ -380,6 +380,78 @@ def _commitment_source(quote, text, dialogue):
     return name
 
 
+def _caption_commitment(quote, text, dialogue, turns, captions):
+    """Recover display credit across ASR gaps from an independent, timed Meet caption.
+
+    Never use the nearest speaker. The first-person phrase must appear in
+    the caption and its verb must already have a unique roster-backed match.
+    """
+    if not quote or not captions or not dialogue:
+        return '', False
+    text, quote = text.casefold(), quote.casefold()
+    pos = text.find(quote)
+    if pos < 0 or text.find(quote, pos + 1) >= 0:
+        return '', False
+    end = pos + len(quote)
+    # A selected quote can start immediately after a separately transcribed "I will".
+    clipped = re.search(r"\bi(?:['’]ll| will) $", text[:pos])
+    if clipped:
+        pos = clipped.start()
+    promises = list(re.finditer(r"\bi(?:['’]ll| will) (\w+)", text[pos:end]))
+    if len(promises) != 1:
+        return '', False
+    promise = promises[0]
+    verb = pos + promise.start(1)
+    anchor = next((i for i, row in enumerate(dialogue)
+                   if row['text_start'] <= verb and pos + promise.end(1) <= row['text_end']), None)
+    if anchor is None:
+        return '', False
+    row = dialogue[anchor]
+    name = row.get('speaker_roster_name')
+    if (not name or row.get('speaker_source') != SOURCES['meet']
+            or not re.fullmatch(r"[^\W\d_]+(?:[ .’'\-]+[^\W\d_]+)+", name)):
+        return '', False
+    if any(r.get('speaker_name') and r.get('speaker_roster_name') != name for r in dialogue
+           if r['text_start'] < end and r['text_end'] > pos):
+        return '', False
+
+    def tokens(value):
+        return _name_key(re.sub(r"\bi['’]ll\b", 'i will', value.casefold())).split()
+
+    # Only compare words within the quote. Never tolerate a missing
+    # negative, qualifier or different action, even in a long match.
+    words = tokens(re.split(r'[.!?;…？؟]', text[pos + promise.start():end], 1)[0])[:12]
+    qualifiers = {'not', 'never', 'no', 'cannot', 'won', 'don', 'if', 'unless', 'when', 'once', 'maybe',
+                  'perhaps', 'might', 'except', 'without', 'depending', 'provided', 'assuming', 'subject'}
+    if len(words) < 7 or qualifiers.intersection(words):
+        return '', False
+    speakers = set()
+    consistent = True
+    determiners = {'the', 'a', 'an', 'their', 'our', 'my', 'your'}
+    at = turns[anchor]
+    for caption in captions:
+        if (caption['source'] != SOURCES['meet'] or caption['end'] < at['start'] - 5
+                or caption['start'] > at['end'] + 5):
+            continue
+        spoken = tokens(caption['text'])
+        for i, word in enumerate(spoken):
+            if word != 'i' or spoken[i:i+3] != words[:3]:
+                continue
+            window = spoken[i:i+len(words)]
+            if len(window) != len(words):
+                continue
+            differences = [(a, b) for a, b in zip(words, window) if a != b]
+            if (len(differences) > 1 or qualifiers.intersection(window)
+                    or words[-2:] != window[-2:]):
+                continue
+            if any(a not in determiners or b not in determiners for a, b in differences):
+                consistent = False  # Word disagreement permits credit only, never a suggestion.
+            speakers.add((roster_name_key(caption['speaker_name']), caption.get('speaker_id')))
+    if speakers == {(roster_name_key(name), row.get('speaker_id'))}:
+        return name, consistent
+    return '', False
+
+
 def _suggested_meet_speaker(proposed, quote, text, context, dialogue, task):
     """A caption can suggest a speaker for display, never a roster identity for routing."""
     if not quote:
@@ -411,12 +483,32 @@ def _suggested_meet_speaker(proposed, quote, text, context, dialogue, task):
         return ''
     # "I'll send the invoice, and Sam will send the build" has two owners.
     action = re.split(r'\b(?:and|or|but|then)\b', promise.group(1), maxsplit=1)[0]
+    return name if _same_action(action, task) else ''
+
+
+def _same_action(action, task):
     words, target = (re.findall(r'[^\W_]+(?:-[^\W_]+)*', value.casefold()) for value in (action, task))
     ignored = {'a', 'an', 'the', 'and', 'or', 'for', 'on', 'to', 'of', 'by', 'this', 'that', 'it', 'my', 'our',
-               'later', 'today', 'tomorrow', 'next', 'week', 'soon', 'again'}
-    if words and target and words[0] == target[0] and (set(words[1:]) & set(target[1:])) - ignored:
-        return name
-    return ''
+               'later', 'today', 'tomorrow', 'next', 'week', 'soon', 'again', 'you', 'us', 'me', 'their', 'your'}
+    return bool(words and target and words[0] == target[0] and (set(words[1:]) & set(target[1:])) - ignored)
+
+
+def _return_timing_suggestion(quote, text, task, proposed, source):
+    """A return date can qualify a promise without assigning the speaker a task."""
+    # A dependency on approval, a request or a report of another person's
+    # promise must never become a personal suggestion.
+    promise = re.fullmatch(r"(?:once|when|after) i(?:['’]m back| am back| return),? i(?:['’]ll| will) "
+                           r"([^.!?;…？؟]+)[.]?", quote.casefold())
+    if not promise or (proposed and _name_key(proposed) not in (_name_key(source), _name_key(source).split()[0])):
+        return ''
+    pos = text.casefold().find(quote.casefold())
+    before = re.split(r'[.!?;…？؟]', text.casefold()[:pos])[-1]
+    after = re.split(r'[.!;…]', text.casefold()[pos + len(quote.casefold()):])[0]
+    if re.search(r"\b(?:said|says|asked|maybe|perhaps|would|could|might|never|not|if|unless|assuming|"
+                 r"depending|subject|provided|approved|please|you should|you will)\b|[?？؟]", ' '.join((before, quote.casefold(), after))):
+        return ''
+    action = re.split(r'\b(?:and|or|but|then)\b', promise.group(1), maxsplit=1)[0]
+    return source if _same_action(action, task) else ''
 
 
 def _likely_owner(proposed, evidence, text, context, dialogue, default_owner):
@@ -461,7 +553,7 @@ def _likely_owner(proposed, evidence, text, context, dialogue, default_owner):
 
 
 def summarize_text(text, title='', attendees=None, transport=None, *, attendee_names=None, speaker_turns=None,
-                   default_owner=None, original_turns=None):
+                   default_owner=None, original_turns=None, meet_captions=None):
     """default_owner set (even to ''): suggest owners where possible. A confirmed owner wins;
     otherwise the most likely person, falling back to whoever's meeting this was."""
     every_owner = default_owner is not None
@@ -492,6 +584,9 @@ def summarize_text(text, title='', attendees=None, transport=None, *, attendee_n
             'Otherwise use an owner only when the excerpt explicitly names an unambiguous invited person as responsible, or leave owner empty and preserve the task. '
             'For first-person commitments, keep the speaker’s action verb and specific object in the task when possible. '
             'Choose a short, unique verbatim evidence quote within one speaker turn whenever it contains the commitment. '
+            'Keep the first-person subject and verb even if the transcript split them across turns. Keep separate promises in separate excerpts. '
+            'Preserve timing such as after a return in the due field. Distinguish an agreed joint follow-up from a promise to organize it. '
+            'For an agreed joint meeting, describe the meeting itself. Do not assign someone to send an invitation unless they volunteered. '
             'Do not silently map a different name to an invited person. ')
     else:
         meeting_input.update(speaker_attribution='unavailable', transcript=text)
@@ -587,7 +682,11 @@ def summarize_text(text, title='', attendees=None, transport=None, *, attendee_n
         actions.append({'owner': owner, 'task': a['task'], 'due': a['due']})
         source = ''
         if has_meet_dialogue and not edited and not display_owner:
-            source = _commitment_source(quote, transcript, dialogue)
+            corroborated, consistent = _caption_commitment(quote, transcript, dialogue, speaker_turns, meet_captions)
+            source = _commitment_source(quote, transcript, dialogue) or corroborated
+            if every_owner and consistent and a['due'].strip() and _return_timing_suggestion(
+                    quote, transcript, a['task'], a['owner'], corroborated):
+                display_owner, source = 'Suggested · ' + corroborated, ''
         display_actions.append({**actions[-1], 'owner': display_owner, 'source': source})
     def line(value):
         return ' '.join(value.split())
