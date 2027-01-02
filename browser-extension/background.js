@@ -4,6 +4,7 @@
   const STORAGE_KEY = 'reelMeetingAlertState';
   const PREFIX = 'reel-meeting:';
   const MAX_EVENTS = 100;
+  const RETRY_DELAY_MS = 60_000;
   const MAX_TITLE = 140;
   const MAX_ID = 160;
   const ALLOWED_STATUSES = new Set(['scheduled', 'awaiting_consent']);
@@ -83,18 +84,43 @@
       const events = state.events.filter(event => event.end > currentTime);
       const mayAlert = state.uid && state.consent_mode === 'ask';
       const pending = events.filter(event => ALLOWED_STATUSES.has(event.status));
-      const due = mayAlert ? pending.filter(event => !event.alerted && event.start <= currentTime) : [];
-      for (const event of due) event.alerted = true;
-      const expiredCount = state.events.length - events.length;
-      state.events = events;
-      if (due.length || expiredCount) await write(state); // Persist dedupe before invoking the OS notification API and discard expired titles.
-
+      const due = [];
       const expected = new Map();
       if (mayAlert) {
         for (const event of pending) {
-          if (!event.alerted && event.start > currentTime) expected.set(alarmName(event.id), event.start);
+          if (event.alerted) continue;
+          const next = Math.min(event.end, Math.max(event.start, event.retryAt || 0));
+          if (next > currentTime) expected.set(alarmName(event.id), next);
+          else due.push(event);
         }
       }
+      const expiredCount = state.events.length - events.length;
+      state.events = events;
+      const allowedNotices = new Set(mayAlert ? pending.map(event => notificationName(event.id)) : []);
+      const notifications = await chromeApi.notifications.getAll();
+      for (const id of Object.keys(notifications || {})) {
+        if (id.startsWith(PREFIX + 'notice:') && !allowedNotices.has(id)) await chromeApi.notifications.clear(id);
+      }
+      for (const event of due) {
+        const id = notificationName(event.id);
+        try {
+          await chromeApi.notifications.create(id, {
+            type: 'basic', iconUrl: ICON,
+            title: 'Your scheduled meeting is starting',
+            message: event.title ? `Starting now: ${event.title}` : 'A scheduled meeting is starting.',
+            buttons: [{ title: 'Ask to join' }, { title: 'Not now' }],
+            requireInteraction: true,
+          });
+          event.alerted = true;
+          delete event.retryAt;
+        } catch {
+          // A temporary OS failure must not consume this alert or block another meeting.
+          event.retryAt = Math.min(now() + RETRY_DELAY_MS, event.end);
+          expected.set(alarmName(event.id), event.retryAt);
+        }
+      }
+      if (due.length || expiredCount) await write(state);
+
       const alarms = await chromeApi.alarms.getAll();
       const existingAlarms = new Map(alarms.map(alarm => [alarm.name, alarm]));
       for (const alarm of alarms) {
@@ -106,23 +132,6 @@
       }
       for (const [name, time] of expected) if (existingAlarms.get(name)?.scheduledTime !== time) {
         await chromeApi.alarms.create(name, { when: time });
-      }
-      const allowedNotices = new Set(mayAlert ? pending.map(event => notificationName(event.id)) : []);
-      const notifications = await chromeApi.notifications.getAll();
-      for (const id of Object.keys(notifications || {})) {
-        if (id.startsWith(PREFIX + 'notice:') && !allowedNotices.has(id)) await chromeApi.notifications.clear(id);
-      }
-      if (due.length) {
-        for (const event of due) {
-          const id = notificationName(event.id);
-          await chromeApi.notifications.create(id, {
-            type: 'basic', iconUrl: ICON,
-            title: 'Your scheduled meeting is starting',
-            message: event.title ? `Starting now: ${event.title}` : 'A scheduled meeting is starting.',
-            buttons: [{ title: 'Ask to join' }, { title: 'Not now' }],
-            requireInteraction: true,
-          });
-        }
       }
       return state;
     }
@@ -138,6 +147,7 @@
       const previous = new Map((old.events || []).map(event => [event.id, event]));
       parsed.events = parsed.events.map(event => {
         const prior = previous.get(event.id);
+        if (prior?.retryAt && prior.start === event.start) event.retryAt = prior.retryAt;
         return prior ? { ...event, alerted: Boolean(prior.alerted), dismissedNotice: prior.dismissedNotice, noticeTab: prior.noticeTab, noticeUntil: prior.noticeUntil } : event;
       });
       parsed.updatedAt = now();

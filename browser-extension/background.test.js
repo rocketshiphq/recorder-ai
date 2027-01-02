@@ -100,6 +100,56 @@ test('ask mode schedules start alarm; due alert dedupes and opens only the Reel 
   assert.equal(h.openedTabs[0].url, 'https://record.northwind.example/notetaker#calendar-meeting=event-1');
 });
 
+test('a failed due notification retries on an alarm without blocking other due alerts', async () => {
+  const h = harness();
+  const create = h.api.notifications.create;
+  let failedOnce = false;
+  h.api.notifications.create = async (...args) => {
+    if (args[0].endsWith(':retry-event') && !failedOnce) {
+      failedOnce = true;
+      throw new Error('temporary notification failure');
+    }
+    return create(...args);
+  };
+  const start = Date.parse('2026-10-30T11:55:00Z');
+  const raw = schedule('user-a', [event('retry-event', start), event('other-event', start)]);
+
+  await h.manager.publish(raw);
+  assert.equal(h.notifications.size, 1, 'another due event is still delivered after one failure');
+  assert.ok(h.notifications.has('reel-meeting:notice:other-event'));
+  const retryAlarm = h.alarms.get('reel-meeting:retry-event');
+  assert.ok(retryAlarm, 'a failed due event needs a future wake to retry');
+  const failed = h.state.reelMeetingAlertState.events.find(item => item.id === 'retry-event');
+  const delivered = h.state.reelMeetingAlertState.events.find(item => item.id === 'other-event');
+  assert.equal(failed.alerted, false, 'failed creation must not consume the alert');
+  assert.equal(delivered.alerted, true, 'successful creation is persisted as delivered');
+
+  assert.equal(retryAlarm.scheduledTime, Date.parse('2026-10-30T12:01:00Z'));
+  await h.manager.publish(raw);
+  assert.equal(h.notifications.size, 1, 'a calendar refresh must respect the retry delay');
+  h.setNow(retryAlarm.scheduledTime);
+  await h.manager.wake({ name: retryAlarm.name });
+  assert.equal(h.notifications.size, 2, 'the retry alarm delivers the failed due event');
+  assert.equal(h.state.reelMeetingAlertState.events.find(item => item.id === 'retry-event').alerted, true);
+  assert.equal(h.alarms.has(retryAlarm.name), false, 'successful delivery removes its retry alarm');
+});
+
+test('a failed alert stops retrying when consent changes or the meeting ends', async () => {
+  const start = Date.parse('2026-10-30T12:00:00Z');
+  const h = harness(start);
+  let attempts = 0;
+  h.api.notifications.create = async () => { attempts++; throw new Error('unavailable'); };
+  const events = [event('short', start, { end: new Date(start + 15_000).toISOString() })];
+  await h.manager.publish(schedule('user-a', events));
+  assert.equal(h.alarms.get('reel-meeting:short').scheduledTime, start + 15_000);
+  await h.manager.publish(schedule('user-a', events, 'approved'));
+  assert.equal(h.alarms.size, 0);
+  h.setNow(start + 15_000);
+  await h.manager.wake();
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.state.reelMeetingAlertState.events, []);
+});
+
 test('unconfigured and repointed extensions discard alerts and cached data from a previous deployment', async () => {
   const h = harness();
   const raw = schedule('user-a', [event('active', Date.parse('2026-10-30T11:55:00Z'))]);
